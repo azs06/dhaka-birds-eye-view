@@ -22,7 +22,8 @@ Cloudflare Worker.
   speed down to a slow glide as the perch closes. Press `E` inside the capture
   ring to settle, or press it from up to 200 m out to commit: the bird then flies
   the approach itself and lands. `E` again waves off. Treetops still work as
-  quick opportunistic perches.
+  quick opportunistic perches, while neighbourhood names fade in gently as you
+  pass nearby without mid-air perch bars cluttering the sky.
 
 ## Controls
 
@@ -34,6 +35,7 @@ Cloudflare Worker.
 | `Ctrl` / `Q` | hold `BRAKE` | Air-brake into a slow glide |
 | `Shift` | hold `BOOST` | High-speed surge |
 | `C` | `CAM` | Switch chase / first-person camera |
+| `G` | `Scenic drift` | Hands-off soaring across rivers, parks, and landmarks |
 | `L` | `SITES` | Tour the landmarks |
 | `E` | `LAND` | Land, commit to a guided approach, or take off |
 | `P` / `Esc` | pause button | Pause. `Esc` closes the topmost panel first |
@@ -69,11 +71,12 @@ lists them for the game.
 
 ## Sound
 
-The world has its own sound, on from take-off: wind that builds with speed and
-in a dive, a wingbeat on every downstroke, the city and its traffic rising as
-you fly lower, car horns and rickshaw bells near the street, rain and thunder,
-and the calls of the city's birds. `♫` opens a panel with a volume slider (the
-setting is remembered) and a mute button.
+The world has its own sound, on from take-off: a warm breeze that builds gently
+with speed and in a dive, soft wingbeats when climbing or flapping, a slow
+ambient sky harmony in open air (muted whenever the radio plays), distant city
+and street chimes when skimming low, monsoon rain and far-off thunder, and the
+calls of the city's birds. `♫` opens a panel with a volume slider (the setting
+is remembered) and a mute button.
 
 The radio is separate and optional. Turn it on with `◉` or `R` and it plays
 over the world's sound, which drops back but does not stop. It has its own
