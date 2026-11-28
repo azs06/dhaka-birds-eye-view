@@ -8,7 +8,7 @@ export type HudIconName =
   | "brand" | "sun" | "moon" | "rain" | "cloud" | "storm" | "fog"
   | "sound" | "mute" | "pause" | "play" | "share" | "prev" | "next" | "more"
   | "help" | "check" | "pin" | "up" | "down" | "chev" | "close" | "home" | "lang"
-  | "drift" | "radio";
+  | "drift" | "radio" | "turn";
 
 const PATHS: Record<HudIconName, { viewBox: string; body: ReactNode }> = {
   brand: {
@@ -160,6 +160,15 @@ const PATHS: Record<HudIconName, { viewBox: string; body: ReactNode }> = {
         <path d="M8 14.5V5.6l8-1.8v9.2" />
         <circle cx="5.8" cy="14.5" r="2.2" fill="currentColor" fillOpacity=".2" />
         <circle cx="13.8" cy="13" r="2.2" fill="currentColor" fillOpacity=".2" />
+      </g>
+    ),
+  },
+  turn: {
+    viewBox: "0 0 20 20",
+    body: (
+      <g fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M15.4 7.5A6 6 0 1 0 16 11" />
+        <path d="M15.8 3.8v3.9h-3.9" />
       </g>
     ),
   },

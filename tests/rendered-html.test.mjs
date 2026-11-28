@@ -4,6 +4,7 @@ import test from "node:test";
 import { resolveBuildingCollision } from "../app/flight-collision.mjs";
 import { buildMetroCorridor, metroGirderSampleCount } from "../app/metro-corridor.ts";
 import { BIRDS } from "../app/birds.ts";
+import { CAMERA_MODES, cameraModeQueryValue, parseCameraModeParam } from "../app/camera-mode.ts";
 import { PLACE_NAMES_BN, STATION_TEXT_BN, STRINGS } from "../app/i18n.ts";
 
 async function render() {
@@ -690,4 +691,28 @@ test("keeps flight pacing, audio, world markers and scenic drift calm and relaxi
   assert.match(component, /disposeFallbackGroups\(worldReveal\.fallbackGroups\)/);
   assert.match(component, /bevHorizonFade/);
   assert.match(css, /\.hud-chip\.hud-drift-chip/);
+
+  // Optional isometric diorama camera alongside Chase and Bird's-eye: parallel
+  // orthographic projection, altitude-driven zoom, rooftop shadow drop-pin,
+  // 90° bearing rotation, and deep-link preservation without altering Chase.
+  assert.deepEqual(CAMERA_MODES, ["CHASE", "BIRD'S EYE", "ISOMETRIC"]);
+  assert.equal(parseCameraModeParam(null), "CHASE");
+  assert.equal(parseCameraModeParam("iso"), "ISOMETRIC");
+  assert.equal(parseCameraModeParam("ISOMETRIC"), "ISOMETRIC");
+  assert.equal(parseCameraModeParam("eye"), "BIRD'S EYE");
+  assert.equal(parseCameraModeParam("birds-eye"), "BIRD'S EYE");
+  assert.equal(parseCameraModeParam("unknown"), "CHASE");
+  assert.equal(cameraModeQueryValue("CHASE"), null);
+  assert.equal(cameraModeQueryValue("ISOMETRIC"), "iso");
+  assert.equal(cameraModeQueryValue("BIRD'S EYE"), "eye");
+  for (const mode of CAMERA_MODES) {
+    assert.equal(parseCameraModeParam(cameraModeQueryValue(mode)), mode);
+  }
+  assert.match(component, /new THREE\.OrthographicCamera\(/);
+  assert.match(component, /function readCameraModeFromUrl/);
+  assert.match(component, /NIGHT_WINDOW_FOCUS\.value\.set/);
+  assert.match(component, /isoPinGroup\.name = "IsometricAltitudePin"/);
+  assert.match(component, /renderer\.render\(scene, activeCamera\)/);
+  assert.equal(STRINGS.en.cameraIsometric, "Isometric");
+  assert.equal(STRINGS.bn.cameraIsometric, "আইসোমেট্রিক");
 });
