@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
@@ -420,6 +420,7 @@ const SHADOW_REFRESH_FRAMES = 12;
 const ACTIVE_FRAME_MS = 1000 / 60;
 const UNFOCUSED_FRAME_MS = 1000 / 24;
 const PAUSED_FRAME_MS = 1000 / 10;
+const TITLE_FRAME_MS = 1000 / 8;
 // The rain streaks use the raw wind vector; the bird uses a fraction of it so a
 // stiff Dhaka breeze is a drift you correct for, never a fight you cannot win.
 const WIND_DRIFT_SCALE = 0.34;
@@ -14993,6 +14994,68 @@ function readSkyPresetFromUrl() {
   return SKY_PRESETS.some((preset) => preset.id === requested) ? requested as string : "live";
 }
 
+const PORTRAIT_PHONE_QUERY = "(max-width: 700px) and (orientation: portrait)";
+const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+
+function subscribeToPortraitPhone(onChange: () => void) {
+  const query = window.matchMedia(PORTRAIT_PHONE_QUERY);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+}
+
+function readPortraitPhone() {
+  return window.matchMedia(PORTRAIT_PHONE_QUERY).matches;
+}
+
+function subscribeToReducedMotion(onChange: () => void) {
+  const query = window.matchMedia(REDUCED_MOTION_QUERY);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+}
+
+function readReducedMotion() {
+  return window.matchMedia(REDUCED_MOTION_QUERY).matches;
+}
+
+// Latched once per page visit from Dhaka's local solar elevation (matching the
+// pre-paint inline script in layout.tsx, independent of any `?sky=` preset) so
+// `/api/weather` resolving or refreshing never flips the welcome painting.
+let latchedWelcomeLiveIsDay: boolean | null = null;
+function readWelcomeLiveIsDay(): boolean {
+  if (latchedWelcomeLiveIsDay !== null) return latchedWelcomeLiveIsDay;
+  const bootLiveDay = document.documentElement.dataset.initialLiveDay;
+  if (bootLiveDay === "1" || bootLiveDay === "0") {
+    latchedWelcomeLiveIsDay = bootLiveDay === "1";
+    return latchedWelcomeLiveIsDay;
+  }
+  const elevationDeg = THREE.MathUtils.radToDeg(solarPosition(new Date()).elevation);
+  latchedWelcomeLiveIsDay = elevationDeg > -0.8;
+  return latchedWelcomeLiveIsDay;
+}
+
+let latchedOpeningBird: BirdId | null = null;
+function readOpeningBird(): BirdId {
+  if (latchedOpeningBird !== null) return latchedOpeningBird;
+  latchedOpeningBird = readBird();
+  return latchedOpeningBird;
+}
+
+let latchedOpeningArt: "dawn" | "dusk" | null = null;
+function readOpeningTitleArt(): "dawn" | "dusk" {
+  if (latchedOpeningArt !== null) return latchedOpeningArt;
+  const bootArt = document.documentElement.dataset.initialArt;
+  if (bootArt === "dawn" || bootArt === "dusk") {
+    latchedOpeningArt = bootArt;
+    return latchedOpeningArt;
+  }
+  const sky = readSkyPresetFromUrl();
+  latchedOpeningArt = sky === "dusk" || sky === "night" || (sky === "live" && !readWelcomeLiveIsDay()) ? "dusk" : "dawn";
+  return latchedOpeningArt;
+}
+
+type SkyBirdPhase = "initial" | "settled" | "entering" | "leaving";
+type SkyBirdActor = { key: number; bird: BirdId; phase: SkyBirdPhase; entered?: boolean };
+
 const TOUCH_STICK_RADIUS = 52;
 const TOUCH_STICK_DEADZONE = 0.14;
 
@@ -15183,8 +15246,17 @@ export function BirdFlight() {
   const relabelRef = useRef<(locale: Locale) => void>(() => {});
   // The crow is what the server renders; the visitor's bird swaps in on the client.
   const birdId = useSyncExternalStore(subscribeToBird, readBird, () => "crow" as BirdId);
+  const openingBird = useSyncExternalStore(noopSubscribe, readOpeningBird, () => "crow" as BirdId);
+  const openingArt = useSyncExternalStore(noopSubscribe, readOpeningTitleArt, () => "dawn" as const);
   const birdRef = useRef<BirdId>("crow");
+  const requestedBirdIdRef = useRef<BirdId | null>(null);
+  const mountedBirdIdRef = useRef<BirdId | null>(null);
+  const birdReadyWaitersRef = useRef<Array<() => void>>([]);
   const loadBirdRef = useRef<(bird: Bird, preview: boolean) => void>(() => {});
+  const requestShadowUpdateRef = useRef<() => void>(() => {});
+  const wakeRenderLoopRef = useRef<() => void>(() => {});
+  const titleLeavingRef = useRef(false);
+  const titleLeavingTimerRef = useRef<number | null>(null);
   const [flying, setFlying] = useState(false);
   const [paused, setPaused] = useState(false);
   const [resting, setResting] = useState(false);
@@ -15195,6 +15267,7 @@ export function BirdFlight() {
   const [titleBeat, setTitleBeat] = useState<"title" | "menu">("title");
   const [menuOpen, setMenuOpen] = useState<"" | "bird" | "site" | "sky">("");
   const [titleLeaving, setTitleLeaving] = useState(false);
+  const [titleReturning, setTitleReturning] = useState(false);
   // In flight only five small controls are on screen. Each opens its panel in
   // place, one at a time.
   const [hudOpen, setHudOpen] = useState<"" | "place" | "more" | "readout" | "map">("");
@@ -15209,6 +15282,10 @@ export function BirdFlight() {
   // A coarse pointer with no hover means there is no mouse, which is exactly when
   // the keyboard-only HUD is useless and the thumb controls have to appear.
   const touchDevice = useSyncExternalStore(subscribeToPointerKind, readTouchPreference, () => false);
+  const portraitPhone = useSyncExternalStore(subscribeToPortraitPhone, readPortraitPhone, () => false);
+  const prefersReducedMotion = useSyncExternalStore(subscribeToReducedMotion, readReducedMotion, () => false);
+  const welcomeLiveIsDay = useSyncExternalStore(noopSubscribe, readWelcomeLiveIsDay, () => true);
+  const hydrated = useSyncExternalStore(noopSubscribe, () => true, () => false);
   const [mapStatus, setMapStatus] = useState<MapStatus>("loading");
   const [launchSiteId, setLaunchSiteId] = useState<string | null>(null);
   const [weatherStatus, setWeatherStatus] = useState<WeatherStatus>("loading");
@@ -15226,7 +15303,8 @@ export function BirdFlight() {
   // With an hour pinned, the sun/moon glyph has to follow the rendered sky rather
   // than the live observation, or the HUD contradicts the window.
   const skyPresetHour = SKY_PRESETS.find((preset) => preset.id === skyPresetId)?.hour ?? null;
-  const skyIsDay = skyPresetHour === null ? weather.isDay : skyPresetHour > 5.4 && skyPresetHour < 18.7;
+  const liveIsDay = weatherStatus === "live" ? weather.isDay : welcomeLiveIsDay;
+  const skyIsDay = skyPresetHour === null ? liveIsDay : skyPresetHour > 5.4 && skyPresetHour < 18.7;
   const selectedRadioStation = RADIO_STATIONS[radioStationIndex];
 
   const selectedStationText = stationText(locale, selectedRadioStation);
@@ -15256,11 +15334,22 @@ export function BirdFlight() {
     };
   }, [locale]);
 
-  // Swap the model in the running scene when the bird changes.
+  // Swap the model in the running scene when the bird changes. While the opaque
+  // welcome screen covers the 3D world, defer GLB parsing until after the sky
+  // entrance settles so main-thread work never lands mid-wingbeat.
   useEffect(() => {
-    const changed = birdRef.current !== birdId;
     birdRef.current = birdId;
-    if (changed) loadBirdRef.current(birdById(birdId), true);
+    if (mountedBirdIdRef.current === birdId && requestedBirdIdRef.current === birdId) return;
+    if (flyingRef.current) {
+      loadBirdRef.current(birdById(birdId), false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (mountedBirdIdRef.current !== birdRef.current) {
+        loadBirdRef.current(birdById(birdRef.current), false);
+      }
+    }, 1_850);
+    return () => window.clearTimeout(timer);
   }, [birdId]);
 
   const tuneRadio = useCallback((stationIndex: number) => {
@@ -15376,6 +15465,7 @@ export function BirdFlight() {
   useEffect(() => {
     const mount = mountRef.current;
     if (!mount) return;
+    const birdReadyWaiters = birdReadyWaitersRef.current;
     const flightAudio = createFlightAudio();
     audioRef.current = flightAudio;
     flightAudio.setVolume(readSavedSoundVolume());
@@ -15839,7 +15929,9 @@ void main() {`,
     };
     let birdModel: THREE.Object3D | null = null;
     let rigJoints: BirdRigJoints = emptyRigJoints();
-    let birdTraits: Bird = birdById(birdRef.current);
+    const bootBirdId = readBird();
+    birdRef.current = bootBirdId;
+    let birdTraits: Bird = birdById(bootBirdId);
     let birdLoadToken = 0;
     let birdPreviewUntil = 0;
     let birdPreview = 0;
@@ -15853,6 +15945,7 @@ void main() {`,
     };
     const loadBird = (bird: Bird, preview: boolean) => {
       const token = ++birdLoadToken;
+      requestedBirdIdRef.current = bird.id;
       new GLTFLoader().load(bird.model, (gltf) => {
         const model = gltf.scene;
         // A newer pick, or teardown, arrived while this one was loading.
@@ -15860,11 +15953,11 @@ void main() {`,
           disposeBirdModel(model);
           return;
         }
-        if (birdModel) {
+        const previousModel = birdModel;
+        if (previousModel) {
           mixer?.stopAllAction();
-          mixer?.uncacheRoot(birdModel);
-          crow.remove(birdModel);
-          disposeBirdModel(birdModel);
+          mixer?.uncacheRoot(previousModel);
+          crow.remove(previousModel);
           rigJoints = emptyRigJoints();
           airflowVfx.setWingtips(null, null);
         }
@@ -15892,6 +15985,10 @@ void main() {`,
         });
         crow.add(model);
         birdModel = model;
+        mountedBirdIdRef.current = bird.id;
+        // Dispose the outgoing bird after the new MeshToonMaterials exist so
+        // Three.js keeps the compiled toon program warm instead of recompiling.
+        if (previousModel) disposeBirdModel(previousModel);
         rigJoints = {
           body: model.getObjectByName("BodyJoint") ?? null,
           neck: model.getObjectByName("NeckJoint") ?? null,
@@ -15914,17 +16011,27 @@ void main() {`,
         flapAction.setEffectiveWeight(perched ? 0 : 0.08);
         glideAction.setEffectiveWeight(perched ? 0.04 : 0.92);
         restAction.setEffectiveWeight(perched ? 0.96 : 0);
-        // On the welcome screen, bring the camera in to show the new bird.
+        // On the welcome screen, bring the camera in only if explicitly previewing in 3D.
         if (preview) birdPreviewUntil = elapsedTime + 5;
-        requestShadowUpdate();
+        if (flyingRef.current || titleLeavingRef.current) requestShadowUpdate();
+        const waiters = birdReadyWaitersRef.current.splice(0);
+        for (const notify of waiters) notify();
         if (import.meta.env.DEV) {
           // Dev-only: lets a pose be held and inspected outside the flight loop.
           (window as BirdFlightWindow & { __crowRig?: unknown }).__crowRig = { model, mixer, flap: flapAction, glide: glideAction, rest: restAction };
         }
-      // A bird that fails to load leaves the current one flying.
-      }, undefined, () => {});
+      // A bird that fails to load leaves any current model flying and clears
+      // requestedBirdIdRef so takeoff can retry if nothing was mounted yet.
+      }, undefined, () => {
+        if (token === birdLoadToken) {
+          requestedBirdIdRef.current = mountedBirdIdRef.current;
+          const waiters = birdReadyWaitersRef.current.splice(0);
+          for (const notify of waiters) notify();
+        }
+      });
     };
     loadBirdRef.current = loadBird;
+    requestShadowUpdateRef.current = requestShadowUpdate;
     loadBird(birdTraits, false);
 
     let maxFrameMs = 0;
@@ -16307,17 +16414,24 @@ void main() {`,
 
     camera.position.copy(crow.position).add(new THREE.Vector3(10, 13, 26));
     cameraTarget.copy(crow.position);
+    wakeRenderLoopRef.current = () => {
+      nextFrameAt = 0;
+    };
     let animation = 0;
     const animate = () => {
       animation = requestAnimationFrame(animate);
       const now = performance.now();
       // Pace the loop instead of drawing as fast as the display allows. A 120 Hz
       // panel would otherwise render two million triangles twice as often for no
-      // visible gain, and a paused or backgrounded game would keep the GPU at
-      // full load. The 1.5 ms slack stops a 60 Hz display from skipping frames.
-      const frameBudgetMs = pausedRef.current
-        ? PAUSED_FRAME_MS
-        : document.hasFocus() ? ACTIVE_FRAME_MS : UNFOCUSED_FRAME_MS;
+      // visible gain, and a paused, backgrounded, or opaque-title-covered game
+      // would keep the GPU at full load. The 1.5 ms slack stops a 60 Hz display
+      // from skipping frames.
+      const titleCovered = !flyingRef.current && !titleLeavingRef.current;
+      const frameBudgetMs = titleCovered
+        ? TITLE_FRAME_MS
+        : pausedRef.current
+          ? PAUSED_FRAME_MS
+          : document.hasFocus() ? ACTIVE_FRAME_MS : UNFOCUSED_FRAME_MS;
       if (now + 1.5 < nextFrameAt) return;
       // Advance by the budget, not from `now`, so displays that are not a
       // multiple of 60 Hz still average the target rate.
@@ -17162,7 +17276,7 @@ void main() {`,
       // this keeps the crow's shadow tracking while costing a twelfth of the
       // shadow-pass fill of the default every-frame behaviour.
       shadowFrame++;
-      if (shadowFrame % SHADOW_REFRESH_FRAMES === 0) requestShadowUpdate();
+      if (!titleCovered && shadowFrame % SHADOW_REFRESH_FRAMES === 0) requestShadowUpdate();
       renderer.render(scene, camera);
       diagnosticFrame++;
       if (diagnosticFrame % 12 === 0) {
@@ -17211,6 +17325,15 @@ void main() {`,
       focusLandmarkRef.current = () => false;
       relabelRef.current = () => {};
       loadBirdRef.current = () => {};
+      requestShadowUpdateRef.current = () => {};
+      wakeRenderLoopRef.current = () => {};
+      requestedBirdIdRef.current = null;
+      mountedBirdIdRef.current = null;
+      birdReadyWaiters.splice(0).forEach((notify) => notify());
+      if (titleLeavingTimerRef.current !== null) {
+        window.clearTimeout(titleLeavingTimerRef.current);
+        titleLeavingTimerRef.current = null;
+      }
       birdLoadToken++;
       flightActionsRef.current = null;
       flightAudio.dispose();
@@ -17304,17 +17427,46 @@ void main() {`,
   }, [shareState]);
 
   const beginFlight = useCallback(async () => {
+    const wantedBird = birdRef.current;
+    if (mountedBirdIdRef.current !== wantedBird) {
+      if (requestedBirdIdRef.current !== wantedBird) {
+        loadBirdRef.current(birdById(wantedBird), false);
+      }
+      await new Promise<void>((resolve) => {
+        if (mountedBirdIdRef.current === wantedBird) {
+          resolve();
+          return;
+        }
+        const cap = window.setTimeout(resolve, 350);
+        birdReadyWaitersRef.current.push(() => {
+          window.clearTimeout(cap);
+          resolve();
+        });
+      });
+    }
+    if (titleLeavingTimerRef.current !== null) {
+      window.clearTimeout(titleLeavingTimerRef.current);
+      titleLeavingTimerRef.current = null;
+    }
     flyingRef.current = true;
     pausedRef.current = false;
     restingRef.current = false;
+    titleLeavingRef.current = true;
+    wakeRenderLoopRef.current();
+    requestShadowUpdateRef.current();
     setFlying(true);
     setPaused(false);
     setResting(false);
     setMenuOpen("");
     setHudOpen("");
+    setTitleReturning(false);
     // The painted sky fades out over the swoop down into the chase camera.
     setTitleLeaving(true);
-    window.setTimeout(() => setTitleLeaving(false), 1_400);
+    titleLeavingTimerRef.current = window.setTimeout(() => {
+      titleLeavingTimerRef.current = null;
+      titleLeavingRef.current = false;
+      setTitleLeaving(false);
+    }, 1_400);
     setSoundOn(await audioRef.current?.start() ?? false);
   }, []);
 
@@ -17330,7 +17482,7 @@ void main() {`,
   useEffect(() => {
     if (flying) return;
     const onTitleKey = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
       if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
       if (focusedControlClaim(event.target) !== "none") return;
       if (titleBeat === "title") {
@@ -17446,10 +17598,22 @@ void main() {`,
     flightActionsRef.current?.releaseInspection();
     sheetHoldRef.current = false;
     flyingRef.current = false;
+    titleLeavingRef.current = false;
     pausedRef.current = false;
     restingRef.current = false;
     driftRef.current = false;
     audioRef.current?.pause();
+    if (titleLeavingTimerRef.current !== null) {
+      window.clearTimeout(titleLeavingTimerRef.current);
+      titleLeavingTimerRef.current = null;
+    }
+    const currentBird = birdRef.current;
+    const key = ++birdActorSeqRef.current;
+    setCustomSkyActors([{ key, bird: currentBird, phase: "settled" }]);
+    setPickedSkyBird(currentBird);
+    setLeavingArt(null);
+    setTitleLeaving(false);
+    setTitleReturning(true);
     setFlying(false);
     setPaused(false);
     setResting(false);
@@ -17481,38 +17645,227 @@ void main() {`,
   const areaName = areaLabel ? placeName(locale, areaLabel) : t.launchAnywhere;
   const weatherIconKey = weatherIconName(weather.mode, skyIsDay);
   // Night and dusk skies get the dusk painting; every other hour opens at dawn.
-  const titleArt = skyPresetId === "dusk" || skyPresetId === "night" || (skyPresetId === "live" && !skyIsDay) ? "dusk" : "dawn";
-  // Clean sky plates carry each species as its own sprite layer so choosing a
-  // bird flies it into the scene along that bird's signature path while the
-  // previous bird banks away into the clouds.
-  const [skyBird, setSkyBird] = useState<BirdId>(birdId);
-  const [leavingSkyBird, setLeavingSkyBird] = useState<BirdId | null>(null);
-  const [birdEntranceSeq, setBirdEntranceSeq] = useState(0);
+  // Live mode uses the latched Dhaka solar check so `/api/weather` arriving or
+  // refreshing never yanks the welcome painting from dawn to dusk mid-visit.
+  const titleArt: "dawn" | "dusk" = skyPresetId === "dusk" || skyPresetId === "night" || (skyPresetId === "live" && !welcomeLiveIsDay) ? "dusk" : "dawn";
+  // Clean sky plates carry each species as its own articulated sprite layer so
+  // choosing a bird glides it in along its species flyway while the previous
+  // bird banks smoothly up-left from its exact live pose without teleporting.
+  // `openingBird` and `openingArt` are latched on hydration so picking a new
+  // bird or sky holds the currently displayed shot steady until decode finishes.
+  const [pickedSkyBird, setPickedSkyBird] = useState<BirdId | null>(null);
+  const skyBird: BirdId = pickedSkyBird ?? openingBird;
+  const [initialSettled, setInitialSettled] = useState(false);
+  const [customSkyActors, setCustomSkyActors] = useState<SkyBirdActor[] | null>(null);
+  const skyActors = useMemo<SkyBirdActor[]>(
+    () => customSkyActors ?? [
+      { key: 0, bird: skyBird, phase: initialSettled || prefersReducedMotion ? "settled" : "initial" },
+    ],
+    [customSkyActors, skyBird, initialSettled, prefersReducedMotion],
+  );
+  const [settledArt, setSettledArt] = useState<"dawn" | "dusk" | null>(null);
+  const displayedArt: "dawn" | "dusk" = settledArt ?? openingArt;
+  const [leavingArt, setLeavingArt] = useState<{ art: "dawn" | "dusk"; id: number; startOpacity: number; airTransform?: string; soarYTransform?: string } | null>(null);
+  const [decodedStage, setDecodedStage] = useState(false);
+  const stageReady = decodedStage || prefersReducedMotion;
+  const birdActorSeqRef = useRef(0);
+  const artFadeSeqRef = useRef(0);
+  const birdSwitchTokenRef = useRef(0);
+  const artSwitchTokenRef = useRef(0);
+  const leavingStageRef = useRef<HTMLDivElement>(null);
+  const actorNodesRef = useRef<Map<number, HTMLDivElement>>(new Map());
+  const departurePoseRef = useRef<Map<number, { transform: string; opacity: number }>>(new Map());
+  const animatedLeavingRef = useRef<Set<number>>(new Set());
+
+  // Decode the opening plate + sprite together so sky and bird reveal as one
+  // composed shot over the matching sky gradient (failing open on error or
+  // very slow networks without cutting short healthy broadband decodes).
+  useEffect(() => {
+    if (!hydrated || stageReady) return;
+    let active = true;
+    const plateUrl = openingArt === "dawn" && portraitPhone
+      ? "/title/sky-dawn-phone-clean.jpg"
+      : `/title/sky-${openingArt}-clean.jpg`;
+    const spriteUrl = `/title/bird-sky-${openingArt}-${openingBird}.png`;
+    const decodeImg = (src: string) => {
+      const img = new Image();
+      img.src = src;
+      return img.decode().catch(() => {});
+    };
+    const fallbackTimer = window.setTimeout(() => {
+      if (active) setDecodedStage(true);
+    }, 2_200);
+    void Promise.all([decodeImg(plateUrl), decodeImg(spriteUrl)]).then(() => {
+      window.clearTimeout(fallbackTimer);
+      if (active) setDecodedStage(true);
+    });
+    return () => {
+      active = false;
+      window.clearTimeout(fallbackTimer);
+    };
+  }, [hydrated, stageReady, openingArt, portraitPhone, openingBird]);
+
+  // Warm the portrait/landscape plates, both lighting sets of bird sprites, and
+  // the portrait picker cards so switching birds or sky presets never flashes blank.
   useEffect(() => {
     if (flying) return;
-    const phone = titleArt === "dawn" && window.matchMedia("(max-width: 700px) and (orientation: portrait)").matches;
-    const cleanUrl = phone ? "/title/sky-dawn-phone-clean.jpg" : `/title/sky-${titleArt}-clean.jpg`;
-    new Image().src = cleanUrl;
+    const primaryPlate = titleArt === "dawn" && portraitPhone
+      ? "/title/sky-dawn-phone-clean.jpg"
+      : `/title/sky-${titleArt}-clean.jpg`;
+    new Image().src = primaryPlate;
     for (const bird of BIRDS) {
       new Image().src = `/title/bird-sky-${titleArt}-${bird.id}.png`;
       new Image().src = `/title/card-${bird.id}.jpg`;
     }
-    let current = true;
-    const next = new Image();
-    next.src = `/title/bird-sky-${titleArt}-${birdId}.png`;
-    next.decode().catch(() => {}).then(() => {
-      if (current) setSkyBird(birdId);
+    const idlePreload = window.setTimeout(() => {
+      const otherArt = titleArt === "dawn" ? "dusk" : "dawn";
+      new Image().src = `/title/sky-${otherArt}-clean.jpg`;
+      if (portraitPhone) new Image().src = "/title/sky-dawn-phone-clean.jpg";
+      for (const bird of BIRDS) {
+        new Image().src = `/title/bird-sky-${otherArt}-${bird.id}.png`;
+      }
+    }, 500);
+    return () => window.clearTimeout(idlePreload);
+  }, [flying, titleArt, portraitPhone]);
+
+  // Smoothly dissolve the outgoing sky stage over the incoming one when the
+  // player explicitly switches between a daytime preset and dusk/night.
+  useEffect(() => {
+    if (!hydrated) return;
+    // Always invalidate any in-flight decode, even when returning to the
+    // currently displayed art (e.g. Dusk -> Dawn -> Dusk before Dawn decodes).
+    const token = ++artSwitchTokenRef.current;
+    if (flying && !titleLeaving) {
+      if (titleArt !== displayedArt || leavingArt !== null) {
+        queueMicrotask(() => {
+          if (token !== artSwitchTokenRef.current) return;
+          setLeavingArt(null);
+          setSettledArt(titleArt);
+        });
+      }
+      return;
+    }
+    if (titleArt === displayedArt) return;
+    const fromArt = displayedArt;
+    const nextPlateUrl = titleArt === "dawn" && portraitPhone
+      ? "/title/sky-dawn-phone-clean.jpg"
+      : `/title/sky-${titleArt}-clean.jpg`;
+    const nextSpriteUrl = `/title/bird-sky-${titleArt}-${skyBird}.png`;
+    const plate = new Image();
+    plate.src = nextPlateUrl;
+    const sprite = new Image();
+    sprite.src = nextSpriteUrl;
+    void Promise.all([plate.decode(), sprite.decode()]).then(() => {
+      if (token !== artSwitchTokenRef.current) return;
+      if (prefersReducedMotion || (flyingRef.current && !titleLeavingRef.current)) {
+        setLeavingArt(null);
+        setSettledArt(titleArt);
+        return;
+      }
+      // If reversing mid-crossfade, start the new top fade from the complement
+      // of the previous leaving layer's live opacity so the mix never jumps,
+      // and carry the active bird's soar transforms so it doesn't snap to phase 0.
+      let startOpacity = 1;
+      if (leavingStageRef.current) {
+        const liveOp = Number.parseFloat(window.getComputedStyle(leavingStageRef.current).opacity);
+        if (Number.isFinite(liveOp)) startOpacity = clamp(1 - liveOp, 0.05, 1);
+      }
+      let airTransform: string | undefined;
+      let soarYTransform: string | undefined;
+      const activeActor = skyActors.find((item) => item.phase !== "leaving");
+      const activeNode = activeActor ? actorNodesRef.current.get(activeActor.key) : null;
+      if (activeNode) {
+        const airEl = activeNode.querySelector<HTMLElement>(".sky-bird-air");
+        const soarYEl = activeNode.querySelector<HTMLElement>(".sky-bird-soar-y");
+        if (airEl) airTransform = window.getComputedStyle(airEl).transform;
+        if (soarYEl) soarYTransform = window.getComputedStyle(soarYEl).transform;
+      }
+      setLeavingArt({ art: fromArt, id: ++artFadeSeqRef.current, startOpacity, airTransform, soarYTransform });
+      setSettledArt(titleArt);
+    }).catch(() => {
+      if (token !== artSwitchTokenRef.current) return;
+      setLeavingArt(null);
+      setSettledArt(titleArt);
     });
-    return () => {
-      current = false;
-    };
-  }, [flying, titleArt, birdId]);
+  }, [hydrated, flying, titleLeaving, titleArt, displayedArt, leavingArt, portraitPhone, skyBird, skyActors, prefersReducedMotion]);
+
+  const retireLeavingActor = useCallback((actorKey: number) => {
+    departurePoseRef.current.delete(actorKey);
+    animatedLeavingRef.current.delete(actorKey);
+    setCustomSkyActors((prev) => (prev ? prev.filter((item) => item.key !== actorKey) : prev));
+  }, []);
+
+  useLayoutEffect(() => {
+    for (const actor of skyActors) {
+      if (actor.phase !== "leaving" || animatedLeavingRef.current.has(actor.key)) continue;
+      animatedLeavingRef.current.add(actor.key);
+      const el = actorNodesRef.current.get(actor.key);
+      const snap = departurePoseRef.current.get(actor.key);
+      const startTransform = snap?.transform ?? "translate3d(0, 0, 0) scale(1) rotate(0deg)";
+      const fromOpacity = snap?.opacity ?? 1;
+      if (!el || typeof el.animate !== "function") {
+        window.setTimeout(() => retireLeavingActor(actor.key), prefersReducedMotion ? 260 : 1_450);
+        continue;
+      }
+      const keyframes: Keyframe[] = prefersReducedMotion
+        ? [
+            { opacity: fromOpacity, transform: startTransform },
+            { opacity: 0, transform: startTransform },
+          ]
+        : [
+            { opacity: fromOpacity, transform: `${startTransform} translate3d(0%, 0%, 0) scale(1) rotate(0deg)`, offset: 0 },
+            { opacity: fromOpacity * 0.88, transform: `${startTransform} translate3d(-36%, -27%, 0) scale(0.83) rotate(-4.5deg)`, offset: 0.42 },
+            { opacity: 0, transform: `${startTransform} translate3d(-88%, -66%, 0) scale(0.6) rotate(-9.5deg)`, offset: 1 },
+          ];
+      const anim = el.animate(keyframes, {
+        duration: prefersReducedMotion ? 260 : 1_420,
+        easing: prefersReducedMotion ? "ease-out" : "cubic-bezier(0.24, 0.08, 0.26, 1)",
+        fill: "forwards",
+      });
+      const fallback = window.setTimeout(() => retireLeavingActor(actor.key), prefersReducedMotion ? 320 : 1_520);
+      anim.finished.catch(() => {}).finally(() => {
+        window.clearTimeout(fallback);
+        retireLeavingActor(actor.key);
+      });
+    }
+  }, [skyActors, prefersReducedMotion, retireLeavingActor]);
+
   const pickTitleBird = (nextId: BirdId) => {
-    if (skyBird !== nextId) setLeavingSkyBird(skyBird);
-    setSkyBird(nextId);
-    setBirdEntranceSeq((seq) => seq + 1);
+    if (nextId === birdId && skyBird === nextId) return;
     chooseBird(nextId);
-    setMenuOpen("");
+    const token = ++birdSwitchTokenRef.current;
+    if (skyBird === nextId) return;
+    const img = new Image();
+    img.src = `/title/bird-sky-${displayedArt}-${nextId}.png`;
+    img.decode().catch(() => {
+      if (!img.complete || img.naturalWidth === 0) throw new Error("Sprite unavailable");
+    }).then(() => {
+      if (token !== birdSwitchTokenRef.current) return;
+      // Snapshot live pose of any active actor before React switches its class
+      // to `leaving`, so interrupted entrances glide on without a 1-frame snap.
+      for (const [key, node] of actorNodesRef.current.entries()) {
+        if (animatedLeavingRef.current.has(key)) continue;
+        const computed = window.getComputedStyle(node);
+        const rawOpacity = Number.parseFloat(computed.opacity);
+        departurePoseRef.current.set(key, {
+          transform: computed.transform && computed.transform !== "none"
+            ? computed.transform
+            : "translate3d(0, 0, 0) scale(1) rotate(0deg)",
+          opacity: Number.isFinite(rawOpacity) ? clamp(rawOpacity, 0, 1) : 1,
+        });
+      }
+      setPickedSkyBird(nextId);
+      setCustomSkyActors((prev) => {
+        const base = prev ?? [{ key: 0, bird: skyBird, phase: initialSettled || prefersReducedMotion ? "settled" : "initial" }];
+        const active = base.find((item) => item.phase !== "leaving");
+        if (active?.bird === nextId) return base;
+        const nextKey = ++birdActorSeqRef.current;
+        const departing = base
+          .map((item) => (item.phase === "leaving" ? item : { ...item, phase: "leaving" as const }))
+          .slice(-3);
+        return [...departing, { key: nextKey, bird: nextId, phase: prefersReducedMotion ? "settled" : "entering", entered: !prefersReducedMotion }];
+      });
+    }).catch(() => {});
   };
   const temperature = `${localDigits(locale, Math.round(weather.temperature))}°`;
   const radioActive = radioStatus === "playing" || radioStatus === "buffering";
@@ -17540,6 +17893,31 @@ void main() {`,
       top: `${50 + clamp(world.y / FLIGHT_EXTENT.z, -1, 1) * 43}%`,
     };
   };
+  const renderSkyBirdParts = (frozenAirTransform?: string, frozenSoarYTransform?: string) => (
+    <span className="sky-bird-air" style={frozenAirTransform && frozenAirTransform !== "none" ? { animation: "none", transform: frozenAirTransform } : undefined}>
+      <span className="sky-bird-soar-y" style={frozenSoarYTransform && frozenSoarYTransform !== "none" ? { animation: "none", transform: frozenSoarYTransform } : undefined}>
+        <span className="sky-bird-wing">
+          <i className="sky-bird-part sky-bird-wing-l" />
+          <i className="sky-bird-part sky-bird-wing-r" />
+          <i className="sky-bird-part sky-bird-body" />
+        </span>
+      </span>
+    </span>
+  );
+
+  const onMenuListKeyDown = (id: "bird" | "site" | "sky", event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (id !== "bird") return;
+    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button.bird-card"));
+    const currentIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (currentIndex === -1 || buttons.length === 0) return;
+    event.preventDefault();
+    const delta = event.key === "ArrowRight" ? 1 : -1;
+    const nextButton = buttons[(currentIndex + delta + buttons.length) % buttons.length];
+    nextButton?.focus();
+    nextButton?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+  };
+
   const menuTile = (id: "bird" | "site" | "sky", label: string, value: ReactNode, sub: string, list: ReactNode) => (
     <div className={`menu-w menu-${id}${menuOpen === id ? " open" : ""}`}>
       <button
@@ -17554,7 +17932,7 @@ void main() {`,
         <span className="tile-s">{sub}</span>
         <HudIcon name="chev" className="hud-chev" />
       </button>
-      <div className="menu-list" id={`menu-list-${id}`} role="group" aria-label={label}>{list}</div>
+      <div className="menu-list" id={`menu-list-${id}`} role="group" aria-label={label} onKeyDown={(event) => onMenuListKeyDown(id, event)}>{list}</div>
     </div>
   );
 
@@ -17576,31 +17954,56 @@ void main() {`,
 
       {(!flying || titleLeaving) && (
         <section
-          className={`title-screen beat-${titleBeat}${flying ? " leaving" : ""}`}
+          className={`title-screen beat-${titleBeat}${flying ? " leaving" : titleReturning ? " returning" : ""}`}
           aria-label={t.titleScreen}
+          onAnimationEnd={(event) => {
+            if (event.target === event.currentTarget && titleReturning) setTitleReturning(false);
+          }}
           onClick={(event) => {
             if (titleBeat === "title" && !(event.target as Element).closest("button, a")) setTitleBeat("menu");
           }}
         >
-          <div className="title-sky" data-art={titleArt} data-bird={skyBird} aria-hidden="true">
-            <div className="title-sky-stage">
-              {leavingSkyBird && (
-                <div
-                  key={`out-${leavingSkyBird}-${birdEntranceSeq}`}
-                  className="sky-bird leaving"
-                  data-bird={leavingSkyBird}
-                  onAnimationEnd={() => setLeavingSkyBird((cur) => (cur === leavingSkyBird ? null : cur))}
-                >
-                  <span className="sky-bird-wing"><i className="sky-bird-sprite" /></span>
-                </div>
-              )}
+          <div className="title-sky" data-art={titleArt} data-bird={skyBird} data-hydrated={hydrated || undefined} data-ready={stageReady || undefined} aria-hidden="true">
+            {leavingArt && !prefersReducedMotion && (
               <div
-                key={`in-${skyBird}-${birdEntranceSeq}`}
-                className={`sky-bird ${birdEntranceSeq > 0 ? "entering" : "initial"}`}
-                data-bird={skyBird}
+                key={`stage-out-${leavingArt.id}`}
+                ref={leavingStageRef}
+                className="title-sky-stage leaving-art"
+                data-stage-art={leavingArt.art}
+                style={{ "--stage-leave-from": String(leavingArt.startOpacity) } as CSSProperties}
+                onAnimationEnd={(event) => {
+                  if (event.target === event.currentTarget) setLeavingArt((cur) => (cur?.id === leavingArt.id ? null : cur));
+                }}
               >
-                <span className="sky-bird-wing"><i className="sky-bird-sprite" /></span>
+                <div className="sky-bird settled" data-bird={skyBird}>
+                  {renderSkyBirdParts(leavingArt.airTransform, leavingArt.soarYTransform)}
+                </div>
               </div>
+            )}
+            <div className="title-sky-stage" data-stage-art={hydrated ? displayedArt : undefined}>
+              {skyActors.map((actor) => (
+                <div
+                  key={`actor-${actor.key}`}
+                  ref={(node) => {
+                    if (node) actorNodesRef.current.set(actor.key, node);
+                    else actorNodesRef.current.delete(actor.key);
+                  }}
+                  className={`sky-bird ${actor.phase}`}
+                  data-bird={actor.bird}
+                  data-entered={actor.entered || undefined}
+                  onAnimationEnd={(event) => {
+                    if (event.target !== event.currentTarget) return;
+                    if (actor.phase === "initial") {
+                      if (actor.key === 0 && !customSkyActors) setInitialSettled(true);
+                      setCustomSkyActors((prev) => (prev ? prev.map((item) => (item.key === actor.key && item.phase !== "leaving" ? { ...item, phase: "settled" } : item)) : prev));
+                    } else if (actor.phase === "entering") {
+                      setCustomSkyActors((prev) => (prev ? prev.map((item) => (item.key === actor.key && item.phase !== "leaving" ? { ...item, phase: "settled" } : item)) : prev));
+                    }
+                  }}
+                >
+                  {renderSkyBirdParts()}
+                </div>
+              ))}
             </div>
           </div>
           <div className="title-shade" aria-hidden="true" />
