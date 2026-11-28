@@ -235,8 +235,8 @@ test("keeps the finished flight experience free of starter preview code", async 
   // Committing from the approach zone must fly the bird in and settle it.
   assert.match(component, /landingCommit = approachPerch/);
   assert.match(component, /distanceTo\(landingCommit\.position\) < LANDING_CAPTURE_DISTANCE/);
-  // Clipping a facade used to accelerate the bird to 28 m/s mid-approach.
-  assert.match(component, /speed = Math\.max\(approachPerch \? LANDING_FLARE_SPEED : 28/);
+  // Clipping a facade used to accelerate the bird to 28 m/s mid-approach or slow glide.
+  assert.match(component, /speed = Math\.max\(approachPerch \? LANDING_FLARE_SPEED : BRAKE_SPEED/);
 
   // Title screen: an attract camera and a press-start, not a held frame.
   assert.match(component, /if \(!flyingRef\.current\) \{/);
@@ -621,4 +621,53 @@ test("horizontal bird picker ships portrait cards, sky sprites and per-bird anim
     assert.match(css, new RegExp(`@keyframes bird-enter-${bird.id}\\b`), `${bird.id} missing entrance animation`);
     assert.match(css, new RegExp(`@keyframes bird-flap-${bird.id}\\b`), `${bird.id} missing wing animation`);
   }
+});
+
+test("keeps flight pacing, audio, world markers and scenic drift calm and relaxing", async () => {
+  const [component, css] = await Promise.all([
+    readFile(new URL("../app/BirdFlight.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  // Unhurried cruise speed, multi-step rooftop updraft cushion, and Scenic Drift
+  // with unmodified shortcut guard and landing-approach suppression while drifting.
+  assert.match(component, /let rooftopUpdraft = 0;/);
+  assert.match(component, /updraftSamplesX\[s\] - b\.x/);
+  assert.match(component, /manualClimb >= -0\.05 && !landingCommit && !approachPerch && !nearestPerch/);
+  assert.match(component, /if \(driftPassive\) continue;/);
+  assert.match(component, /landingCommit = approachPerch \?\? silentApproachPerch/);
+  assert.match(component, /const toggleDrift = useCallback/);
+  assert.match(component, /if \(event\.metaKey \|\| event\.ctrlKey \|\| event\.altKey\) return;\s*\n[\s\S]{0,450}event\.code === "KeyG"/);
+  assert.match(component, /<HudIcon name="drift" \/>/);
+
+  // Reduced-motion and pause respect on the resting panorama, retuned first-person
+  // camera lead, and no high-frequency camera shake, neon X-ray rings, or scanlines.
+  assert.match(component, /const autoSway = reducedMotion \? 0 : Math\.sin\(sceneTime/);
+  assert.match(component, /3\.1 \+ speed \* 0\.105/);
+  assert.doesNotMatch(component, /Math\.sin\(elapsedTime \* 43\)/);
+  assert.doesNotMatch(component, /0xd8ff62/);
+  assert.doesNotMatch(component, /#ffcc5b/);
+  assert.doesNotMatch(css, /repeating-linear-gradient/);
+
+  // Metro rebuild unregisters disposed station sprites from worldLabels, and
+  // generative sky harmony ducks quickly under Sky Radio.
+  assert.match(component, /if \(removedSprites\.has\(worldLabels\[i\]\.sprite\)\) worldLabels\.splice\(i, 1\)/);
+  assert.match(component, /const scheduleSkyHarmony/);
+  assert.match(component, /radioDucking \? 0\.25 : 1\.4/);
+
+  // Smooth two-stage altitude/climb camera curve, progressive core-first tile
+  // reveal with unbroken outer horizon mass, and extended night-window fade.
+  assert.match(component, /highStage1 = THREE\.MathUtils\.lerp\(highStage1/);
+  assert.match(component, /smoothedHighAmount = THREE\.MathUtils\.lerp\(smoothedHighAmount, highStage1/);
+  assert.match(component, /slopeStage1 = THREE\.MathUtils\.lerp\(slopeStage1/);
+  assert.match(component, /smoothedCameraSlope = THREE\.MathUtils\.lerp\(smoothedCameraSlope, slopeStage1/);
+  assert.match(component, /HORIZON_MASS_INNER_RADIUS\.value = 3_080/);
+  assert.match(component, /HORIZON_MASS_ANCHOR\.value\.set/);
+  assert.match(component, /proceduralTiles\.buildOuterTiles\(/);
+  assert.match(component, /if \(worldReveal && !pausedRef\.current\)/);
+  assert.match(component, /worldReveal\.progress = Math\.min\(1, worldReveal\.progress \+ dt \/ 1\.8\)/);
+  assert.match(component, /verticalGroup\.name = "OSM vertical skyline"/);
+  assert.match(component, /disposeFallbackGroups\(worldReveal\.fallbackGroups\)/);
+  assert.match(component, /bevHorizonFade/);
+  assert.match(css, /\.hud-chip\.hud-drift-chip/);
 });

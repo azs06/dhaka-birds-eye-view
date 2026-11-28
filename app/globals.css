@@ -36,22 +36,24 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .flight-shell[lang="bn"] .num { font-family: var(--font-bangla), sans-serif; }
 kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; padding: 0 6px; border-radius: 5px; border: 1px solid rgba(246,240,225,.5); font-size: 12px; font-weight: 600; line-height: 1; }
 .hud-icon { width: 18px; height: 18px; flex: none; display: block; }
-.flight-shell::before { content: ""; position: absolute; z-index: 2; inset: 0; pointer-events: none; opacity: .26; background-image: repeating-linear-gradient(7deg, rgba(69,53,34,.08) 0 1px, transparent 1px 5px), radial-gradient(circle at 22% 31%, rgba(255,240,196,.2), transparent 28%), radial-gradient(circle at 76% 68%, rgba(124,50,59,.12), transparent 24%); mix-blend-mode: soft-light; }
+.flight-shell::before { content: ""; position: absolute; z-index: 2; inset: 0; pointer-events: none; opacity: .14; background-image: radial-gradient(circle at 24% 26%, rgba(255,238,204,.24), transparent 36%), radial-gradient(circle at 78% 72%, rgba(169,211,203,.12), transparent 32%); mix-blend-mode: soft-light; }
 .world { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
-.world canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: block; filter: saturate(1.02) contrast(1.015); }
-.atmosphere { position: absolute; inset: 0; pointer-events: none; background: radial-gradient(circle at 18% 48%, rgba(12, 30, 22, .28), transparent 46%), linear-gradient(180deg, rgba(255,221,169,.14), transparent 30%, transparent 72%, rgba(20,42,34,.2)); mix-blend-mode: multiply; transition: background .9s ease, opacity .9s ease; }
-.atmosphere[data-weather="cloudy"] { background: linear-gradient(180deg, rgba(41,59,61,.17), rgba(24,43,40,.07) 54%, rgba(17,35,30,.24)); }
-.atmosphere[data-weather="rain"], .atmosphere[data-weather="drizzle"] { background: radial-gradient(circle at 50% 42%, transparent 22%, rgba(15,35,40,.2) 100%), linear-gradient(180deg, rgba(21,42,48,.25), rgba(8,27,29,.3)); }
-.atmosphere[data-weather="storm"] { background: radial-gradient(circle at 50% 40%, transparent 14%, rgba(4,17,24,.34) 100%), linear-gradient(180deg, rgba(8,24,31,.36), rgba(3,15,20,.42)); }
-.atmosphere[data-weather="fog"] { background: linear-gradient(180deg, rgba(220,229,222,.16), rgba(170,187,180,.2)); mix-blend-mode: screen; }
-.atmosphere[data-daylight="night"] { background: radial-gradient(circle at 50% 44%, transparent 32%, rgba(0,8,13,.11) 100%), linear-gradient(180deg, rgba(2,12,20,.035), rgba(0,6,10,.09)); }
-.flight-dynamics { position: absolute; z-index: 2; inset: -4%; pointer-events: none; opacity: 0; background: radial-gradient(circle at 50% 47%, transparent 22%, rgba(215,255,244,.045) 52%, rgba(8,30,27,.34) 100%); box-shadow: inset 0 0 120px rgba(5,25,22,.34); mix-blend-mode: screen; will-change: opacity, transform; transition: opacity .1s linear; }
+.world canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: block; filter: saturate(1.03); }
+.atmosphere { position: absolute; inset: 0; pointer-events: none; background: linear-gradient(180deg, rgba(255,228,186,.08), transparent 34%, transparent 76%, rgba(34,28,24,.09)); mix-blend-mode: multiply; transition: background 1.4s ease, opacity 1.4s ease; }
+.atmosphere[data-weather="cloudy"] { background: linear-gradient(180deg, rgba(226,220,208,.07), transparent 56%, rgba(32,36,34,.11)); }
+.atmosphere[data-weather="rain"], .atmosphere[data-weather="drizzle"] { background: radial-gradient(circle at 50% 42%, transparent 32%, rgba(18,36,40,.14) 100%), linear-gradient(180deg, rgba(26,46,50,.15), rgba(12,28,30,.18)); }
+.atmosphere[data-weather="storm"] { background: radial-gradient(circle at 50% 40%, transparent 24%, rgba(8,22,28,.22) 100%), linear-gradient(180deg, rgba(12,28,34,.24), rgba(6,18,22,.28)); }
+.atmosphere[data-weather="fog"] { background: linear-gradient(180deg, rgba(234,230,220,.14), rgba(196,200,192,.16)); mix-blend-mode: screen; }
+.atmosphere[data-daylight="night"] { background: radial-gradient(circle at 50% 44%, transparent 38%, rgba(2,10,18,.1) 100%), linear-gradient(180deg, rgba(4,14,24,.03), rgba(2,8,14,.08)); }
+.flight-dynamics { position: absolute; z-index: 2; inset: -4%; pointer-events: none; opacity: 0; background: radial-gradient(circle at 50% 47%, transparent 42%, rgba(215,255,244,.03) 68%, rgba(16,32,30,.16) 100%); mix-blend-mode: screen; will-change: opacity, transform; transition: opacity .35s ease; }
 
 /* ---------- the one surface ---------- */
-.hud { position: absolute; inset: 0; z-index: 4; pointer-events: none; transition: opacity .3s; }
+.hud { position: absolute; inset: 0; z-index: 4; pointer-events: none; transition: opacity .45s ease; }
 .hud > * { pointer-events: auto; }
-.hud-chip { height: 44px; display: inline-flex; align-items: center; gap: 8px; padding: 0 15px; border-radius: 22px; background: var(--glass); -webkit-backdrop-filter: blur(14px) saturate(1.15); backdrop-filter: blur(14px) saturate(1.15); box-shadow: inset 0 0 0 1px var(--line), 0 6px 18px rgba(22,12,8,.16); color: var(--paper); font-size: 15px; font-weight: 600; white-space: nowrap; transition: background .15s, opacity .4s; }
+.hud-chip { height: 44px; display: inline-flex; align-items: center; gap: 8px; padding: 0 15px; border-radius: 22px; background: var(--glass); -webkit-backdrop-filter: blur(14px) saturate(1.15); backdrop-filter: blur(14px) saturate(1.15); box-shadow: inset 0 0 0 1px var(--line), 0 6px 18px rgba(22,12,8,.16); color: var(--paper); font-size: 15px; font-weight: 600; white-space: nowrap; transition: background .2s, box-shadow .2s, opacity .55s ease; }
 .hud-chip:hover { background: var(--glass-solid); }
+.hud-chip.active { background: rgba(63,124,128,.76); box-shadow: inset 0 0 0 1px rgba(169,211,203,.48), 0 6px 18px rgba(22,12,8,.18); color: var(--chalk); }
+.hud-chip.active:hover { background: rgba(63,124,128,.9); }
 .hud-chip.icon { width: 44px; padding: 0; justify-content: center; }
 .chip-sep { width: 1px; height: 18px; background: var(--line); }
 .hud-chev { width: 10px; height: 10px; flex: none; opacity: .75; transition: transform .2s var(--ease); }
@@ -94,12 +96,20 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
 .hud-btn kbd { margin-left: auto; }
 .hud-rule { height: 1px; margin: 10px 0; background: var(--line); }
 .eq { display: inline-flex; align-items: flex-end; gap: 2px; height: 13px; }
-.eq i { width: 3px; border-radius: 1px; background: var(--mist); transform-origin: bottom; animation: eq 1.1s ease-in-out infinite; }
-.eq i:nth-child(1) { height: 6px; } .eq i:nth-child(2) { height: 12px; animation-delay: -.4s; } .eq i:nth-child(3) { height: 8px; animation-delay: -.7s; }
+.eq i { width: 3px; border-radius: 1px; background: var(--mist); transform-origin: bottom; animation: eq 1.6s ease-in-out infinite; }
+.eq i:nth-child(1) { height: 6px; } .eq i:nth-child(2) { height: 12px; animation-delay: -.5s; } .eq i:nth-child(3) { height: 8px; animation-delay: -.95s; }
 @keyframes eq { 50% { transform: scaleY(.45); } }
 
 /* ---------- top left: place, weather, sky, radio ---------- */
-.hud-place { top: 16px; left: 16px; }
+.hud-place { top: 16px; left: 16px; max-width: calc(100vw - 364px); }
+.hud-place > .hud-chip { max-width: 100%; }
+.hud-place .place-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.hud-place .place-eq { display: none; }
+@media (max-width: 980px) {
+  .hud-place { max-width: calc(100vw - 240px); }
+  .hud-chip.hud-drift-chip { width: 44px; padding: 0; justify-content: center; }
+  .hud-drift-text { display: none; }
+}
 .hud-place .hud-panel { top: 52px; left: 0; width: 372px; max-height: calc(100vh - 96px); overflow-y: auto; transform-origin: 22px -10px; }
 .wx-line { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: -2px; color: var(--soft); font-size: 14.5px; }
 .wx-line span { display: inline-flex; align-items: center; gap: 6px; }
@@ -186,14 +196,15 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
 .hud-credit { position: absolute; right: 2px; bottom: -14px; color: rgba(251,245,232,.8); font-size: 10.5px; text-decoration: none; text-shadow: 0 1px 4px rgba(20,10,6,.6); white-space: nowrap; transition: opacity .4s; }
 
 /* ---------- contextual: land, look, rest ---------- */
-.perch-prompt { position: absolute; z-index: 3; left: 50%; bottom: 104px; height: 50px; display: flex; align-items: center; gap: 12px; padding: 0 20px 0 8px; border-radius: 25px; background: var(--glass); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); box-shadow: inset 0 0 0 1px var(--line); color: var(--paper); font-size: 16px; font-weight: 600; white-space: nowrap; opacity: 0; transform: translate(-50%, 12px); pointer-events: none; transition: opacity .2s, transform .2s var(--ease), background .2s; }
+.perch-prompt { position: absolute; z-index: 3; left: 50%; bottom: 104px; max-width: calc(100vw - 24px); height: 50px; display: flex; align-items: center; gap: 12px; padding: 0 20px 0 8px; border-radius: 25px; background: var(--glass); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); box-shadow: inset 0 0 0 1px var(--line); color: var(--paper); font-size: 16px; font-weight: 600; white-space: nowrap; opacity: 0; transform: translate(-50%, 12px); pointer-events: none; transition: opacity .2s, transform .2s var(--ease), background .2s; }
 .perch-prompt[data-visible="true"] { opacity: 1; transform: translate(-50%, 0); }
-.perch-prompt kbd { width: 34px; height: 34px; border: 0; border-radius: 17px; background: var(--paper); color: var(--kohl); font-size: 14px; }
+.perch-prompt kbd { width: 34px; height: 34px; flex: none; border: 0; border-radius: 17px; background: var(--paper); color: var(--kohl); font-size: 14px; }
 .perch-prompt[data-state="ready"], .perch-prompt[data-state="commit"] { background: var(--brick); box-shadow: 0 2px 0 var(--brick-2), 0 10px 26px rgba(70,20,10,.3); color: var(--chalk); }
 .perch-prompt[data-state="ready"] kbd, .perch-prompt[data-state="commit"] kbd { background: var(--chalk); color: var(--brick); }
-.perch-prompt[data-state="commit"] { animation: perch-commit .9s ease-in-out infinite; }
+.perch-prompt[data-state="commit"] { animation: perch-commit 2.2s ease-in-out infinite; }
 @keyframes perch-commit { 50% { background: var(--brick-2); } }
-.perch-range { font-style: normal; font-weight: 500; opacity: .9; }
+.perch-range { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-style: normal; font-weight: 500; opacity: .9; }
+.perch-prompt[data-state="rest"] .perch-range { font-family: var(--font-display), sans-serif; font-size: 13px; letter-spacing: .04em; color: var(--soft); }
 .perch-range:empty { display: none; }
 .inspect-exit { position: absolute; z-index: 3; left: 50%; top: 16px; transform: translateX(-50%); gap: 12px; }
 .inspect-exit span { color: var(--soft); font-weight: 500; }
@@ -233,7 +244,7 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
    Beat one is the sky alone, drifting, with the name and "press any key".
    Beat two raises a slim bar of tiles from the bottom edge; the upper two
    thirds of the sky stay clear. */
-.title-screen { position: absolute; inset: 0; z-index: 6; overflow: hidden; color: var(--chalk); transition: opacity .9s ease; }
+.title-screen { position: absolute; inset: 0; z-index: 6; overflow: hidden; color: var(--chalk); transition: opacity 1.35s cubic-bezier(.22, .61, .36, 1); }
 .title-screen.leaving { opacity: 0; pointer-events: none; }
 /* Clean painted sky plate + independent bird sprite layer, so each species can
    fly into the sky along its own path while drifting together with the clouds. */
@@ -443,8 +454,10 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
 
 /* ================= phone ================= */
 @media (max-width: 700px) {
-  .hud-place { top: max(12px, env(safe-area-inset-top)); left: 12px; }
-  .hud-more { top: max(12px, env(safe-area-inset-top)); right: 12px; }
+  .hud-place { top: max(12px, env(safe-area-inset-top)); left: 12px; max-width: calc(100vw - 178px); }
+  .hud-place .place-eq { display: inline-flex; }
+  .hud-more { top: max(12px, env(safe-area-inset-top)); right: 12px; gap: 6px; }
+  .hud-more .hud-radio-quick { display: none; }
   .hud-chip { padding: 0 13px; font-size: 14.5px; }
   .hud-readout { top: calc(max(12px, env(safe-area-inset-top)) + 52px); left: 12px; bottom: auto; }
   .readout-chip { height: 44px; gap: 9px; padding: 0 14px; border-radius: 22px; }

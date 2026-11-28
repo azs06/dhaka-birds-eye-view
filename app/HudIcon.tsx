@@ -7,7 +7,8 @@ import type { Bird } from "./birds";
 export type HudIconName =
   | "brand" | "sun" | "moon" | "rain" | "cloud" | "storm" | "fog"
   | "sound" | "mute" | "pause" | "play" | "share" | "prev" | "next" | "more"
-  | "help" | "check" | "pin" | "up" | "down" | "chev" | "close" | "home" | "lang";
+  | "help" | "check" | "pin" | "up" | "down" | "chev" | "close" | "home" | "lang"
+  | "drift" | "radio";
 
 const PATHS: Record<HudIconName, { viewBox: string; body: ReactNode }> = {
   brand: {
@@ -140,6 +141,25 @@ const PATHS: Record<HudIconName, { viewBox: string; body: ReactNode }> = {
       <g fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
         <circle cx="10" cy="10" r="7.2" />
         <path d="M2.8 10h14.4M10 2.8c2.2 2.2 2.2 12.2 0 14.4M10 2.8c-2.2 2.2-2.2 12.2 0 14.4" />
+      </g>
+    ),
+  },
+  drift: {
+    viewBox: "0 0 20 20",
+    body: (
+      <g fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+        <path d="M2.5 8.2c2.8 0 4.2-2.2 7-2.2 2.2 0 3.5 1.4 3.5 2.7 0 1.4-1.1 2.3-2.4 2.3-1.1 0-1.9-.7-1.9-1.6" />
+        <path d="M2.5 12.4c3.4 0 5.4 2 8.8 2 2.8 0 5.2-1.4 6.2-3.2" />
+      </g>
+    ),
+  },
+  radio: {
+    viewBox: "0 0 20 20",
+    body: (
+      <g fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M8 14.5V5.6l8-1.8v9.2" />
+        <circle cx="5.8" cy="14.5" r="2.2" fill="currentColor" fillOpacity=".2" />
+        <circle cx="13.8" cy="13" r="2.2" fill="currentColor" fillOpacity=".2" />
       </g>
     ),
   },

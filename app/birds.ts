@@ -25,12 +25,12 @@ export type Bird = {
 };
 
 export const BIRDS: Bird[] = [
-  { id: "crow", model: "/models/dhaka-house-crow.glb", name: "birdCrow", note: "birdCrowNote", swatch: ["#1d232b", "#82827d", "#14171a"], scale: 0.92, restLift: 0, flapRate: 1, cruiseFlap: 0.16 },
-  { id: "doel", model: "/models/bird-doel.glb", name: "birdDoel", note: "birdDoelNote", swatch: ["#1c2333", "#eeece4", "#15171b"], scale: 0.74, restLift: -0.25, flapRate: 1.4, cruiseFlap: 0.3 },
-  { id: "shalik", model: "/models/bird-shalik.glb", name: "birdShalik", note: "birdShalikNote", swatch: ["#74513a", "#1f2126", "#e6b422"], scale: 0.8, restLift: -0.14, flapRate: 1.25, cruiseFlap: 0.26 },
-  { id: "chil", model: "/models/bird-chil.glb", name: "birdChil", note: "birdChilNote", swatch: ["#6c4c36", "#a98b68", "#dcb63c"], scale: 1.1, restLift: 0.2, flapRate: 0.72, cruiseFlap: 0.05 },
-  { id: "tiya", model: "/models/bird-tiya.glb", name: "birdTiya", note: "birdTiyaNote", swatch: ["#62b03c", "#3fa9a6", "#d43c30"], scale: 0.82, restLift: -0.17, flapRate: 1.35, cruiseFlap: 0.3 },
-  { id: "machhranga", model: "/models/bird-machhranga.glb", name: "birdMachhranga", note: "birdMachhrangaNote", swatch: ["#2aa6c8", "#8d4c2b", "#d2422e"], scale: 0.8, restLift: -0.16, flapRate: 1.3, cruiseFlap: 0.28 },
+  { id: "crow", model: "/models/dhaka-house-crow.glb", name: "birdCrow", note: "birdCrowNote", swatch: ["#1d232b", "#82827d", "#14171a"], scale: 0.92, restLift: 0, flapRate: 0.86, cruiseFlap: 0.1 },
+  { id: "doel", model: "/models/bird-doel.glb", name: "birdDoel", note: "birdDoelNote", swatch: ["#1c2333", "#eeece4", "#15171b"], scale: 0.74, restLift: -0.25, flapRate: 1.12, cruiseFlap: 0.18 },
+  { id: "shalik", model: "/models/bird-shalik.glb", name: "birdShalik", note: "birdShalikNote", swatch: ["#74513a", "#1f2126", "#e6b422"], scale: 0.8, restLift: -0.14, flapRate: 1.02, cruiseFlap: 0.15 },
+  { id: "chil", model: "/models/bird-chil.glb", name: "birdChil", note: "birdChilNote", swatch: ["#6c4c36", "#a98b68", "#dcb63c"], scale: 1.1, restLift: 0.2, flapRate: 0.66, cruiseFlap: 0.04 },
+  { id: "tiya", model: "/models/bird-tiya.glb", name: "birdTiya", note: "birdTiyaNote", swatch: ["#62b03c", "#3fa9a6", "#d43c30"], scale: 0.82, restLift: -0.17, flapRate: 1.1, cruiseFlap: 0.18 },
+  { id: "machhranga", model: "/models/bird-machhranga.glb", name: "birdMachhranga", note: "birdMachhrangaNote", swatch: ["#2aa6c8", "#8d4c2b", "#d2422e"], scale: 0.8, restLift: -0.16, flapRate: 1.05, cruiseFlap: 0.16 },
 ];
 
 export const DEFAULT_BIRD: BirdId = "crow";

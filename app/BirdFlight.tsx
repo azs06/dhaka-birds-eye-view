@@ -254,7 +254,7 @@ type FlightAudio = {
   wingbeat: (strength: number) => void;
   land: () => void;
   thunder: (strength: number, delay: number) => void;
-  setFlight: (speed: number, altitude: number, verticalSpeed: number) => void;
+  setFlight: (speed: number, altitude: number, verticalSpeed: number, resting?: boolean) => void;
   setWeather: (mode: WeatherMode, precipitation: number) => void;
   setRadioDucking: (active: boolean) => void;
   /** The player's volume for the world's sound: 1 is the designed level. */
@@ -306,6 +306,13 @@ type WeatherVfx = {
   dispose: () => void;
 };
 type SkyPreset = { id: string; label: string; hour: number | null };
+type WorldLabelEntry = {
+  sprite: THREE.Sprite;
+  fadeNear: number;
+  fadeFar: number;
+  maxOpacity: number;
+  redraw: () => void;
+};
 type TrafficSimulation = {
   update: (dt: number, frameMs: number) => void;
   /** Where the viewer is, so a share of the vehicles can keep to roads nearby. */
@@ -346,8 +353,8 @@ const MAP_CENTER = { lat: 23.7715, lon: 90.4165 };
 const FLIGHT_EXTENT = { x: 12_300, z: 14_800 };
 const COLLISION_CELL_SIZE = 180;
 const BRAKE_SPEED = 18;
-const CRUISE_SPEED = 44;
-const BOOST_SPEED = 78;
+const CRUISE_SPEED = 29;
+const BOOST_SPEED = 54;
 const DEFAULT_FLIGHT_ALTITUDE = 130;
 const MIN_FLIGHT_ALTITUDE = 10;
 const MAX_FLIGHT_ALTITUDE = 650;
@@ -370,19 +377,18 @@ const MIN_CEILING_CLIMB_SPEED = 1.8;
 const LANDMARK_LANDING_RADIUS = 34;
 const TREE_LANDING_RADIUS = 26;
 // A crow spots its perch long before it reaches it and spends the last stretch
-// bleeding off speed. Cruise is 44 m/s, so an unassisted bird crossed the old
-// 27 m capture sphere in about a second — far too little to react. These three
-// radii give the approach a shape: notice, flare, then land.
+// bleeding off speed. These radii give the approach a calm, unhurried shape:
+// notice, flare, then settle.
 const LANDING_APPROACH_RADIUS = 200;
 const LANDING_FLARE_RADIUS = 70;
 // Speeds held at the edge of the approach cone and at the perch itself.
-const LANDING_APPROACH_SPEED = 27;
-const LANDING_FLARE_SPEED = 12;
+const LANDING_APPROACH_SPEED = 22;
+const LANDING_FLARE_SPEED = 11;
 // Only perches inside this forward cone count as an approach target, so merely
 // passing a rooftop never grabs the throttle.
 const LANDING_APPROACH_COS = 0.5;
 // Committed landings fly themselves in; these bound how that glide behaves.
-const LANDING_COMMIT_SPEED = 21;
+const LANDING_COMMIT_SPEED = 19;
 const LANDING_CAPTURE_DISTANCE = 4.5;
 // Tree perches are spatially hashed so the per-frame nearest-perch search only
 // touches the 3x3 cells around the bird instead of every tree in the city.
@@ -1445,33 +1451,40 @@ function buildColliderGrid(colliders: BuildingCollider[]) {
   return grid;
 }
 
-function createMainThreadYielder(budgetMs = 6) {
+function createMainThreadYielder(budgetMs = 10) {
   let deadline = performance.now() + budgetMs;
-  return async (isCancelled: () => boolean) => {
+  const yieldIfNeeded = async (isCancelled: () => boolean) => {
     if (performance.now() < deadline) return;
     await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
     if (isCancelled()) throw new DOMException("Map build cancelled", "AbortError");
     deadline = performance.now() + budgetMs;
   };
+  return Object.assign(yieldIfNeeded, {
+    due: () => performance.now() >= deadline,
+  });
+}
+
+function insertColliderIntoGrid(grid: Map<string, BuildingCollider[]>, collider: BuildingCollider) {
+  const minX = Math.floor((collider.x - collider.halfWidth) / COLLISION_CELL_SIZE);
+  const maxX = Math.floor((collider.x + collider.halfWidth) / COLLISION_CELL_SIZE);
+  const minZ = Math.floor((collider.z - collider.halfDepth) / COLLISION_CELL_SIZE);
+  const maxZ = Math.floor((collider.z + collider.halfDepth) / COLLISION_CELL_SIZE);
+  for (let cellX = minX; cellX <= maxX; cellX++) {
+    for (let cellZ = minZ; cellZ <= maxZ; cellZ++) {
+      const key = `${cellX}:${cellZ}`;
+      const entries = grid.get(key);
+      if (entries) entries.push(collider);
+      else grid.set(key, [collider]);
+    }
+  }
 }
 
 async function buildColliderGridAsync(colliders: BuildingCollider[], isCancelled: () => boolean) {
   const grid = new Map<string, BuildingCollider[]>();
-  const yieldIfNeeded = createMainThreadYielder();
+  const yieldIfNeeded = createMainThreadYielder(10);
   for (const collider of colliders) {
-    const minX = Math.floor((collider.x - collider.halfWidth) / COLLISION_CELL_SIZE);
-    const maxX = Math.floor((collider.x + collider.halfWidth) / COLLISION_CELL_SIZE);
-    const minZ = Math.floor((collider.z - collider.halfDepth) / COLLISION_CELL_SIZE);
-    const maxZ = Math.floor((collider.z + collider.halfDepth) / COLLISION_CELL_SIZE);
-    for (let cellX = minX; cellX <= maxX; cellX++) {
-      for (let cellZ = minZ; cellZ <= maxZ; cellZ++) {
-        const key = `${cellX}:${cellZ}`;
-        const entries = grid.get(key);
-        if (entries) entries.push(collider);
-        else grid.set(key, [collider]);
-      }
-    }
-    await yieldIfNeeded(isCancelled);
+    insertColliderIntoGrid(grid, collider);
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
   return grid;
 }
@@ -2177,15 +2190,15 @@ function createAirflowVfx(scene: THREE.Scene, crow: THREE.Group): AirflowVfx {
       const flowSpeed = velocity.length();
       if (flowSpeed > 0.5) velDir.copy(velocity).divideScalar(flowSpeed);
 
-      const verticalEffort = clamp((Math.abs(verticalSpeed) - 2.2) / 16.5, 0, 1);
-      const speedRush = clamp((speedAmount - 0.44) / 0.56, 0, 1);
+      const verticalEffort = clamp((Math.abs(verticalSpeed) - 6.5) / 16, 0, 1);
+      const speedRush = clamp((speedAmount - 0.72) / 0.28, 0, 1);
       const wispIntensity = !active || reducedMotion
         ? 0
-        : clamp(verticalEffort * 0.78 + speedRush * 0.52 + (boosting ? 0.36 : 0), 0, 1);
+        : clamp(verticalEffort * 0.55 + speedRush * 0.42 + (boosting ? 0.26 : 0), 0, 1);
 
       lines.visible = wispIntensity > 0.015;
       if (lines.visible) {
-        material.opacity = wispIntensity * 0.24;
+        material.opacity = wispIntensity * 0.14;
         anchor.copy(crow.position).addScaledVector(velDir, 14);
         const teleported = !streaksPrimed || crow.position.distanceToSquared(lastBirdPos) > 10_000;
         lastBirdPos.copy(crow.position);
@@ -2193,7 +2206,7 @@ function createAirflowVfx(scene: THREE.Scene, crow: THREE.Group): AirflowVfx {
           for (let i = 0; i < streaks.length; i++) respawnStreak(streaks[i], false);
           streaksPrimed = true;
         }
-        const tailSpanBase = clamp(flowSpeed * (0.026 + wispIntensity * 0.04), 0.75, 4.8);
+        const tailSpanBase = clamp(flowSpeed * (0.02 + wispIntensity * 0.03), 0.75, 3.6);
         for (let index = 0; index < streaks.length; index++) {
           const streak = streaks[index];
           streak.y += dt * streak.drift;
@@ -2218,8 +2231,8 @@ function createAirflowVfx(scene: THREE.Scene, crow: THREE.Group): AirflowVfx {
 
       const targetTrail = !active || reducedMotion || !leftTip || !rightTip
         ? 0
-        : clamp(verticalEffort * 0.88 + clamp((speedAmount - 0.5) / 0.5, 0, 1) * 0.65 + (boosting ? 0.45 : 0), 0, 1);
-      smoothedTrailOpacity = THREE.MathUtils.lerp(smoothedTrailOpacity, targetTrail, 1 - Math.exp(-7 * dt));
+        : clamp(verticalEffort * 0.68 + clamp((speedAmount - 0.7) / 0.3, 0, 1) * 0.48 + (boosting ? 0.36 : 0), 0, 1);
+      smoothedTrailOpacity = THREE.MathUtils.lerp(smoothedTrailOpacity, targetTrail, 1 - Math.exp(-5 * dt));
 
       if (leftTip && rightTip && (smoothedTrailOpacity > 0.012 || !trailPrimed)) {
         leftTip.getWorldPosition(tipL);
@@ -2250,8 +2263,8 @@ function createAirflowVfx(scene: THREE.Scene, crow: THREE.Group): AirflowVfx {
 
       ribbon.visible = smoothedTrailOpacity > 0.012 && trailPrimed;
       if (ribbon.visible) {
-        ribbonUniforms.uOpacity.value = smoothedTrailOpacity * 0.28;
-        const widthScale = 0.055 + smoothedTrailOpacity * 0.045;
+        ribbonUniforms.uOpacity.value = smoothedTrailOpacity * 0.16;
+        const widthScale = 0.048 + smoothedTrailOpacity * 0.036;
         writeRibbonWing(leftHistory, 0, cameraPosition, widthScale);
         writeRibbonWing(rightHistory, 1, cameraPosition, widthScale);
         ribbonPosAttr.needsUpdate = true;
@@ -2293,8 +2306,8 @@ function createWeatherVfx(
       y: -45 + random() * 235,
       z: (random() - 0.5) * radius * 2,
       radius,
-      speed: (near ? 118 : 76) + random() * (near ? 112 : 86),
-      length: (near ? 9 : 4.5) + random() * (near ? 13 : 8),
+      speed: (near ? 78 : 52) + random() * (near ? 68 : 54),
+      length: (near ? 7 : 3.8) + random() * (near ? 9.5 : 6),
     };
   });
   drops.forEach((drop, index) => {
@@ -2408,9 +2421,8 @@ function createWeatherVfx(
   let mode: WeatherMode = "cloudy";
   let windX = 0;
   let windZ = 0;
-  let lightningClock = 4 + random() * 4;
+  let lightningClock = 28 + random() * 24;
   let lightningPulse = 0;
-  let lightningEchoClock = -1;
   let currentWeather = DEFAULT_WEATHER;
   let daylightRefreshClock = 0;
   let skyHourOverride: number | null = null;
@@ -2418,14 +2430,14 @@ function createWeatherVfx(
   const moonDirection = new THREE.Vector3();
   const nightColor = new THREE.Color();
   const dayColor = new THREE.Color();
-  const twilightColor = new THREE.Color(0xc47c68);
+  const twilightColor = new THREE.Color(0xd4886c);
   // Dust-laden air lit by a low sun: the colour of the haze at golden hour.
-  const lowSunHazeColor = new THREE.Color(0xe0b88c);
+  const lowSunHazeColor = new THREE.Color(0xe8c193);
   const blendedBackground = new THREE.Color();
   const sunColor = new THREE.Color();
-  const moonColor = new THREE.Color(0x9fc7ed);
-  const highSunColor = new THREE.Color(0xffefd1);
-  const overcastSunColor = new THREE.Color(0xd6e5e5);
+  const moonColor = new THREE.Color(0xa6caee);
+  const highSunColor = new THREE.Color(0xfff0d2);
+  const overcastSunColor = new THREE.Color(0xe6e4dc);
 
   const apply = (weather: WeatherSnapshot) => {
     const previousMode = mode;
@@ -2434,31 +2446,31 @@ function createWeatherVfx(
     const cloudAmount = clamp(weather.cloudCover / 100, 0, 1);
     const raining = mode === "drizzle" || mode === "rain" || mode === "storm";
     const rainStrength = mode === "drizzle"
-      ? 0.28
+      ? 0.24
       : mode === "rain"
-        ? clamp(0.58 + weather.precipitation * 0.13, 0.58, 0.9)
+        ? clamp(0.48 + weather.precipitation * 0.11, 0.48, 0.82)
         : mode === "storm"
-          ? 1
+          ? 0.9
           : 0;
     activeDrops = Math.round(maxDrops * rainStrength);
     rainGeometry.setDrawRange(0, activeDrops * 2);
     dropletGeometry.setDrawRange(0, activeDrops);
     rain.visible = raining;
     droplets.visible = raining;
-    rainMaterial.opacity = 0.2 + rainStrength * 0.48;
-    rainMaterial.color.set(mode === "storm" ? 0xc9e6f2 : 0xaed3dc);
-    dropletMaterial.uniforms.uOpacity.value = 0.2 + rainStrength * 0.42;
-    dropletMaterial.uniforms.uColor.value.set(mode === "storm" ? 0xd8eff7 : 0xb8dce3);
+    rainMaterial.opacity = 0.14 + rainStrength * 0.32;
+    rainMaterial.color.set(mode === "storm" ? 0xc6e2ee : 0xb4d6de);
+    dropletMaterial.uniforms.uOpacity.value = 0.14 + rainStrength * 0.28;
+    dropletMaterial.uniforms.uColor.value.set(mode === "storm" ? 0xd4eaf2 : 0xbcdde3);
     renderer.domElement.dataset.rainStrength = rainStrength.toFixed(2);
     renderer.domElement.dataset.rainDrops = activeDrops.toString();
 
     const windToward = THREE.MathUtils.degToRad(weather.windDirection + 180);
-    const windScale = clamp(weather.windSpeed / 18, 0.08, 1.5);
-    windX = Math.sin(windToward) * 12 * windScale;
-    windZ = Math.cos(windToward) * 12 * windScale;
-    dropletMaterial.uniforms.uSlant.value = clamp((windX + windZ) / 44, -0.42, 0.42);
+    const windScale = clamp(weather.windSpeed / 22, 0.06, 1.05);
+    windX = Math.sin(windToward) * 7.5 * windScale;
+    windZ = Math.cos(windToward) * 7.5 * windScale;
+    dropletMaterial.uniforms.uSlant.value = clamp((windX + windZ) / 44, -0.34, 0.34);
     if (mode !== previousMode && (mode === "rain" || mode === "storm")) {
-      lightningClock = mode === "storm" ? 3 + random() * 5 : 8 + random() * 10;
+      lightningClock = mode === "storm" ? 20 + random() * 22 : 42 + random() * 36;
     }
 
     // Visitors otherwise only ever see whatever hour it happens to be in Dhaka.
@@ -2472,37 +2484,38 @@ function createWeatherVfx(
     const twilight = 1 - Math.abs(daylight * 2 - 1);
     const daylightStrength = smoothRange(daylight, 0.04, 0.92);
     const nightStrength = 1 - smoothRange(daylight, 0.025, 0.24);
-    const nightHex = mode === "storm" ? 0x0d1620 : mode === "rain" ? 0x11202c : 0x132738;
-    const dayHex = mode === "fog" ? 0xc7bfb2
-      : mode === "storm" ? 0x4e5964
-        : mode === "rain" ? 0x7c8a94
-          : mode === "cloudy" ? 0xaeb8bf
-            : 0xc2cdd5;
+    const nightHex = mode === "storm" ? 0x101c28 : mode === "rain" ? 0x132332 : 0x16293d;
+    const dayHex = mode === "fog" ? 0xd6cec0
+      : mode === "storm" ? 0x5c6a73
+        : mode === "rain" ? 0x8b99a1
+          : mode === "cloudy" ? 0xc8c7c0
+            : 0xd8e2e6;
     nightColor.setHex(nightHex);
     dayColor.setHex(dayHex);
-    blendedBackground.copy(nightColor).lerp(twilightColor, twilight * (1 - cloudAmount * 0.55)).lerp(dayColor, daylightStrength);
+    blendedBackground.copy(nightColor).lerp(twilightColor, twilight * (1 - cloudAmount * 0.42)).lerp(dayColor, daylightStrength);
     // The fog, the far ground and the sky's horizon all take this colour, so
-    // it has to follow the sun: blue-grey at noon, warm while the sun is low
-    // (the glow the bare sky dome used to give), unless cloud or rain hides it.
-    const lowSunWarmth = (1 - smoothRange(solarElevation, 4, 24)) * daylightStrength
-      * (1 - cloudAmount * 0.75) * (mode === "clear" || mode === "cloudy" ? 1 : 0);
-    blendedBackground.lerp(lowSunHazeColor, lowSunWarmth * 0.72);
+    // it has to follow the sun: soft sunlit mist at noon, warm amber while the
+    // sun is low over the rivers.
+    const lowSunWarmth = (1 - smoothRange(solarElevation, 5, 32)) * daylightStrength
+      * (1 - cloudAmount * 0.55) * (mode === "clear" || mode === "cloudy" || mode === "fog" ? 1 : 0);
+    blendedBackground.lerp(lowSunHazeColor, lowSunWarmth * 0.78);
     scene.background = blendedBackground;
     if (scene.fog instanceof THREE.FogExp2) {
       scene.fog.color.copy(blendedBackground);
-      // Dhaka's dry-season haze: buildings lose their contrast by 3–4 km even
-      // on a clear day, which also hides where the detailed tiles end. Rain,
-      // storm and fog each stay thicker than the mode before them.
+      // Dhaka's dry-season haze: buildings lose their contrast gently by 3–4 km,
+      // softening distant silhouettes into warm aerial perspective.
       const weatherFogDensity = mode === "fog"
-        ? 0.0015
+        ? 0.00135
         : mode === "storm"
-          ? 0.00105
+          ? 0.00095
           : mode === "rain"
-            ? 0.00086
-            : 0.00046 + cloudAmount * 0.00014;
+            ? 0.00078
+            : 0.00042 + cloudAmount * 0.00012;
       // At night, dense same-colour fog erases the ground before the player can
       // read it. Games retain aerial perspective but extend the useful sightline.
-      scene.fog.density = weatherFogDensity * THREE.MathUtils.lerp(0.45, 1, daylightStrength);
+      const baseFogDensity = weatherFogDensity * THREE.MathUtils.lerp(0.45, 1, daylightStrength);
+      scene.userData.baseFogDensity = baseFogDensity;
+      scene.fog.density = baseFogDensity;
     }
 
     const horizontal = Math.cos(solar.elevation);
@@ -2525,34 +2538,32 @@ function createWeatherVfx(
     renderer.domElement.dataset.daylightAmount = daylight.toFixed(3);
     renderer.domElement.dataset.sunElevation = solarElevation.toFixed(2);
     renderer.domElement.dataset.sunAzimuth = THREE.MathUtils.radToDeg(solar.azimuth).toFixed(2);
-    skyUniforms.turbidity.value = 3.8 + cloudAmount * 10 + (raining ? 4 : 0);
-    skyUniforms.rayleigh.value = 3.4 - cloudAmount * 2.35;
-    skyUniforms.mieCoefficient.value = 0.0035 + cloudAmount * 0.016;
-    skyUniforms.mieDirectionalG.value = 0.82;
-    // The horizon always matches the fog exactly. Overhead the dome is washed
-    // about half-way with the sun high (more under cloud); a low sun keeps
-    // most of the dome's own colour, so golden hour and dawn still glow.
-    // Fog reaches its shaders in the output colour space, so the haze must too.
+    skyUniforms.turbidity.value = 3.2 + cloudAmount * 7.5 + (raining ? 3 : 0);
+    skyUniforms.rayleigh.value = 3.2 - cloudAmount * 1.85;
+    skyUniforms.mieCoefficient.value = 0.0032 + cloudAmount * 0.012;
+    skyUniforms.mieDirectionalG.value = 0.84;
+    // The horizon always matches the fog exactly. Overhead the dome keeps clear,
+    // luminous sky colour instead of washing flat grey under ordinary cloud cover.
     blendedBackground.getRGB(skyUniforms.bevHazeColor.value as THREE.Color, THREE.SRGBColorSpace);
-    const highSun = smoothRange(solarElevation, 5, 30);
-    const hazeWash = THREE.MathUtils.lerp(0.1, 0.5, highSun) + cloudAmount * 0.3;
-    skyUniforms.bevHazeAmount.value = THREE.MathUtils.lerp(0.1, hazeWash, daylightStrength);
+    const highSun = smoothRange(solarElevation, 6, 34);
+    const hazeWash = THREE.MathUtils.lerp(0.06, 0.28, highSun) + cloudAmount * 0.22;
+    skyUniforms.bevHazeAmount.value = THREE.MathUtils.lerp(0.08, hazeWash, daylightStrength);
 
     const nightExposure = mode === "storm" ? 0.88 : mode === "rain" ? 0.92 : 0.98;
     renderer.toneMappingExposure = THREE.MathUtils.lerp(
       nightExposure,
-      mode === "clear" ? 1.02 : mode === "cloudy" ? 0.97 : 0.78,
+      mode === "clear" ? 1.03 : mode === "cloudy" ? 1.0 : 0.84,
       daylightStrength,
     );
     hemisphere.intensity = THREE.MathUtils.lerp(
-      0.82 - cloudAmount * 0.12,
-      1.8 - cloudAmount * 0.82,
+      0.86 - cloudAmount * 0.1,
+      1.86 - cloudAmount * 0.65,
       daylightStrength,
     );
-    hemisphere.color.set(isNight ? 0x7c93ad : mode === "rain" || mode === "storm" ? 0xc4cdd4 : 0xf1efe9);
-    hemisphere.groundColor.set(isNight ? 0x2d2a28 : 0x7a7064);
-    const sunVisibility = smoothRange(solarElevation, -5, 8) * (1 - cloudAmount * 0.72);
-    const daylightKey = (mode === "clear" ? 3.35 : mode === "cloudy" ? 2.15 : 0.58) * sunVisibility;
+    hemisphere.color.set(isNight ? 0x8299b4 : mode === "rain" || mode === "storm" ? 0xcfd6da : 0xf6f1e6);
+    hemisphere.groundColor.set(isNight ? 0x302c29 : 0x8a7d6d);
+    const sunVisibility = smoothRange(solarElevation, -5, 8) * (1 - cloudAmount * 0.64);
+    const daylightKey = (mode === "clear" ? 3.25 : mode === "cloudy" ? 2.3 : 0.72) * sunVisibility;
     // A readable game night still has a cool key light. Reuse the one shadowed
     // directional light as moonlight instead of adding costly local shadow lights.
     const moonVisibility = nightStrength * (1 - cloudAmount * 0.5);
@@ -2560,18 +2571,18 @@ function createWeatherVfx(
     // Between sunset and true night the sun key has faded but the moon key has
     // not arrived yet, which left civil twilight — the best-looking hour of the
     // day — darker than midnight. Fill that gap with the scattered sky itself.
-    const twilightKey = twilight * (mode === "storm" ? 0.4 : mode === "rain" ? 0.55 : 1.05) * (1 - cloudAmount * 0.45);
+    const twilightKey = twilight * (mode === "storm" ? 0.45 : mode === "rain" ? 0.62 : 1.15) * (1 - cloudAmount * 0.4);
     sun.intensity = Math.max(daylightKey, moonlightKey, twilightKey);
-    sunColor.set(0xff965e).lerp(highSunColor, smoothRange(solarElevation, 2, 28));
-    sunColor.lerp(overcastSunColor, clamp(cloudAmount * 0.55 + (raining ? 0.28 : 0), 0, 0.82));
+    sunColor.set(0xff9d66).lerp(highSunColor, smoothRange(solarElevation, 2, 28));
+    sunColor.lerp(overcastSunColor, clamp(cloudAmount * 0.48 + (raining ? 0.24 : 0), 0, 0.75));
     sun.color.copy(moonColor).lerp(sunColor, daylightStrength);
     moonDirection.set(-sunDirection.x, 0.62, -sunDirection.z).normalize();
     sun.position.copy(moonDirection).lerp(sunDirection, daylightStrength).normalize().multiplyScalar(3_800);
     sun.target.position.set(0, 0, 0);
     // The key light just moved, so the cached static shadow map is now stale.
     renderer.shadowMap.needsUpdate = true;
-    skyFill.intensity = THREE.MathUtils.lerp(0.58, 0.48 + cloudAmount * 0.28, daylightStrength);
-    skyFill.color.set(isNight ? 0x475e78 : twilight > 0.35 ? 0xd29c84 : 0xb6c7d6);
+    skyFill.intensity = THREE.MathUtils.lerp(0.6, 0.52 + cloudAmount * 0.26, daylightStrength);
+    skyFill.color.set(isNight ? 0x4b637e : twilight > 0.35 ? 0xd8a388 : 0xc0ceda);
     renderer.domElement.dataset.nightReadability = nightStrength.toFixed(3);
 
     const nightGlowMaterials = scene.userData.nightGlowMaterials as THREE.MeshStandardMaterial[] | undefined ?? [];
@@ -2586,16 +2597,16 @@ function createWeatherVfx(
     const clouds = scene.userData.clouds as THREE.Group[] | undefined ?? [];
     const visibleClouds = mode === "fog"
       ? Math.ceil(clouds.length * 0.45)
-      : Math.round(clouds.length * clamp(cloudAmount * 1.12 + (raining ? 0.22 : 0), 0.08, 1));
+      : Math.round(clouds.length * clamp(cloudAmount * 1.12 + (raining ? 0.22 : 0), 0.14, 1));
     clouds.forEach((cloud, index) => {
       cloud.visible = index < visibleClouds;
-      cloud.scale.setScalar(0.9 + cloudAmount * 0.34);
-      cloud.userData.weatherSpeed = (0.45 + weather.windSpeed * 0.13) * (0.72 + (index % 4) * 0.12);
+      cloud.scale.setScalar(0.92 + cloudAmount * 0.32);
+      cloud.userData.weatherSpeed = (0.28 + weather.windSpeed * 0.07) * (0.72 + (index % 4) * 0.12);
       // The frame loop multiplies this by the cloud's edge-of-field fade.
-      cloud.userData.weatherOpacity = 0.35 + cloudAmount * 0.42;
+      cloud.userData.weatherOpacity = 0.32 + cloudAmount * 0.38;
       for (const child of cloud.children) {
         if (child instanceof THREE.Mesh && child.material instanceof THREE.MeshStandardMaterial) {
-          child.material.color.set(isNight ? 0x526773 : raining ? 0x9aa9a8 : 0xe9e5d5);
+          child.material.color.set(isNight ? 0x526773 : raining ? 0xa4b2b0 : 0xf0ece0);
         }
       }
     });
@@ -2653,23 +2664,19 @@ function createWeatherVfx(
         lightningClock -= dt;
         if (lightningClock <= 0) {
           lightningPulse = 1;
-          lightningEchoClock = 0.09 + random() * 0.12;
           lightning.position.set(
-            anchor.x + (random() - 0.5) * 900,
-            420 + random() * 260,
-            anchor.z + (random() - 0.5) * 900,
+            anchor.x + (random() - 0.5) * 1_400,
+            460 + random() * 280,
+            anchor.z + (random() - 0.5) * 1_400,
           );
-          const thunderStrength = mode === "storm" ? 0.78 + random() * 0.22 : 0.48 + random() * 0.22;
-          const thunderDelay = mode === "storm" ? 0.35 + random() * 2.1 : 0.8 + random() * 2.8;
+          const thunderStrength = mode === "storm" ? 0.38 + random() * 0.16 : 0.22 + random() * 0.14;
+          const thunderDelay = mode === "storm" ? 1.4 + random() * 2.2 : 2.1 + random() * 2.8;
           onThunder(thunderStrength, thunderDelay);
-          lightningClock = mode === "storm" ? 5 + random() * 10 : 14 + random() * 18;
+          lightningClock = mode === "storm" ? 26 + random() * 28 : 48 + random() * 45;
         }
-        if (lightningEchoClock >= 0) {
-          lightningEchoClock -= dt;
-          if (lightningEchoClock < 0) lightningPulse = 0.68;
-        }
-        lightningPulse = Math.max(0, lightningPulse - dt * 8.8);
-        lightning.intensity = lightningPulse > 0 ? 1.8 + lightningPulse * (mode === "storm" ? 9.5 : 6.2) : 0;
+        lightningPulse = Math.max(0, lightningPulse - dt * 2.8);
+        const softGlow = Math.sin(lightningPulse * Math.PI);
+        lightning.intensity = lightningPulse > 0 ? softGlow * (mode === "storm" ? 1.8 : 0.95) : 0;
         renderer.domElement.dataset.thunderActive = lightningPulse > 0 ? "true" : "false";
       } else {
         lightning.intensity = 0;
@@ -2797,6 +2804,7 @@ async function addRoadNetworkMeshes(
   name: string,
   isCancelled: () => boolean,
   scene?: THREE.Scene,
+  useAlphaHash = false,
 ) {
   const majorRoads = new Set(["motorway", "trunk", "primary", "secondary"]);
   const localRoads = new Set(["tertiary", "residential", "unclassified", "service"]);
@@ -2886,6 +2894,7 @@ async function addRoadNetworkMeshes(
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
+      alphaHash: useAlphaHash,
     }),
     `${name} shoulders`,
     isCancelled,
@@ -2902,6 +2911,7 @@ async function addRoadNetworkMeshes(
     polygonOffset: true,
     polygonOffsetFactor: offset,
     polygonOffsetUnits: offset,
+    alphaHash: useAlphaHash,
   }));
   for (let index = 0; index < surfaces.length; index++) {
     await mergeIntoMeshBatches(parent, surfaces[index], roadMaterials[index], `${name} roads ${index}`, isCancelled);
@@ -2916,6 +2926,7 @@ async function addRoadNetworkMeshes(
     polygonOffset: true,
     polygonOffsetFactor: -6,
     polygonOffsetUnits: -6,
+    alphaHash: useAlphaHash,
   });
   centerLineMaterial.userData.nightGlowIntensity = 0.92;
   const edgeLineMaterial = new THREE.MeshStandardMaterial({
@@ -2926,6 +2937,7 @@ async function addRoadNetworkMeshes(
     polygonOffset: true,
     polygonOffsetFactor: -5,
     polygonOffsetUnits: -5,
+    alphaHash: useAlphaHash,
   });
   edgeLineMaterial.userData.nightGlowIntensity = 0.58;
   if (scene) {
@@ -2957,6 +2969,8 @@ async function addRoadNetworkMeshes(
 // and InstancedMesh because it is driven entirely by world position and normal.
 const NIGHT_WINDOW_GLOW = { value: 0 };
 const NIGHT_WINDOW_TINT = { value: new THREE.Color(0xffc074) };
+const HORIZON_MASS_INNER_RADIUS = { value: 0 };
+const HORIZON_MASS_ANCHOR = { value: new THREE.Vector2(0, 0) };
 
 /**
  * `dayFacade` also dresses generic city buildings for daylight: darker window
@@ -2964,31 +2978,69 @@ const NIGHT_WINDOW_TINT = { value: new THREE.Color(0xffc074) };
  * sheen on blue glass, and upward faces weathered to concrete grey so a cream
  * building does not carry a cream roof. Landmark glass leaves it off.
  */
-function applyNightWindows(material: THREE.MeshStandardMaterial, density = 0.5, dayFacade = false) {
+function applyNightWindows(
+  material: THREE.MeshStandardMaterial,
+  density = 0.5,
+  dayFacade = false,
+  innerClearUniform?: { value: number },
+) {
   const densityUniform = { value: density };
-  if (dayFacade) material.defines = { ...material.defines, BEV_DAY_FACADE: "" };
+  const nextDefines: Record<string, unknown> = { ...material.defines };
+  if (dayFacade) nextDefines.BEV_DAY_FACADE = "";
+  if (innerClearUniform) nextDefines.BEV_INNER_CLEAR = "";
+  material.defines = nextDefines;
   material.onBeforeCompile = (shader) => {
     shader.uniforms.bevNightGlow = NIGHT_WINDOW_GLOW;
     shader.uniforms.bevWindowTint = NIGHT_WINDOW_TINT;
     shader.uniforms.bevWindowDensity = densityUniform;
+    if (innerClearUniform) {
+      shader.uniforms.bevInnerClear = innerClearUniform;
+      shader.uniforms.bevInnerAnchor = HORIZON_MASS_ANCHOR;
+    }
     shader.vertexShader = shader.vertexShader
       .replace(
         "#include <common>",
         `#include <common>
 varying vec3 bevWorldPos;
-varying vec3 bevWorldNormal;`,
+varying vec3 bevWorldNormal;
+#ifdef BEV_INNER_CLEAR
+uniform float bevInnerClear;
+uniform vec2 bevInnerAnchor;
+#endif`,
       )
       // `begin_vertex` is where `transformed` first exists, and `objectNormal`
       // has already been set by `beginnormal_vertex` above it.
       .replace(
         "#include <begin_vertex>",
         `#include <begin_vertex>
+#if defined( BEV_INNER_CLEAR ) && defined( USE_INSTANCING )
+  float bevInnerClip = 0.0;
+  if ( bevInnerClear > 0.0 ) {
+    vec3 bevInstCenter = ( modelMatrix * instanceMatrix * vec4( 0.0, 0.0, 0.0, 1.0 ) ).xyz;
+    float bevAnchorDist = length( bevInstCenter.xz - bevInnerAnchor );
+    if ( bevAnchorDist < bevInnerClear ) {
+      bevInnerClip = 1.0;
+    } else {
+      float bevBand = smoothstep( bevInnerClear, bevInnerClear + 340.0, bevAnchorDist );
+      transformed.y = -0.5 + ( transformed.y + 0.5 ) * bevBand;
+    }
+  }
+#endif
 #ifdef USE_INSTANCING
   bevWorldPos = ( modelMatrix * instanceMatrix * vec4( transformed, 1.0 ) ).xyz;
   bevWorldNormal = normalize( mat3( modelMatrix ) * mat3( instanceMatrix ) * objectNormal );
 #else
   bevWorldPos = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;
   bevWorldNormal = normalize( mat3( modelMatrix ) * objectNormal );
+#endif`,
+      )
+      .replace(
+        "#include <project_vertex>",
+        `#include <project_vertex>
+#if defined( BEV_INNER_CLEAR ) && defined( USE_INSTANCING )
+  if ( bevInnerClip > 0.5 ) {
+    gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 );
+  }
 #endif`,
       );
     shader.fragmentShader = shader.fragmentShader
@@ -3085,13 +3137,14 @@ if ( bevNightGlow > 0.001 ) {
     float bevWarmth = 0.55 + 0.75 * fract( bevNoise * 17.13 );
     float bevMip = smoothstep( 0.28, 1.1, max( bevFw.x, bevFw.y ) );
     float bevWindow = mix( bevPane * bevLit * bevWarmth, 0.255 * bevWindowDensity, bevMip );
-    totalEmissiveRadiance += bevWindowTint * ( bevWindow * bevWall * bevStorey * bevNightGlow );
+    float bevHorizonFade = 1.0 - smoothstep( 2800.0, 8800.0, length( bevWorldPos.xz - cameraPosition.xz ) );
+    totalEmissiveRadiance += bevWindowTint * ( bevWindow * bevWall * bevStorey * bevNightGlow * bevHorizonFade );
   }
 }`,
       );
   };
   // Patched and unpatched standard materials must not share a compiled program.
-  material.customProgramCacheKey = () => `bev-night-windows-${density}-${dayFacade}`;
+  material.customProgramCacheKey = () => `bev-night-windows-${density}-${dayFacade}-${material.alphaHash ? 1 : 0}-${innerClearUniform ? 1 : 0}`;
   return material;
 }
 
@@ -3196,7 +3249,12 @@ function addImmediateCityMass(scene: THREE.Scene, roads: OsmMapData["roads"]) {
   const metroCorridor = createMetroCorridor();
   const geometry = new THREE.BoxGeometry(1, 1, 1);
   const materials = [0xd2ccc1, 0xc1bbb1, 0xa39f97].map(
-    (color) => applyNightWindows(new THREE.MeshStandardMaterial({ color, roughness: 0.92, metalness: 0.01 }), 0.46, true),
+    (color) => applyNightWindows(
+      new THREE.MeshStandardMaterial({ color, roughness: 0.92, metalness: 0.01 }),
+      0.45,
+      true,
+      HORIZON_MASS_INNER_RADIUS,
+    ),
   );
   const transforms: THREE.Matrix4[][] = [[], [], []];
   const districtCenters = AREA_LANDMARKS.map((landmark) => {
@@ -3282,7 +3340,7 @@ function addImmediateCityMass(scene: THREE.Scene, roads: OsmMapData["roads"]) {
       if (random() > 0.58 + intensity * 0.34) continue;
       // Keep the central Hatirjheel fallback block, Dhaka parks, and airport apron
       // clear so immediate filler buildings never intersect them while OSM is loading.
-      if (Math.abs(buildingX) < 1_090 && Math.abs(buildingZ) < 1_010) continue;
+      if (Math.abs(buildingX) < 1_060 && Math.abs(buildingZ) < 1_000) continue;
       if (inAirportClearance(buildingX, buildingZ, 40)) continue;
       if (inDhakaPark(buildingX, buildingZ, 18)) continue;
       if (inDhakaOpenGround(buildingX, buildingZ, 30)) continue;
@@ -3324,6 +3382,7 @@ function addImmediateCityMass(scene: THREE.Scene, roads: OsmMapData["roads"]) {
     mesh.instanceMatrix.needsUpdate = true;
     mesh.castShadow = false;
     mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
     group.add(mesh);
   });
 
@@ -3402,24 +3461,32 @@ function addImmediateCityMass(scene: THREE.Scene, roads: OsmMapData["roads"]) {
     if (canopyMesh.instanceColor) canopyMesh.instanceColor.needsUpdate = true;
     canopyMesh.castShadow = false;
     canopyMesh.receiveShadow = true;
+    canopyMesh.frustumCulled = false;
     group.add(canopyMesh);
+    group.userData.canopyMesh = canopyMesh;
   }
   scene.add(group);
   scene.userData.immediateCityMass = group;
   return group;
 }
 
-// District tiles within the visibility radius draw everything; a ring beyond
-// it keeps only the tile's one building mesh (no trees, no shadow casting), so
-// the city carries on toward the haze instead of ending in bare ground.
-// Clear-day haze has taken ~90% of a building's contrast by 3 km, so the
-// ring stops there, and its tiles drop their rooftop furniture.
-const PROCEDURAL_FAR_RING_FACTOR = 1.35;
+// District tiles within the visibility radius draw everything; a far ring out
+// to ~3.24 km keeps only the tile's single building mesh (no trees, no shadows)
+// and hands off smoothly into the outer Greater Dhaka horizon mass beyond 3.08 km.
+const PROCEDURAL_FAR_RING_FACTOR = 1.44;
 
-function proceduralTileDetailAt(tile: ProceduralDistrictTile, x: number, z: number, visibilityRadius: number): 0 | 1 | 2 {
+function proceduralTileDetailAt(
+  tile: ProceduralDistrictTile,
+  x: number,
+  z: number,
+  visibilityRadius: number,
+): 0 | 1 | 2 {
   const distanceSquared = (tile.centerX - x) ** 2 + (tile.centerZ - z) ** 2;
-  if (distanceSquared < visibilityRadius ** 2) return 2;
-  if (tile.buildings && distanceSquared < (visibilityRadius * PROCEDURAL_FAR_RING_FACTOR) ** 2) return 1;
+  const nearThreshold = tile.detail === 2 ? visibilityRadius + 45 : visibilityRadius;
+  if (distanceSquared < nearThreshold ** 2) return 2;
+  const farBase = visibilityRadius * PROCEDURAL_FAR_RING_FACTOR;
+  const farThreshold = tile.detail >= 1 ? farBase + 45 : farBase;
+  if (tile.buildings && distanceSquared < farThreshold ** 2) return 1;
   return 0;
 }
 
@@ -3461,10 +3528,6 @@ async function addProceduralDistrictTiles(
   // colour comes per instance from the Dhaka masonry palette below.
   const buildingMaterial = applyNightWindows(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, metalness: 0.01 }), 0.5, true);
   const landmarkColliders = (scene.userData.landmarkColliders as BuildingCollider[] | undefined) ?? [];
-  const areaPerches = AREA_LANDMARKS.map((landmark) => {
-    const world = coordinatesToWorld(landmark.lat, landmark.lon);
-    return { x: world.x, z: world.y, altitude: landmark.altitude };
-  });
   const shadeColor = new THREE.Color();
   const trunkMaterial = new THREE.MeshStandardMaterial({ color: 0x5d4739, roughness: 1 });
   const foliageMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86 });
@@ -3541,7 +3604,7 @@ async function addProceduralDistrictTiles(
         addToTileSpan(tileRoadSegments, { x1, z1, x2, z2, length, asphaltHalf, major: isMajor }, x1, z1, x2, z2, asphaltHalf + 8);
       }
     }
-    await yieldIfNeeded(isCancelled);
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
   if (data.roads.length === 0 && !scene.userData.proceduralRoadFallback) {
     const roadFallback = new THREE.Group();
@@ -3574,7 +3637,7 @@ async function addProceduralDistrictTiles(
         }
       }
     }
-    await yieldIfNeeded(isCancelled);
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
   for (const collider of osmColliders) {
     addToGrid(
@@ -3585,7 +3648,7 @@ async function addProceduralDistrictTiles(
       collider.z - collider.halfDepth - 38,
       collider.z + collider.halfDepth + 38,
     );
-    await yieldIfNeeded(isCancelled);
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
   const districtCenters = AREA_LANDMARKS.map((landmark) => {
     const world = coordinatesToWorld(landmark.lat, landmark.lon);
@@ -3677,12 +3740,21 @@ async function addProceduralDistrictTiles(
     Math.hypot(b.tileX * tileSize - initialPosition.x, b.tileZ * tileSize - initialPosition.z)
   ));
 
-  for (const { tileX, tileZ } of tileCoordinates) {
+  const coreCutoff = visibilityRadius * PROCEDURAL_FAR_RING_FACTOR + tileSize;
+  const coreTileCoordinates: Array<{ tileX: number; tileZ: number }> = [];
+  const outerTileCoordinates: Array<{ tileX: number; tileZ: number }> = [];
+  for (const coord of tileCoordinates) {
+    const dist = Math.hypot(coord.tileX * tileSize - initialPosition.x, coord.tileZ * tileSize - initialPosition.z);
+    if (dist <= coreCutoff) coreTileCoordinates.push(coord);
+    else outerTileCoordinates.push(coord);
+  }
+
+  const buildOneTile = (tileX: number, tileZ: number): ProceduralDistrictTile | null => {
       const random = coordinateRandom(tileX, tileZ);
       const vegRandom = coordinateRandom(tileX + 7_919, tileZ - 6_151);
       const centerX = tileX * tileSize;
       const centerZ = tileZ * tileSize;
-      if (Math.abs(centerX) > FLIGHT_EXTENT.x + tileSize / 2 || Math.abs(centerZ) > FLIGHT_EXTENT.z + tileSize / 2) continue;
+      if (Math.abs(centerX) > FLIGHT_EXTENT.x + tileSize / 2 || Math.abs(centerZ) > FLIGHT_EXTENT.z + tileSize / 2) return null;
       const trunkTransforms: THREE.Matrix4[] = [];
       const foliageTransforms: THREE.Matrix4[] = [];
       const foliageColors: THREE.Color[] = [];
@@ -3709,9 +3781,6 @@ async function addProceduralDistrictTiles(
       const tileLandmarks = landmarkColliders.filter((collider) => (
         Math.abs(collider.x - centerX) < tileSize / 2 + collider.halfWidth + 90
         && Math.abs(collider.z - centerZ) < tileSize / 2 + collider.halfDepth + 90
-      ));
-      const tileAreaPerches = areaPerches.filter((perch) => (
-        Math.abs(perch.x - centerX) < tileSize / 2 + 70 && Math.abs(perch.z - centerZ) < tileSize / 2 + 70
       ));
 
       // Oriented footprints (x, z, cos, sin, halfWidth, halfDepth) bucketed on a
@@ -3805,11 +3874,6 @@ async function addProceduralDistrictTiles(
           }
           if (distance < (landmark.gap ?? 10)) return false;
           if (distance < 80) top = Math.min(top, Math.max(12, landmark.top * 0.6 + distance * 0.3));
-        }
-        for (const perch of tileAreaPerches) {
-          const gapX = Math.max(0, Math.abs(x - perch.x) - reachX);
-          const gapZ = Math.max(0, Math.abs(z - perch.z) - reachZ);
-          if (gapX * gapX + gapZ * gapZ < 50 * 50) top = Math.min(top, perch.altitude - 8);
         }
         if (top < 6) return false;
         const footprintIndex = footprints.length;
@@ -4292,17 +4356,62 @@ async function addProceduralDistrictTiles(
         group.add(foliage);
       }
       if (group.children.length === 0) {
-        await yieldIfNeeded(isCancelled);
-        continue;
+        return null;
       }
       // Keep all tiles detached until the caller swaps the collision grid and
-      // reveals the finished district layer in the same frame.
+      // reveals the finished district layer.
       group.visible = false;
       group.updateMatrixWorld(true);
-      group.traverse((object) => { object.matrixAutoUpdate = false; });
-      tiles.push({ group, centerX, centerZ, colliders: tileColliders, buildings, detail: 0 });
-      await yieldIfNeeded(isCancelled);
+      group.matrixAutoUpdate = false;
+      for (const child of group.children) child.matrixAutoUpdate = false;
+      const tile: ProceduralDistrictTile = { group, centerX, centerZ, colliders: tileColliders, buildings, detail: 0 };
+      tiles.push(tile);
+      return tile;
+  };
+
+  for (const { tileX, tileZ } of coreTileCoordinates) {
+    buildOneTile(tileX, tileZ);
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
+
+  let outerDisposed = false;
+  const buildOuterTiles = async (
+    onTileBuilt: (tile: ProceduralDistrictTile) => void,
+    getAnchor: () => THREE.Vector3,
+    shouldHold: () => boolean,
+  ) => {
+    let sliceDeadline = performance.now() + 3.5;
+    let lastSortX = initialPosition.x;
+    let lastSortZ = initialPosition.z;
+    const yieldNextFrame = async () => {
+      do {
+        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+        if (outerDisposed || isCancelled()) throw new DOMException("Map build cancelled", "AbortError");
+      } while (shouldHold());
+      sliceDeadline = performance.now() + 3.5;
+    };
+    if (shouldHold()) await yieldNextFrame();
+    for (let idx = 0; idx < outerTileCoordinates.length; idx++) {
+      if (outerDisposed || isCancelled()) return;
+      const anchor = getAnchor();
+      if (Math.hypot(anchor.x - lastSortX, anchor.z - lastSortZ) > 600) {
+        lastSortX = anchor.x;
+        lastSortZ = anchor.z;
+        const remaining = outerTileCoordinates.slice(idx).sort((a, b) => (
+          Math.hypot(a.tileX * tileSize - lastSortX, a.tileZ * tileSize - lastSortZ) -
+          Math.hypot(b.tileX * tileSize - lastSortX, b.tileZ * tileSize - lastSortZ)
+        ));
+        outerTileCoordinates.splice(idx, remaining.length, ...remaining);
+      }
+      const { tileX, tileZ } = outerTileCoordinates[idx];
+      const tile = buildOneTile(tileX, tileZ);
+      if (tile) onTileBuilt(tile);
+      if (performance.now() >= sliceDeadline || shouldHold()) {
+        await yieldNextFrame();
+      }
+    }
+  };
+
   const reveal = (anchor: THREE.Vector3) => {
     for (const tile of tiles) {
       setProceduralTileDetail(scene, tile, proceduralTileDetailAt(tile, anchor.x, anchor.z, visibilityRadius));
@@ -4310,12 +4419,9 @@ async function addProceduralDistrictTiles(
     scene.userData.proceduralDistrictTiles = tiles;
     scene.userData.proceduralTileVisibilityRadius = visibilityRadius;
     scene.userData.treePerchGrid = treePerchGrid;
-    const immediateCityMass = scene.userData.immediateCityMass as THREE.Group | undefined;
-    if (immediateCityMass) immediateCityMass.visible = false;
-    const roadFallback = scene.userData.proceduralRoadFallback as THREE.Group | undefined;
-    if (roadFallback && data.roads.length > 0) roadFallback.visible = false;
   };
   const dispose = () => {
+    outerDisposed = true;
     for (const tile of tiles) scene.remove(tile.group);
     unitBox.dispose();
     foliageGeometry.dispose();
@@ -4324,7 +4430,7 @@ async function addProceduralDistrictTiles(
     trunkMaterial.dispose();
     foliageMaterial.dispose();
   };
-  return { colliders, reveal, dispose };
+  return { colliders, reveal, dispose, buildOuterTiles };
 }
 
 // The world's own sound: wind, wings, the city below, birds, weather. It plays
@@ -4350,13 +4456,17 @@ function createFlightAudio(): FlightAudio {
   let washFilter: BiquadFilterNode | null = null;
   let natureGain: GainNode | null = null;
   let streetGain: GainNode | null = null;
+  let harmonyGain: GainNode | null = null;
   let flapBuffer: AudioBuffer | null = null;
   let thunderRumbleBuffer: AudioBuffer | null = null;
   let thunderCrackBuffer: AudioBuffer | null = null;
   let birdCallTimer = 0;
   let streetTimer = 0;
+  let harmonyTimer = 0;
+  let harmonyStep = 0;
   let weatherRainStrength = 0;
   let nearness = 0;
+  let skyCalm = 0.65;
   let lastWingAt = 0;
   // `enabled` is whether sound is playing; `wanted` is the player's own choice,
   // which a later take-off must not override.
@@ -4394,14 +4504,14 @@ function createFlightAudio(): FlightAudio {
       }
     }
   };
-  // How often each bird is heard over Dhaka. The crow is everywhere.
-  const CALL_WEIGHTS: Record<string, number> = { crow: 4, koel: 2, shalik: 2, doel: 2, tiya: 1.5, chil: 1 };
+  // Favour Dhaka's melodic songbirds (doel and koel) over harsh repetitive caws
+  // so the open sky stays peaceful.
+  const CALL_WEIGHTS: Record<string, number> = { doel: 3.6, koel: 3.2, shalik: 1.8, tiya: 1.4, chil: 1.2, crow: 0.8 };
   const playRecordedCall = () => {
     if (!context || !natureGain || recordedCalls.size === 0) return false;
     const own = recordedCalls.get(playerSpecies);
-    // About one call in four is the player's own bird, close and clear; the
-    // rest are other birds at a distance, quieter and duller the further off.
-    const isOwn = Boolean(own?.length) && Math.random() < 0.26;
+    const ownChance = playerSpecies === "crow" ? 0.12 : 0.24;
+    const isOwn = Boolean(own?.length) && Math.random() < ownChance;
     let species = playerSpecies;
     if (!isOwn) {
       const available = [...recordedCalls.keys()];
@@ -4418,17 +4528,24 @@ function createFlightAudio(): FlightAudio {
     const clips = recordedCalls.get(species);
     if (!clips?.length) return false;
     const buffer = clips[Math.floor(Math.random() * clips.length)];
-    const distance = isOwn ? 0 : 0.25 + Math.random() * 0.75;
+    const distance = isOwn ? 0.12 : 0.35 + Math.random() * 0.65;
     const source = context.createBufferSource();
     source.buffer = buffer;
     // A little pitch variation keeps a repeated clip from sounding identical.
-    source.playbackRate.value = 0.96 + Math.random() * 0.08;
-    const air = filter(context, "lowpass", 9_000 - distance * 6_400, 0.4);
-    const gain = level(context, isOwn ? 0.5 : 0.36 - distance * 0.26);
+    source.playbackRate.value = 0.95 + Math.random() * 0.07;
+    const air = filter(context, "lowpass", 7_200 - distance * 4_200, 0.35);
+    const peakGain = (species === "crow" ? 0.68 : 1) * (isOwn ? 0.26 : 0.22 - distance * 0.14);
+    const now = context.currentTime;
+    const gain = context.createGain();
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(Math.max(0.02, peakGain), now + 0.03);
     const panner = context.createStereoPanner();
-    panner.pan.value = isOwn ? Math.random() * 0.3 - 0.15 : Math.random() * 1.7 - 0.85;
+    panner.pan.value = isOwn ? Math.random() * 0.24 - 0.12 : Math.random() * 1.4 - 0.7;
     source.connect(air).connect(gain).connect(panner).connect(natureGain);
-    source.onended = () => panner.disconnect();
+    source.onended = () => {
+      gain.disconnect();
+      panner.disconnect();
+    };
     source.start();
     lastCall = `${species}${isOwn ? " (own)" : ""}`;
     return true;
@@ -4511,87 +4628,142 @@ function createFlightAudio(): FlightAudio {
     return panner;
   };
 
-  // The city's other birds, heard from the air: a small songbird, a distant
-  // crow, and the koel's rising two-note whistle.
+  // The city's other birds, heard softly from the air: a small songbird or the
+  // koel's gentle rising two-note whistle.
   const playBirdCall = () => {
     if (!enabled || !context || !natureGain) return;
     if (playRecordedCall()) return;
     lastCall = "synthesised";
     const now = context.currentTime + 0.02;
-    const out = panned(natureGain, 1.6);
+    const out = panned(natureGain, 1.8);
     const kind = Math.random();
-    if (kind < 0.5) {
-      const basePitch = 1_650 + Math.random() * 720;
+    if (kind < 0.62) {
+      const basePitch = 1_350 + Math.random() * 520;
       const notes = Math.random() > 0.5 ? 3 : 2;
       for (let index = 0; index < notes; index++) {
-        const start = now + index * (0.105 + Math.random() * 0.035);
-        note(out, { type: "sine", from: basePitch * (1 + index * 0.055), to: basePitch * (1.26 + index * 0.035), start, length: 0.19, gain: 0.13 });
-      }
-    } else if (kind < 0.78) {
-      const caws = 2 + Math.floor(Math.random() * 2);
-      for (let index = 0; index < caws; index++) {
-        const start = now + index * 0.34;
-        note(out, { type: "sawtooth", from: 470, to: 360, start, length: 0.24, gain: 0.1, shape: filter(context, "bandpass", 1_250, 2.2) });
+        const start = now + index * (0.14 + Math.random() * 0.04);
+        note(out, { type: "sine", from: basePitch * (1 + index * 0.05), to: basePitch * (1.2 + index * 0.03), start, length: 0.24, gain: 0.065 });
       }
     } else {
-      const calls = 2 + Math.floor(Math.random() * 2);
+      const calls = 2;
       for (let index = 0; index < calls; index++) {
-        const start = now + index * 0.52;
-        note(out, { type: "sine", from: 760 + index * 50, to: 1_180 + index * 70, start, length: 0.36, gain: 0.11 });
+        const start = now + index * 0.58;
+        note(out, { type: "sine", from: 720 + index * 45, to: 1_080 + index * 60, start, length: 0.42, gain: 0.06 });
       }
     }
   };
 
-  const scheduleBirdCall = (delay = 1_800 + Math.random() * 2_800) => {
+  const scheduleBirdCall = (delay = 2_800 + Math.random() * 4_200) => {
     if (birdCallTimer) window.clearTimeout(birdCallTimer);
     birdCallTimer = window.setTimeout(() => {
       birdCallTimer = 0;
       playBirdCall();
-      if (enabled) scheduleBirdCall(3_400 + Math.random() * 5_600);
+      if (enabled) scheduleBirdCall(6_500 + Math.random() * 9_500);
     }, delay);
   };
 
-  // Street life, only heard low over the city: a car horn or a rickshaw bell.
+  // Distant street life, only heard when skimming low right above the streets:
+  // a soft rickshaw bell chime or a faint, muffled far-off murmur.
   const playStreetSound = () => {
-    if (!enabled || !context || !streetGain || nearness < 0.12) return;
+    if (!enabled || !context || !streetGain || nearness < 0.65) return;
     const now = context.currentTime + 0.02;
-    const out = panned(streetGain, 1.2);
-    if (Math.random() < 0.6) {
-      const pitch = 380 + Math.random() * 120;
-      const taps = Math.random() < 0.4 ? 2 : 1;
-      for (let tap = 0; tap < taps; tap++) {
-        const start = now + tap * 0.26;
-        const length = taps === 2 ? 0.16 : 0.22 + Math.random() * 0.3;
-        for (const ratio of [1, 1.26]) {
-          note(out, { type: "square", from: pitch * ratio, to: pitch * ratio * 0.99, start, length, gain: 0.05, shape: filter(context, "lowpass", 1_900, 0.7) });
-        }
+    const out = panned(streetGain, 1.4);
+    if (Math.random() < 0.72) {
+      const rings = 2;
+      for (let ring = 0; ring < rings; ring++) {
+        const start = now + ring * 0.2;
+        note(out, { type: "sine", from: 1_860, to: 1_845, start, length: 0.34, gain: 0.022, shape: filter(context, "lowpass", 2_200, 0.5) });
       }
     } else {
-      const rings = 2 + Math.floor(Math.random() * 2);
-      for (let ring = 0; ring < rings; ring++) {
-        const start = now + ring * 0.17;
-        note(out, { type: "sine", from: 2_350, to: 2_330, start, length: 0.32, gain: 0.05 });
-        note(out, { type: "sine", from: 3_520, to: 3_500, start, length: 0.2, gain: 0.025 });
-      }
+      const pitch = 290 + Math.random() * 70;
+      note(out, { type: "triangle", from: pitch, to: pitch * 0.98, start: now, length: 0.28, gain: 0.016, shape: filter(context, "lowpass", 580, 0.6) });
     }
   };
-  const scheduleStreetSound = (delay = 2_500 + Math.random() * 3_500) => {
+  const scheduleStreetSound = (delay = 9_000 + Math.random() * 11_000) => {
     if (streetTimer) window.clearTimeout(streetTimer);
     streetTimer = window.setTimeout(() => {
       streetTimer = 0;
       playStreetSound();
-      if (enabled) scheduleStreetSound(2_200 + Math.random() * 5_200);
+      if (enabled) scheduleStreetSound(14_000 + Math.random() * 18_000);
+    }, delay);
+  };
+
+  // A whisper-soft generative harmonic breath in the open sky so flying feels
+  // peaceful and meditative from the moment you take wing. Fades completely out
+  // whenever Sky Radio is playing so it never clashes with a tuned station.
+  const SKY_HARMONY_ROOTS = [146.83, 220.0, 196.0, 293.66, 164.81, 220.0];
+  const SKY_HARMONY_VOICES = [
+    { ratio: 1, peak: 0.02, attack: 2.8, release: 7.6, pan: -0.18 },
+    { ratio: 1.5, peak: 0.012, attack: 3.3, release: 7.2, pan: 0.22 },
+    { ratio: 2, peak: 0.007, attack: 3.0, release: 6.8, pan: -0.28 },
+  ];
+  const playSkyHarmony = () => {
+    if (!enabled || !context || !harmonyGain || radioDucking) return;
+    const root = SKY_HARMONY_ROOTS[harmonyStep % SKY_HARMONY_ROOTS.length];
+    harmonyStep++;
+    const now = context.currentTime + 0.05;
+    const flip = harmonyStep % 2 === 0 ? -1 : 1;
+    for (const voice of SKY_HARMONY_VOICES) {
+      const osc = context.createOscillator();
+      osc.type = "sine";
+      osc.frequency.value = root * voice.ratio;
+      osc.detune.value = ((harmonyStep % 3) - 1) * 3;
+      const env = context.createGain();
+      env.gain.setValueAtTime(0.0001, now);
+      env.gain.exponentialRampToValueAtTime(voice.peak, now + voice.attack);
+      env.gain.exponentialRampToValueAtTime(0.0001, now + voice.release);
+      const panner = context.createStereoPanner();
+      panner.pan.value = voice.pan * flip;
+      osc.connect(env).connect(panner).connect(harmonyGain);
+      osc.onended = () => {
+        osc.disconnect();
+        env.disconnect();
+        panner.disconnect();
+      };
+      osc.start(now);
+      osc.stop(now + voice.release + 0.15);
+    }
+    if (harmonyStep % 3 === 2) {
+      const bell = context.createOscillator();
+      bell.type = "sine";
+      bell.frequency.value = root * 3;
+      const bellEnv = context.createGain();
+      const strikeAt = now + 1.6;
+      bellEnv.gain.setValueAtTime(0.0001, strikeAt);
+      bellEnv.gain.exponentialRampToValueAtTime(0.005, strikeAt + 0.08);
+      bellEnv.gain.exponentialRampToValueAtTime(0.0001, strikeAt + 5.6);
+      const bellPan = context.createStereoPanner();
+      bellPan.pan.value = 0.34 * flip;
+      bell.connect(bellEnv).connect(bellPan).connect(harmonyGain);
+      bell.onended = () => {
+        bell.disconnect();
+        bellEnv.disconnect();
+        bellPan.disconnect();
+      };
+      bell.start(strikeAt);
+      bell.stop(strikeAt + 5.8);
+    }
+  };
+  const scheduleSkyHarmony = (delay = 1_400) => {
+    if (harmonyTimer) window.clearTimeout(harmonyTimer);
+    harmonyTimer = window.setTimeout(() => {
+      harmonyTimer = 0;
+      playSkyHarmony();
+      if (enabled) scheduleSkyHarmony(9_600 + Math.random() * 4_800);
     }, delay);
   };
   const stopSchedules = () => {
     if (birdCallTimer) window.clearTimeout(birdCallTimer);
     if (streetTimer) window.clearTimeout(streetTimer);
+    if (harmonyTimer) window.clearTimeout(harmonyTimer);
     birdCallTimer = 0;
     streetTimer = 0;
+    harmonyTimer = 0;
   };
   const startSchedules = () => {
     if (!birdCallTimer) scheduleBirdCall();
     if (!streetTimer) scheduleStreetSound();
+    if (!harmonyTimer) scheduleSkyHarmony();
   };
 
   const initialize = () => {
@@ -4603,81 +4775,81 @@ function createFlightAudio(): FlightAudio {
     analyser = context.createAnalyser();
     analyser.fftSize = 4096;
     master.connect(analyser);
-    // Every layer sums here, and one compressor keeps a thunderclap over a
-    // boost from clipping.
+    // Every layer sums here, and one compressor keeps any swell from clipping.
     mix = context.createGain();
-    mix.gain.value = 2;
+    mix.gain.value = 1.65;
     const compressor = context.createDynamicsCompressor();
     compressor.threshold.value = -16;
-    compressor.knee.value = 12;
-    compressor.ratio.value = 5;
-    compressor.attack.value = 0.006;
-    compressor.release.value = 0.28;
+    compressor.knee.value = 14;
+    compressor.ratio.value = 4;
+    compressor.attack.value = 0.012;
+    compressor.release.value = 0.35;
     mix.connect(compressor).connect(master);
 
-    // Wind is two bands of one noise source: a low rush that is always there,
-    // and an airy band that opens up with speed and in a dive.
-    const windSource = loop(context, 4.5, 0.55);
-    windLowGain = level(context, 0.3);
-    windSource.connect(filter(context, "lowpass", 520, 0.5)).connect(windLowGain).connect(mix);
-    windAirFilter = filter(context, "bandpass", 1_500, 0.6);
-    windAirGain = level(context, 0.08);
+    // Wind is two velvety bands of one soft noise source: a warm low breeze
+    // and a gentle airy breath that opens up only at speed or in a dive.
+    const windSource = loop(context, 5.2, 0.72);
+    windLowGain = level(context, 0.14);
+    windSource.connect(filter(context, "lowpass", 340, 0.45)).connect(windLowGain).connect(mix);
+    windAirFilter = filter(context, "bandpass", 720, 0.5);
+    windAirGain = level(context, 0.03);
     windSource.connect(windAirFilter).connect(windAirGain).connect(mix);
-    sway(context, windLowGain.gain, 0.08, 0.05);
-    sway(context, windAirGain.gain, 0.13, 0.02);
+    sway(context, windLowGain.gain, 0.06, 0.025);
+    sway(context, windAirGain.gain, 0.09, 0.01);
 
-    const rainSource = loop(context, 6.4, 0.5);
-    rainGain = level(context, weatherRainStrength * 0.55);
-    rainSource.connect(filter(context, "highpass", 760, 0.2)).connect(filter(context, "lowpass", 4_600, 0.28)).connect(rainGain).connect(mix);
+    const rainSource = loop(context, 6.8, 0.68);
+    rainGain = level(context, weatherRainStrength * 0.36);
+    rainSource.connect(filter(context, "highpass", 420, 0.2)).connect(filter(context, "lowpass", 2_600, 0.25)).connect(rainGain).connect(mix);
 
-    const waterSource = loop(context, 5.2, 0.8);
-    waterGain = level(context, 0.02);
-    waterSource.connect(filter(context, "bandpass", 920, 0.7)).connect(waterGain).connect(mix);
+    const waterSource = loop(context, 5.6, 0.84);
+    waterGain = level(context, 0.025);
+    waterSource.connect(filter(context, "bandpass", 680, 0.6)).connect(waterGain).connect(mix);
 
-    // A pitched oscillator reads as an electrical hum when it never stops.
-    // Use a soft, filtered noise bed for distant city air instead, with a
-    // mid-band wash of traffic over it that small speakers can reproduce.
-    const cityBed = loop(context, 8.6, 0.93);
-    cityGain = level(context, 0.1);
-    cityFilter = filter(context, "lowpass", 260, 0.25);
+    // A soft, distant filtered bed for city air far below, kept warm and muted
+    // so the sky feels like a refuge above the traffic.
+    const cityBed = loop(context, 8.6, 0.94);
+    cityGain = level(context, 0.05);
+    cityFilter = filter(context, "lowpass", 210, 0.25);
     cityBed.connect(cityFilter).connect(cityGain).connect(mix);
-    const trafficWash = loop(context, 7.1, 0.7);
-    washGain = level(context, 0.02);
-    washFilter = filter(context, "bandpass", 680, 0.45);
+    const trafficWash = loop(context, 7.1, 0.78);
+    washGain = level(context, 0.012);
+    washFilter = filter(context, "bandpass", 420, 0.4);
     trafficWash.connect(washFilter).connect(washGain).connect(mix);
-    sway(context, washGain.gain, 0.06, 0.012);
+    sway(context, washGain.gain, 0.05, 0.006);
 
-    natureGain = level(context, 0.72);
+    natureGain = level(context, 0.68);
     natureGain.connect(mix);
     streetGain = level(context, 0);
     streetGain.connect(mix);
+    harmonyGain = level(context, radioDucking ? 0 : skyCalm);
+    harmonyGain.connect(mix);
 
-    const leafRustle = loop(context, 7.4, 0.6);
-    const rustleGain = level(context, 0.1);
-    leafRustle.connect(filter(context, "bandpass", 2_350, 0.32)).connect(rustleGain).connect(natureGain);
-    sway(context, rustleGain.gain, 0.11, 0.04);
+    const leafRustle = loop(context, 7.4, 0.72);
+    const rustleGain = level(context, 0.065);
+    leafRustle.connect(filter(context, "bandpass", 1_450, 0.3)).connect(rustleGain).connect(natureGain);
+    sway(context, rustleGain.gain, 0.08, 0.022);
 
-    flapBuffer = makeNoise(context, 0.34, 0.5);
-    thunderRumbleBuffer = makeNoise(context, 6.5, 0.982);
-    thunderCrackBuffer = makeNoise(context, 0.72, 0.56);
+    flapBuffer = makeNoise(context, 0.36, 0.68);
+    thunderRumbleBuffer = makeNoise(context, 6.8, 0.986);
+    thunderCrackBuffer = makeNoise(context, 0.85, 0.78);
   };
 
-  // One wingbeat: a short rush of air that starts bright and closes down.
+  // One wingbeat: a soft, feathered breath of air rather than a sharp slap.
   const wingSound = (strength: number) => {
     if (!enabled || !context || !mix || !flapBuffer) return;
     const now = context.currentTime;
-    if (now - lastWingAt < 0.11) return;
+    if (now - lastWingAt < 0.14) return;
     lastWingAt = now;
     const source = context.createBufferSource();
     source.buffer = flapBuffer;
-    source.playbackRate.value = 0.9 + Math.random() * 0.2;
-    const shape = filter(context, "lowpass", 1_700, 0.6);
-    shape.frequency.setValueAtTime(1_700, now);
-    shape.frequency.exponentialRampToValueAtTime(420, now + 0.24);
+    source.playbackRate.value = 0.78 + Math.random() * 0.16;
+    const shape = filter(context, "lowpass", 680, 0.5);
+    shape.frequency.setValueAtTime(680, now);
+    shape.frequency.exponentialRampToValueAtTime(240, now + 0.28);
     const gain = context.createGain();
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.exponentialRampToValueAtTime(0.7 * strength, now + 0.04);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    gain.gain.setValueAtTime(0.0008, now);
+    gain.gain.exponentialRampToValueAtTime(Math.max(0.002, 0.24 * strength), now + 0.06);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.32);
     source.connect(shape).connect(gain).connect(mix);
     source.onended = () => gain.disconnect();
     source.start(now);
@@ -4731,101 +4903,105 @@ function createFlightAudio(): FlightAudio {
       startSchedules();
     },
     flap() {
-      wingSound(1);
+      wingSound(0.65);
     },
     wingbeat(strength) {
-      wingSound(clamp(strength, 0, 1) * 0.55);
+      wingSound(clamp(strength, 0, 1) * 0.32);
     },
     land() {
       if (!enabled || !context || !mix || !flapBuffer) return;
       const now = context.currentTime;
-      // Feet meeting the perch, then the wings shuffling shut.
+      // Feet meeting the perch, then the wings shuffling softly shut.
       const thud = context.createBufferSource();
       thud.buffer = flapBuffer;
-      thud.playbackRate.value = 0.5;
+      thud.playbackRate.value = 0.48;
       const gain = context.createGain();
       gain.gain.setValueAtTime(0.001, now);
-      gain.gain.exponentialRampToValueAtTime(0.6, now + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
-      thud.connect(filter(context, "lowpass", 240, 0.8)).connect(gain).connect(mix);
+      gain.gain.exponentialRampToValueAtTime(0.28, now + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+      thud.connect(filter(context, "lowpass", 220, 0.7)).connect(gain).connect(mix);
       thud.onended = () => gain.disconnect();
       thud.start(now);
       lastWingAt = 0;
-      window.setTimeout(() => wingSound(0.45), 140);
+      window.setTimeout(() => wingSound(0.28), 150);
     },
     thunder(strength, delay) {
       if (!enabled || !context || !mix || !thunderRumbleBuffer || !thunderCrackBuffer) return;
-      const amount = clamp(strength, 0.25, 1);
+      const amount = clamp(strength, 0.15, 0.85);
       const startAt = context.currentTime + Math.max(0, delay);
       const panner = context.createStereoPanner();
-      panner.pan.value = (Math.random() - 0.5) * 0.65;
+      panner.pan.value = (Math.random() - 0.5) * 0.5;
       panner.connect(mix);
 
       const crack = context.createBufferSource();
       crack.buffer = thunderCrackBuffer;
-      crack.playbackRate.value = 0.82 + Math.random() * 0.2;
+      crack.playbackRate.value = 0.62 + Math.random() * 0.16;
       const crackGain = context.createGain();
       crackGain.gain.setValueAtTime(0.0001, startAt);
-      crackGain.gain.exponentialRampToValueAtTime(0.9 * amount, startAt + 0.018);
-      crackGain.gain.exponentialRampToValueAtTime(0.0001, startAt + 0.62);
-      crack.connect(filter(context, "bandpass", 1_150 + Math.random() * 480, 0.48)).connect(crackGain).connect(panner);
+      crackGain.gain.exponentialRampToValueAtTime(0.14 * amount, startAt + 0.28);
+      crackGain.gain.exponentialRampToValueAtTime(0.0001, startAt + 1.1);
+      crack.connect(filter(context, "lowpass", 460 + Math.random() * 160, 0.45)).connect(crackGain).connect(panner);
       crack.start(startAt);
-      crack.stop(startAt + 0.7);
+      crack.stop(startAt + 1.2);
 
       const rumble = context.createBufferSource();
       rumble.buffer = thunderRumbleBuffer;
-      rumble.playbackRate.value = 0.68 + Math.random() * 0.16;
-      const rumbleFilter = filter(context, "lowpass", 260, 0.72);
-      rumbleFilter.frequency.setValueAtTime(320, startAt);
-      rumbleFilter.frequency.exponentialRampToValueAtTime(120, startAt + 5.8);
+      rumble.playbackRate.value = 0.58 + Math.random() * 0.14;
+      const rumbleFilter = filter(context, "lowpass", 210, 0.62);
+      rumbleFilter.frequency.setValueAtTime(210, startAt);
+      rumbleFilter.frequency.exponentialRampToValueAtTime(82, startAt + 6.4);
       const rumbleGain = context.createGain();
       rumbleGain.gain.setValueAtTime(0.0001, startAt);
-      rumbleGain.gain.exponentialRampToValueAtTime(1.3 * amount, startAt + 0.18);
-      rumbleGain.gain.exponentialRampToValueAtTime(0.5 * amount, startAt + 1.6);
-      rumbleGain.gain.exponentialRampToValueAtTime(0.0001, startAt + 6.1);
+      rumbleGain.gain.exponentialRampToValueAtTime(0.48 * amount, startAt + 0.65);
+      rumbleGain.gain.exponentialRampToValueAtTime(0.22 * amount, startAt + 2.4);
+      rumbleGain.gain.exponentialRampToValueAtTime(0.0001, startAt + 6.6);
       rumble.connect(rumbleFilter).connect(rumbleGain).connect(panner);
       rumble.onended = () => panner.disconnect();
       rumble.start(startAt);
-      rumble.stop(startAt + 6.2);
+      rumble.stop(startAt + 6.8);
     },
-    setFlight(speed, altitude, verticalSpeed) {
+    setFlight(speed, altitude, verticalSpeed, resting = false) {
       if (!context || !windLowGain || !windAirGain || !windAirFilter || !waterGain || !cityGain || !washGain || !natureGain || !streetGain) return;
       const now = context.currentTime;
-      // Standing on a perch there is only a light breeze; at a full boost or in
-      // a steep dive the air roars.
+      // Standing on a perch there is only a gentle breeze; in open flight the
+      // wind stays warm and silky rather than roaring like static.
       const pace = clamp(speed / BOOST_SPEED, 0, 1);
       const diveRush = clamp(-verticalSpeed / 22, 0, 1);
-      windLowGain.gain.setTargetAtTime(0.1 + pace * 0.34 + diveRush * 0.08, now, 0.35);
-      windAirGain.gain.setTargetAtTime(0.05 + pace * pace * 0.5 + diveRush * 0.2, now, 0.28);
-      windAirFilter.frequency.setTargetAtTime(1_100 + pace * 1_900 + diveRush * 780, now, 0.35);
-      // The city rises to meet a low-flying bird and fades out with height.
+      windLowGain.gain.setTargetAtTime(0.07 + pace * 0.16 + diveRush * 0.05, now, 0.45);
+      windAirGain.gain.setTargetAtTime(0.018 + pace * pace * 0.16 + diveRush * 0.09, now, 0.38);
+      windAirFilter.frequency.setTargetAtTime(680 + pace * 640 + diveRush * 360, now, 0.45);
+      // The city stays a distant murmur unless you skim low right over the lanes.
       nearness = clamp(1 - altitude / 190, 0, 1);
-      waterGain.gain.setTargetAtTime(0.012 + nearness * 0.05, now, 0.7);
-      cityGain.gain.setTargetAtTime(0.07 + nearness * 0.2, now, 0.8);
-      washGain.gain.setTargetAtTime(0.06 + nearness * nearness * 0.3, now, 0.8);
-      natureGain.gain.setTargetAtTime(0.42 + nearness * 0.58, now, 1.1);
-      streetGain.gain.setTargetAtTime(nearness, now, 0.9);
+      skyCalm = resting ? 0.88 : clamp(0.45 + (1 - nearness) * 0.48 - diveRush * 0.2, 0.25, 0.92);
+      waterGain.gain.setTargetAtTime(0.018 + nearness * 0.036, now, 0.8);
+      cityGain.gain.setTargetAtTime(0.035 + nearness * 0.09, now, 0.9);
+      washGain.gain.setTargetAtTime(0.014 + nearness * nearness * 0.09, now, 0.9);
+      natureGain.gain.setTargetAtTime(0.46 + (resting ? 0.38 : nearness * 0.34), now, 1.1);
+      streetGain.gain.setTargetAtTime(Math.pow(nearness, 2.8) * 0.32, now, 0.9);
+      harmonyGain?.gain.setTargetAtTime(radioDucking ? 0 : skyCalm, now, radioDucking ? 0.25 : 1.4);
       // Distance takes the top off a sound before it takes the level, so the
       // city is duller as well as quieter from high up.
-      cityFilter?.frequency.setTargetAtTime(200 + nearness * 260, now, 0.9);
-      washFilter?.frequency.setTargetAtTime(480 + nearness * 420, now, 0.9);
+      cityFilter?.frequency.setTargetAtTime(170 + nearness * 190, now, 0.9);
+      washFilter?.frequency.setTargetAtTime(340 + nearness * 260, now, 0.9);
     },
     setWeather(mode, precipitation) {
       weatherRainStrength = mode === "storm"
-        ? 1
+        ? 0.85
         : mode === "rain"
-          ? clamp(0.62 + precipitation * 0.12, 0.62, 0.94)
+          ? clamp(0.5 + precipitation * 0.1, 0.5, 0.8)
           : mode === "drizzle"
-            ? 0.3
+            ? 0.26
             : 0;
       if (!context || !rainGain) return;
-      rainGain.gain.setTargetAtTime(weatherRainStrength * 0.55, context.currentTime, 1.4);
+      rainGain.gain.setTargetAtTime(weatherRainStrength * 0.36, context.currentTime, 1.6);
     },
     setRadioDucking(active) {
       radioDucking = active;
       if (!enabled || !context || !master) return;
-      master.gain.cancelScheduledValues(context.currentTime);
-      master.gain.setTargetAtTime(activeGain(), context.currentTime, 0.28);
+      const now = context.currentTime;
+      master.gain.cancelScheduledValues(now);
+      master.gain.setTargetAtTime(activeGain(), now, 0.35);
+      harmonyGain?.gain.setTargetAtTime(active ? 0 : skyCalm, now, active ? 0.25 : 0.8);
     },
     setBird(id) {
       playerSpecies = id;
@@ -4892,17 +5068,17 @@ function createFlightRadio(onStatus: (status: RadioStatus) => void): FlightRadio
   // occasional struck chime give the phrase a body and a decay that sound played
   // rather than generated, while still leaving real silence between phrases.
   const GENTLE_VOICES = [
-    { ratio: 0.5, peak: 0.011, attack: 1.9, release: 8.4, pan: -0.12 },
-    { ratio: 1, peak: 0.017, attack: 1.3, release: 7.4, pan: 0.16 },
-    { ratio: 1.5, peak: 0.007, attack: 2.3, release: 6.8, pan: -0.34 },
-    { ratio: 2, peak: 0.005, attack: 1.6, release: 6.1, pan: 0.31 },
+    { ratio: 0.5, peak: 0.013, attack: 2.6, release: 10.4, pan: -0.14 },
+    { ratio: 1, peak: 0.019, attack: 2.1, release: 9.6, pan: 0.16 },
+    { ratio: 1.5, peak: 0.009, attack: 2.9, release: 9.0, pan: -0.3 },
+    { ratio: 2, peak: 0.006, attack: 2.4, release: 8.2, pan: 0.28 },
   ];
 
   const playGentleNote = () => {
     if (!context || !synthMaster || !enabled || currentStation?.stream) return;
     // A pentatonic-leaning line: every pair of notes is consonant, so the phrases
     // never resolve anywhere uncomfortable no matter which order they arrive in.
-    const roots = [196, 220, 261.63, 174.61, 196, 233.08, 220, 146.83];
+    const roots = [196, 220, 261.63, 174.61, 196, 246.94, 220, 146.83];
     const root = roots[melodyStep % roots.length];
     melodyStep++;
     const now = context.currentTime;
@@ -4913,7 +5089,7 @@ function createFlightRadio(onStatus: (status: RadioStatus) => void): FlightRadio
       oscillator.type = "sine";
       oscillator.frequency.value = root * voice.ratio;
       // A few cents of drift keeps the sustained voices from beating perfectly.
-      oscillator.detune.value = (melodyStep % 3 - 1) * 3.5;
+      oscillator.detune.value = (melodyStep % 3 - 1) * 3;
       const envelope = context.createGain();
       envelope.gain.setValueAtTime(0.0001, now);
       envelope.gain.exponentialRampToValueAtTime(voice.peak, now + voice.attack);
@@ -4930,19 +5106,18 @@ function createFlightRadio(onStatus: (status: RadioStatus) => void): FlightRadio
       oscillator.stop(now + voice.release + 0.1);
     }
 
-    // The station promises distant chimes, so roughly every third phrase strikes
-    // one: fast attack, long tail, well above the pad so it reads as a bell.
-    if (melodyStep % 3 === 1) {
+    // Warm distant chimes in a mellow mid-register so they never pierce.
+    if (melodyStep % 2 === 1) {
       const chime = context.createOscillator();
       chime.type = "sine";
-      chime.frequency.value = root * 6;
+      chime.frequency.value = root * (melodyStep % 4 === 1 ? 3 : 4);
       const chimeEnvelope = context.createGain();
-      const strikeAt = now + 1.1;
+      const strikeAt = now + 1.4;
       chimeEnvelope.gain.setValueAtTime(0.0001, strikeAt);
-      chimeEnvelope.gain.exponentialRampToValueAtTime(0.0045, strikeAt + 0.02);
-      chimeEnvelope.gain.exponentialRampToValueAtTime(0.0001, strikeAt + 5.2);
+      chimeEnvelope.gain.exponentialRampToValueAtTime(0.0052, strikeAt + 0.05);
+      chimeEnvelope.gain.exponentialRampToValueAtTime(0.0001, strikeAt + 6.2);
       const chimePan = context.createStereoPanner();
-      chimePan.pan.value = -0.42 * direction;
+      chimePan.pan.value = -0.38 * direction;
       chime.connect(chimeEnvelope).connect(chimePan).connect(synthMaster);
       chime.onended = () => {
         chime.disconnect();
@@ -4950,16 +5125,16 @@ function createFlightRadio(onStatus: (status: RadioStatus) => void): FlightRadio
         chimePan.disconnect();
       };
       chime.start(strikeAt);
-      chime.stop(strikeAt + 5.3);
+      chime.stop(strikeAt + 6.3);
     }
   };
 
-  const scheduleGentleMelody = (delay = 900) => {
+  const scheduleGentleMelody = (delay = 700) => {
     stopGentleMelody();
     melodyTimer = window.setTimeout(() => {
       melodyTimer = 0;
       playGentleNote();
-      if (enabled && !currentStation?.stream) scheduleGentleMelody(6_200 + Math.random() * 3_600);
+      if (enabled && !currentStation?.stream) scheduleGentleMelody(6_800 + Math.random() * 3_400);
     }, delay);
   };
 
@@ -4976,7 +5151,7 @@ function createFlightRadio(onStatus: (status: RadioStatus) => void): FlightRadio
       let previous = 0;
       for (let index = 0; index < data.length; index++) {
         const white = Math.random() * 2 - 1;
-        previous = previous * 0.965 + white * 0.035;
+        previous = previous * 0.972 + white * 0.028;
         data[index] = previous;
       }
     }
@@ -4985,10 +5160,10 @@ function createFlightRadio(onStatus: (status: RadioStatus) => void): FlightRadio
     rain.loop = true;
     const rainFilter = context.createBiquadFilter();
     rainFilter.type = "lowpass";
-    rainFilter.frequency.value = 1_050;
+    rainFilter.frequency.value = 760;
     rainFilter.Q.value = 0.18;
     const rainGain = context.createGain();
-    rainGain.gain.value = 0.042;
+    rainGain.gain.value = 0.024;
     rain.connect(rainFilter).connect(rainGain).connect(synthMaster);
     rain.start();
   };
@@ -5767,8 +5942,30 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     }
   };
 
-  // Floating name labels are canvas textures, so switching language means
-  // redrawing them. Each sprite keeps its own redraw, and `relabel` runs them all.
+  // Floating name labels are soft, warm kohl-glass pills that whisper nearby
+  // places as you glide past rather than cluttering the distant horizon.
+  const worldLabels: WorldLabelEntry[] = (scene.userData.worldLabels as WorldLabelEntry[] | undefined) ?? [];
+  scene.userData.worldLabels = worldLabels;
+  const resolveLabelFont = (locale: Locale) => {
+    const styles = getComputedStyle(document.body);
+    return locale === "bn"
+      ? `${styles.getPropertyValue("--font-bangla") || "sans-serif"}, sans-serif`
+      : `${styles.getPropertyValue("--font-latin-display") || "sans-serif"}, system-ui, sans-serif`;
+  };
+  const strokeRoundedPill = (ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) => {
+    ctx.beginPath();
+    if (typeof ctx.roundRect === "function") {
+      ctx.roundRect(x, y, w, h, r);
+      return;
+    }
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  };
+  scene.userData.labelFontFamily = resolveLabelFont("en");
   const addLabel = (position: THREE.Vector3, text: string, parent: THREE.Object3D = root, onMetro = false) => {
     const canvas = document.createElement("canvas");
     canvas.width = 512;
@@ -5780,43 +5977,45 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     texture.minFilter = THREE.LinearFilter;
     const draw = () => {
       const locale = (scene.userData.labelLocale as Locale | undefined) ?? "en";
-      const translated = worldLabelText(locale, text, onMetro);
-      const content = locale === "en" ? translated.toUpperCase() : translated;
-      // Bengali has no monospace tradition and needs its own face to shape
-      // conjuncts properly; Latin labels keep the instrument-panel look.
-      const family = locale === "bn"
-        ? `${getComputedStyle(document.body).getPropertyValue("--font-bangla") || "sans-serif"}, sans-serif`
-        : "monospace";
+      const content = worldLabelText(locale, text, onMetro);
+      const family = (scene.userData.labelFontFamily as string | undefined) ?? resolveLabelFont(locale);
       context.clearRect(0, 0, 512, 96);
-      context.fillStyle = "rgba(17, 23, 22, 0.9)";
-      context.fillRect(3, 3, 506, 90);
-      context.strokeStyle = "rgba(255, 204, 91, 0.92)";
-      context.lineWidth = 4;
-      context.strokeRect(5, 5, 502, 86);
-      context.fillStyle = "#ffcc5b";
+      let size = locale === "bn" ? 34 : 28;
+      do {
+        context.font = `600 ${size}px ${family}`;
+        size -= 2;
+      } while (size > 16 && context.measureText(content).width > 444);
+      const textWidth = context.measureText(content).width;
+      const pillW = clamp(textWidth + 56, 160, 496);
+      const pillH = 68;
+      const pillX = (512 - pillW) / 2;
+      const pillY = (96 - pillH) / 2;
+      context.fillStyle = "rgba(38, 31, 28, 0.72)";
+      strokeRoundedPill(context, pillX, pillY, pillW, pillH, 34);
+      context.fill();
+      context.strokeStyle = "rgba(246, 240, 225, 0.24)";
+      context.lineWidth = 2;
+      context.stroke();
+      context.fillStyle = "#f6f0e1";
       context.textAlign = "center";
       context.textBaseline = "middle";
-      let size = locale === "bn" ? 38 : 31;
-      do {
-        context.font = `700 ${size}px ${family}`;
-        size -= 2;
-      } while (size > 16 && context.measureText(content).width > 478);
-      context.fillText(content, 256, locale === "bn" ? 52 : 50);
+      context.fillText(content, 256, locale === "bn" ? 51 : 49);
       texture.needsUpdate = true;
     };
     draw();
-    const label = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false, toneMapped: false }));
+    const material = new THREE.SpriteMaterial({ map: texture, transparent: true, opacity: 0, depthWrite: false, toneMapped: false });
+    const label = new THREE.Sprite(material);
     label.position.copy(position);
-    label.scale.set(96, 18, 1);
+    label.scale.set(62, 11.6, 1);
+    label.visible = false;
     label.userData.redrawLabel = draw;
     parent.add(label);
+    worldLabels.push({ sprite: label, fadeNear: 290, fadeFar: 520, maxOpacity: 0.86, redraw: draw });
   };
   scene.userData.relabel = (locale: Locale) => {
     scene.userData.labelLocale = locale;
-    // The whole scene: the district and river signs (addCity) redraw too.
-    scene.traverse((object) => {
-      (object.userData.redrawLabel as (() => void) | undefined)?.();
-    });
+    scene.userData.labelFontFamily = resolveLabelFont(locale);
+    for (const entry of worldLabels) entry.redraw();
   };
 
   const partMaterial = (kind: DhakaLandmark["kind"], part: LandmarkFootprintPart) => {
@@ -12964,14 +13163,21 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
   type MetroStationSpec = { label: string; x: number; z: number };
 
   const disposeMetroGroup = (group: THREE.Group) => {
+    const removedSprites = new Set<THREE.Sprite>();
     group.traverse((object) => {
       if (object instanceof THREE.Sprite) {
+        removedSprites.add(object);
         object.material.map?.dispose();
         object.material.dispose();
         return;
       }
       if (object instanceof THREE.Mesh && object.geometry !== unitBox) object.geometry.dispose();
     });
+    if (removedSprites.size > 0) {
+      for (let i = worldLabels.length - 1; i >= 0; i--) {
+        if (removedSprites.has(worldLabels[i].sprite)) worldLabels.splice(i, 1);
+      }
+    }
     root.remove(group);
   };
 
@@ -13625,43 +13831,6 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
   return { colliders, perches };
 }
 
-/**
- * Draw a district or river sign (80 px tall canvas) in the scene's label
- * language: capitals in monospace for English, the Bangla face for Bangla.
- */
-function drawSignText(
-  context: CanvasRenderingContext2D,
-  locale: Locale,
-  label: string,
-  width: number,
-  fontSize: number,
-  fill: string,
-  stroke: string,
-  ink: string,
-  texture: THREE.Texture,
-) {
-  const text = locale === "en" ? label.toUpperCase() : placeName(locale, label);
-  const family = locale === "bn"
-    ? `${getComputedStyle(document.body).getPropertyValue("--font-bangla") || "sans-serif"}, sans-serif`
-    : "monospace";
-  context.clearRect(0, 0, width, 80);
-  context.fillStyle = fill;
-  context.fillRect(2, 2, width - 4, 76);
-  context.strokeStyle = stroke;
-  context.lineWidth = 3;
-  context.strokeRect(3.5, 3.5, width - 7, 73);
-  context.fillStyle = ink;
-  context.textAlign = "center";
-  context.textBaseline = "middle";
-  let size = locale === "bn" ? fontSize + 5 : fontSize;
-  do {
-    context.font = `600 ${size}px ${family}`;
-    size -= 2;
-  } while (size > 14 && context.measureText(text).width > width - 24);
-  context.fillText(text, width / 2, locale === "bn" ? 44 : 41);
-  texture.needsUpdate = true;
-}
-
 function addCity(scene: THREE.Scene) {
   const random = seededRandom();
   const colliders: BuildingCollider[] = [];
@@ -13890,6 +14059,7 @@ function addCity(scene: THREE.Scene) {
       polygonOffset: true,
       polygonOffsetFactor: 2,
       polygonOffsetUnits: 2,
+      alphaHash: true,
     }),
   );
   water.rotation.x = -Math.PI / 2;
@@ -13925,18 +14095,19 @@ function addCity(scene: THREE.Scene) {
   }
   scene.userData.waterRibbons = waterRibbons;
 
-  const roadMaterial = new THREE.MeshStandardMaterial({ color: 0x6b6b6a, roughness: 0.97 });
+  const roadMaterial = new THREE.MeshStandardMaterial({ color: 0x6b6b6a, roughness: 0.97, alphaHash: true });
   const lineMaterial = new THREE.MeshStandardMaterial({
     color: 0xd9c277,
     roughness: 0.9,
     emissive: 0x8b641e,
     emissiveIntensity: 0,
+    alphaHash: true,
   });
   lineMaterial.userData.nightGlowIntensity = 0.32;
   const nightGlowMaterials = scene.userData.nightGlowMaterials as THREE.MeshStandardMaterial[] | undefined ?? [];
   if (!scene.userData.nightGlowMaterials) scene.userData.nightGlowMaterials = nightGlowMaterials;
   nightGlowMaterials.push(lineMaterial);
-  const concreteMaterial = new THREE.MeshStandardMaterial({ color: 0xb9af99, roughness: 0.96 });
+  const concreteMaterial = new THREE.MeshStandardMaterial({ color: 0xb9af99, roughness: 0.96, alphaHash: true });
   const curbGeometry = new THREE.BoxGeometry(2200, 1.4, 3.2);
   for (const z of [-285, 285]) {
     const road = new THREE.Mesh(new THREE.BoxGeometry(2200, 1.1, 38), roadMaterial);
@@ -13961,19 +14132,33 @@ function addCity(scene: THREE.Scene) {
     { id: -2, points: [[1_100, 281], [-1_100, 281]], kind: "primary", name: "Hatirjheel south road" },
   ], 24);
 
-  const lampPosts = new THREE.Group();
-  const lampMetal = new THREE.MeshStandardMaterial({ color: 0x454f4e, roughness: 0.64, metalness: 0.5 });
-  const lampGlow = new THREE.MeshBasicMaterial({ color: 0xffe4a8 });
+  const lampMetal = new THREE.MeshStandardMaterial({ color: 0x454f4e, roughness: 0.64, metalness: 0.5, alphaHash: true });
+  const lampGlow = new THREE.MeshStandardMaterial({
+    color: 0xffe4a8,
+    roughness: 0.35,
+    emissive: 0xffb45e,
+    emissiveIntensity: 0,
+    alphaHash: true,
+  });
+  lampGlow.userData.nightGlowIntensity = 0.78;
+  nightGlowMaterials.push(lampGlow);
+  const lampPostTransforms: THREE.Matrix4[] = [];
+  const lampBulbTransforms: THREE.Matrix4[] = [];
+  const lampUnitQuat = new THREE.Quaternion();
+  const lampUnitScale = new THREE.Vector3(1, 1, 1);
   for (const z of [-309, 309]) {
     for (let x = -1000; x <= 1000; x += 95) {
-      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.48, 10, 7), lampMetal);
-      post.position.set(x, 6, z);
-      const light = new THREE.Mesh(new THREE.SphereGeometry(0.66, 8, 5), lampGlow);
-      light.position.set(x, 11.2, z);
-      lampPosts.add(post, light);
+      lampPostTransforms.push(new THREE.Matrix4().compose(new THREE.Vector3(x, 6, z), lampUnitQuat, lampUnitScale));
+      lampBulbTransforms.push(new THREE.Matrix4().compose(new THREE.Vector3(x, 11.2, z), lampUnitQuat, lampUnitScale));
     }
   }
-  fallbackWorld.add(lampPosts);
+  const lampPostMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.28, 0.48, 10, 7), lampMetal, lampPostTransforms.length);
+  const lampBulbMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.66, 8, 5), lampGlow, lampBulbTransforms.length);
+  lampPostTransforms.forEach((m, i) => lampPostMesh.setMatrixAt(i, m));
+  lampBulbTransforms.forEach((m, i) => lampBulbMesh.setMatrixAt(i, m));
+  lampPostMesh.instanceMatrix.needsUpdate = true;
+  lampBulbMesh.instanceMatrix.needsUpdate = true;
+  fallbackWorld.add(lampPostMesh, lampBulbMesh);
 
   for (const x of [-590, -70, 510]) {
     const bridgeCenter = Math.sin(x * 0.0042) * 90;
@@ -13999,135 +14184,82 @@ function addCity(scene: THREE.Scene) {
   }
 
   const buildingColors = [0xd2ccc1, 0xc4beb4, 0x8a5a4a, 0xcbbfa8, 0xd9d3c8, 0x9a958c];
-  const buildingMaterials = buildingColors.map((color) => new THREE.MeshStandardMaterial({ color, roughness: 0.88, metalness: 0.01 }));
-  const facadeMaterials = buildingColors.map((color) => new THREE.MeshStandardMaterial({ color: new THREE.Color(color).multiplyScalar(0.84), roughness: 0.93 }));
-  const rooftopMaterial = new THREE.MeshStandardMaterial({ color: 0x7c7770, roughness: 0.94 });
-  const tankMaterials = [0x526a64, 0xa27c66, 0x557d83].map((color) => new THREE.MeshStandardMaterial({ color, roughness: 0.82 }));
-  const windows: Array<{ position: THREE.Vector3; quaternion: THREE.Quaternion; scale: THREE.Vector3; color: THREE.Color }> = [];
-  const local = new THREE.Vector3();
-  const world = new THREE.Vector3();
-  const buildingQuaternion = new THREE.Quaternion();
+  const buildingMaterials = buildingColors.map((color) => applyNightWindows(new THREE.MeshStandardMaterial({ color, roughness: 0.88, metalness: 0.01, alphaHash: true }), 0.48, true));
+  const plinthMaterial = new THREE.MeshStandardMaterial({ color: 0x9c968c, roughness: 0.93, alphaHash: true });
+  const rooftopMaterial = new THREE.MeshStandardMaterial({ color: 0x7c7770, roughness: 0.94, alphaHash: true });
+  const bodyBuckets: THREE.Matrix4[][] = buildingColors.map(() => []);
+  const plinthTransforms: THREE.Matrix4[] = [];
+  const parapetTransforms: THREE.Matrix4[] = [];
+  const fbPos = new THREE.Vector3();
+  const fbScale = new THREE.Vector3();
+  const fbQuat = new THREE.Quaternion();
+  const fbAxisY = new THREE.Vector3(0, 1, 0);
   const landmarkClearings = DHAKA_LANDMARKS.map((landmark) => coordinatesToWorld(landmark.lat, landmark.lon));
 
-  for (let gx = -1050; gx <= 1050; gx += 126) {
-    for (let gz = -980; gz <= 980; gz += 126) {
+  for (let gx = -1040; gx <= 1040; gx += 92) {
+    for (let gz = -980; gz <= 980; gz += 92) {
       const lakeCenter = Math.sin(gx * 0.0042) * 90 + Math.sin(gx * 0.009) * 24;
       if (
-        Math.abs(gz - lakeCenter) < 205 ||
-        Math.abs(Math.abs(gz) - 285) < 46 ||
-        Math.abs(gx - 180) < 220 ||
-        landmarkClearings.some((landmark) => Math.hypot(gx - landmark.x, gz - landmark.y) < 145) ||
-        random() < 0.12
+        Math.abs(gz - lakeCenter) < 195 ||
+        Math.abs(Math.abs(gz) - 285) < 42 ||
+        Math.abs(gx - 180) < 165 ||
+        landmarkClearings.some((landmark) => Math.hypot(gx - landmark.x, gz - landmark.y) < 125) ||
+        random() < 0.16
       ) continue;
-      const width = 42 + random() * 35;
-      const depth = 40 + random() * 34;
+      const width = 22 + random() * 20;
+      const depth = 20 + random() * 20;
       const central = 1 - clamp(Math.hypot(gx * 0.55, gz * 0.55) / 950, 0, 1);
-      const height = 18 + random() * 52 + central * random() * 82;
+      const height = 14 + random() * 34 + central * random() * 48;
       const colorIndex = Math.floor(random() * buildingMaterials.length);
-      const building = new THREE.Group();
-      building.position.set(gx + (random() - 0.5) * 20, 0, gz + (random() - 0.5) * 20);
-      building.rotation.y = (random() - 0.5) * 0.12;
-      const body = new THREE.Mesh(sharedBox, buildingMaterials[colorIndex]);
-      body.scale.set(width, height, depth);
-      body.position.y = height / 2;
-      body.castShadow = true;
-      body.receiveShadow = true;
-      building.add(body);
-
-      const lowerBand = new THREE.Mesh(unitBox, facadeMaterials[colorIndex]);
-      lowerBand.scale.set(width * 1.015, 4.2, depth * 1.015);
-      lowerBand.position.y = 2.15;
-      building.add(lowerBand);
-
-      const parapet = new THREE.Mesh(sharedBox, rooftopMaterial);
-      parapet.scale.set(width * 0.88, 1.6, depth * 0.88);
-      parapet.position.y = height + 0.7;
-      building.add(parapet);
-
-      if (height > 40 && random() > 0.35) {
-        const stairHouse = new THREE.Mesh(sharedBox, facadeMaterials[colorIndex]);
-        stairHouse.scale.set(width * (0.2 + random() * 0.16), 5 + random() * 7, depth * (0.22 + random() * 0.17));
-        stairHouse.position.set((random() - 0.5) * width * 0.42, height + stairHouse.scale.y / 2 + 1.2, (random() - 0.5) * depth * 0.36);
-        stairHouse.castShadow = true;
-        building.add(stairHouse);
-        if (random() > 0.45) {
-          const tank = new THREE.Mesh(new THREE.CylinderGeometry(2.1, 2.35, 4.4, 10), tankMaterials[Math.floor(random() * tankMaterials.length)]);
-          tank.position.set(-stairHouse.position.x * 0.65, height + 3.2, -stairHouse.position.z * 0.55);
-          tank.castShadow = true;
-          building.add(tank);
-        }
-      }
-      proceduralBuildings.add(building);
+      const bx = gx + (random() - 0.5) * 22;
+      const bz = gz + (random() - 0.5) * 22;
+      fbQuat.setFromAxisAngle(fbAxisY, (random() - 0.5) * 0.12);
+      bodyBuckets[colorIndex].push(
+        new THREE.Matrix4().compose(fbPos.set(bx, height / 2, bz), fbQuat, fbScale.set(width, height, depth)),
+      );
+      plinthTransforms.push(
+        new THREE.Matrix4().compose(fbPos.set(bx, 2.15, bz), fbQuat, fbScale.set(width * 1.015, 4.2, depth * 1.015)),
+      );
+      parapetTransforms.push(
+        new THREE.Matrix4().compose(fbPos.set(bx, height + 0.7, bz), fbQuat, fbScale.set(width * 0.88, 1.6, depth * 0.88)),
+      );
       colliders.push({
-        x: building.position.x,
-        z: building.position.z,
+        x: bx,
+        z: bz,
         halfWidth: width * 0.58,
         halfDepth: depth * 0.58,
         top: height,
       });
-
-      if (height > 24 && random() > 0.18) {
-        buildingQuaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), building.rotation.y);
-        const floors = Math.min(14, Math.floor((height - 8) / 6));
-        const frontColumns = Math.max(3, Math.floor(width / 8));
-        const sideColumns = Math.max(3, Math.floor(depth / 8));
-        for (let floor = 0; floor < floors; floor++) {
-          const y = 7.2 + floor * 5.8;
-          for (let column = 0; column < frontColumns; column++) {
-            local.set(-width * 0.37 + (column / Math.max(1, frontColumns - 1)) * width * 0.74, y, -depth / 2 - 0.08);
-            world.copy(local).applyQuaternion(buildingQuaternion).add(building.position);
-            windows.push({
-              position: world.clone(),
-              quaternion: buildingQuaternion.clone(),
-              scale: new THREE.Vector3(Math.min(4.3, width / (frontColumns * 1.7)), 2.35, 0.16),
-              color: new THREE.Color(random() > 0.18 ? 0x719092 : 0xd6b879),
-            });
-          }
-          if (random() > 0.28) {
-            for (let column = 0; column < sideColumns; column++) {
-              local.set(width / 2 + 0.08, y, -depth * 0.37 + (column / Math.max(1, sideColumns - 1)) * depth * 0.74);
-              world.copy(local).applyQuaternion(buildingQuaternion).add(building.position);
-              const sideQuaternion = buildingQuaternion.clone().multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2));
-              windows.push({
-                position: world.clone(),
-                quaternion: sideQuaternion,
-                scale: new THREE.Vector3(Math.min(4.2, depth / (sideColumns * 1.7)), 2.35, 0.16),
-                color: new THREE.Color(random() > 0.17 ? 0x6d8989 : 0xd6b879),
-              });
-            }
-          }
-        }
-      }
     }
   }
 
-  const windowMaterial = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    roughness: 0.26,
-    metalness: 0.24,
-    vertexColors: true,
-    emissive: 0xffb45e,
-    emissiveIntensity: 0,
+  bodyBuckets.forEach((transforms, bucket) => {
+    if (transforms.length === 0) return;
+    const mesh = new THREE.InstancedMesh(sharedBox, buildingMaterials[bucket], transforms.length);
+    transforms.forEach((m, index) => mesh.setMatrixAt(index, m));
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    proceduralBuildings.add(mesh);
   });
-  windowMaterial.userData.nightGlowIntensity = 0.78;
-  nightGlowMaterials.push(windowMaterial);
-  const windowMesh = new THREE.InstancedMesh(unitBox, windowMaterial, windows.length);
-  windowMesh.name = "Building windows";
-  const matrix = new THREE.Matrix4();
-  windows.forEach((window, index) => {
-    matrix.compose(window.position, window.quaternion, window.scale);
-    windowMesh.setMatrixAt(index, matrix);
-    windowMesh.setColorAt(index, window.color);
-  });
-  windowMesh.instanceMatrix.needsUpdate = true;
-  if (windowMesh.instanceColor) windowMesh.instanceColor.needsUpdate = true;
-  proceduralBuildings.add(windowMesh);
+  if (plinthTransforms.length > 0) {
+    const plinthMesh = new THREE.InstancedMesh(unitBox, plinthMaterial, plinthTransforms.length);
+    plinthTransforms.forEach((m, index) => plinthMesh.setMatrixAt(index, m));
+    plinthMesh.instanceMatrix.needsUpdate = true;
+    proceduralBuildings.add(plinthMesh);
+  }
+  if (parapetTransforms.length > 0) {
+    const parapetMesh = new THREE.InstancedMesh(sharedBox, rooftopMaterial, parapetTransforms.length);
+    parapetTransforms.forEach((m, index) => parapetMesh.setMatrixAt(index, m));
+    parapetMesh.instanceMatrix.needsUpdate = true;
+    proceduralBuildings.add(parapetMesh);
+  }
 
   const treeTrunk = new THREE.CylinderGeometry(1.1, 1.65, 7.5, 6);
   const treeTop = new THREE.IcosahedronGeometry(1, 1);
-  const trunkMaterial = new THREE.MeshStandardMaterial({ color: 0x5d4739, roughness: 1 });
+  const trunkMaterial = new THREE.MeshStandardMaterial({ color: 0x5d4739, roughness: 1, alphaHash: true });
   const leafMaterials = [0x2d5a36, 0x3b6d3a, 0x4d7c3f, 0xc84628].map(
-    (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.86 }),
+    (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.86, alphaHash: true }),
   );
   const trunkMatrices: THREE.Matrix4[] = [];
   const foliageMatrices: THREE.Matrix4[][] = [[], [], [], []];
@@ -14182,95 +14314,151 @@ function addCity(scene: THREE.Scene) {
   const landmarkWorld = addPersistentDhakaLandmarks(scene);
   colliders.push(...landmarkWorld.colliders);
 
-  const perches: Perch[] = AREA_LANDMARKS.map((landmark) => {
-    const world = coordinatesToWorld(landmark.lat, landmark.lon);
-    return {
-      position: new THREE.Vector3(world.x, landmark.altitude, world.y),
-      label: landmark.label,
-      heading: landmark.heading,
-    };
-  }).concat(landmarkWorld.perches);
-  const areaLabels = new THREE.Group();
-  areaLabels.name = "Greater Dhaka area labels";
-  for (const [index, landmark] of AREA_LANDMARKS.entries()) {
+  const perches: Perch[] = [...landmarkWorld.perches];
+  const worldLabels = (scene.userData.worldLabels as WorldLabelEntry[] | undefined) ?? [];
+  scene.userData.worldLabels = worldLabels;
+  const strokePlacePill = (ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) => {
+    ctx.beginPath();
+    if (typeof ctx.roundRect === "function") {
+      ctx.roundRect(x, y, w, h, r);
+      return;
+    }
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  };
+  const makePlaceSprite = (
+    rawLabel: string,
+    position: THREE.Vector3,
+    bg: string,
+    fg: string,
+    scaleX: number,
+    fadeNear: number,
+    fadeFar: number,
+    maxOpacity: number,
+  ) => {
     const canvas = document.createElement("canvas");
-    canvas.width = 384;
-    canvas.height = 80;
+    canvas.width = 448;
+    canvas.height = 84;
     const context = canvas.getContext("2d");
-    if (!context) continue;
+    if (!context) return null;
     const texture = new THREE.CanvasTexture(canvas);
     texture.colorSpace = THREE.SRGBColorSpace;
     texture.minFilter = THREE.LinearFilter;
-    const draw = () => drawSignText(context, (scene.userData.labelLocale as Locale | undefined) ?? "en", landmark.label, 384, 29, "rgba(247, 222, 171, 0.92)", "rgba(196, 71, 85, 0.9)", "#243b35", texture);
+    const draw = () => {
+      const locale = (scene.userData.labelLocale as Locale | undefined) ?? "en";
+      const content = placeName(locale, rawLabel);
+      const family = (scene.userData.labelFontFamily as string | undefined)
+        ?? (locale === "bn"
+          ? `${getComputedStyle(document.body).getPropertyValue("--font-bangla") || "sans-serif"}, sans-serif`
+          : `${getComputedStyle(document.body).getPropertyValue("--font-latin-display") || "sans-serif"}, system-ui, sans-serif`);
+      context.clearRect(0, 0, 448, 84);
+      let size = locale === "bn" ? 30 : 25;
+      do {
+        context.font = `500 ${size}px ${family}`;
+        size -= 2;
+      } while (size > 15 && context.measureText(content).width > 392);
+      const pillW = clamp(context.measureText(content).width + 48, 136, 434);
+      const pillH = 58;
+      const pillX = (448 - pillW) / 2;
+      const pillY = (84 - pillH) / 2;
+      context.fillStyle = bg;
+      strokePlacePill(context, pillX, pillY, pillW, pillH, 29);
+      context.fill();
+      context.strokeStyle = "rgba(246, 240, 225, 0.18)";
+      context.lineWidth = 1.5;
+      context.stroke();
+      context.fillStyle = fg;
+      context.textAlign = "center";
+      context.textBaseline = "middle";
+      context.fillText(content, 224, locale === "bn" ? 44 : 43);
+      texture.needsUpdate = true;
+    };
     draw();
-    const label = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false, toneMapped: false }));
-    label.position.copy(perches[index].position).add(new THREE.Vector3(0, 22, 0));
-    label.scale.set(72, 15, 1);
-    label.userData.redrawLabel = draw;
-    areaLabels.add(label);
+    const label = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, opacity: 0, depthWrite: false, toneMapped: false }));
+    label.position.copy(position);
+    label.scale.set(scaleX, scaleX * (84 / 448), 1);
+    label.visible = false;
+    worldLabels.push({ sprite: label, fadeNear, fadeFar, maxOpacity, redraw: draw });
+    return label;
+  };
+  const areaLabels = new THREE.Group();
+  areaLabels.name = "Greater Dhaka area labels";
+  for (const landmark of AREA_LANDMARKS) {
+    const worldPos = coordinatesToWorld(landmark.lat, landmark.lon);
+    const label = makePlaceSprite(
+      landmark.label,
+      new THREE.Vector3(worldPos.x, Math.min(62, landmark.altitude * 0.65 + 14), worldPos.y),
+      "rgba(38, 31, 28, 0.52)",
+      "#f6f0e1",
+      56,
+      360,
+      720,
+      0.66,
+    );
+    if (label) areaLabels.add(label);
   }
   scene.add(areaLabels);
   const waterLabels = new THREE.Group();
   waterLabels.name = "Greater Dhaka waterway labels";
   for (const landmark of WATER_LANDMARKS) {
-    const canvas = document.createElement("canvas");
-    canvas.width = 448;
-    canvas.height = 80;
-    const context = canvas.getContext("2d");
-    if (!context) continue;
-    const texture = new THREE.CanvasTexture(canvas);
-    texture.colorSpace = THREE.SRGBColorSpace;
-    texture.minFilter = THREE.LinearFilter;
-    const draw = () => drawSignText(context, (scene.userData.labelLocale as Locale | undefined) ?? "en", landmark.label, 448, 27, "rgba(43, 139, 151, 0.9)", "rgba(255, 224, 135, 0.92)", "#fff0c4", texture);
-    draw();
-    const label = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false, toneMapped: false }));
-    label.userData.redrawLabel = draw;
-    const world = coordinatesToWorld(landmark.lat, landmark.lon);
-    label.position.set(world.x, 20, world.y);
-    label.scale.set(86, 15, 1);
-    waterLabels.add(label);
+    const worldPos = coordinatesToWorld(landmark.lat, landmark.lon);
+    const label = makePlaceSprite(
+      landmark.label,
+      new THREE.Vector3(worldPos.x, 22, worldPos.y),
+      "rgba(36, 58, 60, 0.58)",
+      "#dceee8",
+      62,
+      420,
+      820,
+      0.72,
+    );
+    if (label) waterLabels.add(label);
   }
   scene.add(waterLabels);
-  const perchMaterial = new THREE.MeshStandardMaterial({ color: 0x4a5552, roughness: 0.72, metalness: 0.2 });
   const perchMarkers: THREE.Group[] = [];
   for (const [index, perch] of perches.entries()) {
-    // Area perches hang in the sky and need a bar to stand on; landmark
-    // perches sit on a built roof, dome or sculpture, so they keep only the
-    // glowing ring (a 17 m bar would spear through a small monument).
-    if (index < AREA_LANDMARKS.length) {
-      const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 17, 12), perchMaterial);
-      bar.position.copy(perch.position);
-      bar.rotation.x = Math.PI / 2;
-      bar.castShadow = true;
-      scene.add(bar);
-    }
-
     const marker = new THREE.Group();
     marker.position.copy(perch.position).add(new THREE.Vector3(0, 3.2, 0));
     marker.userData.baseY = marker.position.y;
     marker.userData.phase = index * 0.9;
     marker.renderOrder = 20;
+    marker.visible = false;
     const markerMaterial = new THREE.MeshBasicMaterial({
-      color: 0xd8ff62,
+      color: 0xf6ead0,
       transparent: true,
-      opacity: 0.68,
-      depthTest: false,
+      opacity: 0,
+      depthTest: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       toneMapped: false,
     });
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(3.3, 0.12, 10, 40), markerMaterial);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(3.1, 0.09, 10, 40), markerMaterial);
     ring.rotation.x = Math.PI / 2;
     marker.add(ring);
-    const innerRing = new THREE.Mesh(new THREE.TorusGeometry(1.45, 0.06, 8, 32), markerMaterial.clone());
+    const innerRing = new THREE.Mesh(
+      new THREE.TorusGeometry(1.4, 0.05, 8, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0xcfe8e0,
+        transparent: true,
+        opacity: 0,
+        depthTest: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        toneMapped: false,
+      }),
+    );
     innerRing.rotation.x = Math.PI / 2;
-    innerRing.position.y = 0.25;
+    innerRing.position.y = 0.22;
     marker.add(innerRing);
     const shimmer = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.08, 0.34, 5.5, 10, 1, true),
-      new THREE.MeshBasicMaterial({ color: 0xd8ff62, transparent: true, opacity: 0.16, depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, toneMapped: false }),
+      new THREE.CylinderGeometry(0.06, 0.28, 4.2, 10, 1, true),
+      new THREE.MeshBasicMaterial({ color: 0xf6ead0, transparent: true, opacity: 0, depthTest: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, toneMapped: false }),
     );
-    shimmer.position.y = 2.8;
+    shimmer.position.y = 2.2;
     marker.add(shimmer);
     scene.add(marker);
     perchMarkers.push(marker);
@@ -14356,7 +14544,7 @@ async function mergeIntoMeshBatches(
       mesh.matrixAutoUpdate = false;
       group.add(mesh);
     }
-    await yieldIfNeeded(isCancelled);
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
 }
 
@@ -14370,7 +14558,7 @@ async function selectSpatiallyEvenBuildings(
   const tiles = new Map<string, Array<{ building: OsmMapData["buildings"][number]; score: number }>>();
   const yieldIfNeeded = createMainThreadYielder();
   for (const building of buildings) {
-    await yieldIfNeeded(isCancelled);
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
     if (building.points.length < 3 || building.points.length > 96) continue;
     let x = 0;
     let z = 0;
@@ -14471,7 +14659,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
       geometry.translate((x1 + x2) / 2, 0.64 + waterJitter + (index & 1) * 0.004, (z1 + z2) / 2);
       waterLines.push(geometry);
     }
-    await yieldIfNeeded(isCancelled);
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
   const waterAreaMaterial = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
@@ -14498,6 +14686,10 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
   await mergeIntoMeshBatches(root, waterLines, waterLineMaterial, "OSM waterways", isCancelled);
 
   await addRoadNetworkMeshes(root, data.roads, "OSM", isCancelled, scene);
+
+  const verticalGroup = new THREE.Group();
+  verticalGroup.name = "OSM vertical skyline";
+  root.add(verticalGroup);
 
   // Roads and water are ground-level features. Reject any building footprint that would
   // sit on top of them so extruded walls never occlude the asphalt or the lake surface.
@@ -14530,7 +14722,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
       const [x2, z2] = road.points[index];
       addToClearanceGrid(roadClearanceGrid, { x1, z1, x2, z2, radius }, Math.min(x1, x2) - radius, Math.max(x1, x2) + radius, Math.min(z1, z2) - radius, Math.max(z1, z2) + radius);
     }
-    await yieldIfNeeded(isCancelled);
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
   for (const feature of data.water) {
     if (feature.area && feature.points.length >= 3) {
@@ -14547,7 +14739,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
       const [x2, z2] = feature.points[(index + 1) % feature.points.length];
       addToClearanceGrid(waterClearanceGrid, { x1, z1, x2, z2, radius: waterRadius }, Math.min(x1, x2) - waterRadius, Math.max(x1, x2) + waterRadius, Math.min(z1, z2) - waterRadius, Math.max(z1, z2) + waterRadius);
     }
-    await yieldIfNeeded(isCancelled);
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
   const footprintBlockedByGround = (x: number, z: number, halfWidth: number, halfDepth: number) => {
     const key = clearanceKey(Math.floor(x / clearanceCellSize), Math.floor(z / clearanceCellSize));
@@ -14592,7 +14784,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
       || footprintBlockedByGround(centerX, centerZ, halfWidth, halfDepth)
       || metroCorridor.blocksPolygon(building.points)
     ) {
-      await yieldIfNeeded(isCancelled);
+      if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
       continue;
     }
     // Slight deterministic height jitter separates coplanar roofs where OSM
@@ -14612,7 +14804,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
       halfDepth,
       top: height,
     });
-    await yieldIfNeeded(isCancelled);
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
   // These five merged batches are the real Dhaka the player flies over, so they
   // carry the window lighting that makes the city legible after dark.
@@ -14623,7 +14815,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
   // four citywide merged meshes out of the shadow pass avoids redrawing the
   // entire map into the large directional-light shadow camera every frame.
   for (let index = 0; index < buildingBuckets.length; index++) {
-    await mergeIntoMeshBatches(root, buildingBuckets[index], buildingMaterials[index], `OSM buildings ${index}`, isCancelled);
+    await mergeIntoMeshBatches(verticalGroup, buildingBuckets[index], buildingMaterials[index], `OSM buildings ${index}`, isCancelled);
   }
 
   // Static 1-draw-call horizon canopy across Dhaka's 20 parks and major lake
@@ -14718,7 +14910,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
     horizonMesh.castShadow = false;
     horizonMesh.receiveShadow = true;
     horizonMesh.matrixAutoUpdate = false;
-    root.add(horizonMesh);
+    verticalGroup.add(horizonMesh);
   }
 
   if (colliders.length === 0) {
@@ -14744,25 +14936,21 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
     });
     scene.remove(root);
   };
-  const reveal = () => {
-    if (trafficSimulation) {
-      const fallbackTraffic = scene.userData.trafficSimulation as TrafficSimulation | null | undefined;
-      fallbackTraffic?.dispose();
-      scene.userData.trafficSimulation = trafficSimulation;
+  const reveal = (smooth = false) => {
+    const fallbackTraffic = scene.userData.trafficSimulation as TrafficSimulation | null | undefined;
+    fallbackTraffic?.dispose();
+    scene.userData.trafficSimulation = trafficSimulation;
+    if (!smooth) {
+      if (data.roads.length > 0) {
+        const roadFallback = scene.userData.proceduralRoadFallback as THREE.Group | undefined;
+        if (roadFallback) roadFallback.visible = false;
+      }
+      const fallback = scene.userData.fallbackWorld as THREE.Group | undefined;
+      if (fallback) fallback.visible = false;
     }
-    // Atomically swap out the fallback layers and reveal the live OSM world so
-    // roads, water, buildings, and collisions stay in sync on the same frame.
-    if (data.roads.length > 0) {
-      const roadFallback = scene.userData.proceduralRoadFallback as THREE.Group | undefined;
-      if (roadFallback) roadFallback.visible = false;
-    }
-    const fallback = scene.userData.fallbackWorld as THREE.Group | undefined;
-    if (fallback) fallback.visible = false;
-    const immediateCityMass = scene.userData.immediateCityMass as THREE.Group | undefined;
-    if (immediateCityMass) immediateCityMass.visible = false;
     root.visible = true;
   };
-  return { colliders, reveal, dispose };
+  return { colliders, reveal, dispose, hasRoads: data.roads.length > 0 };
 }
 
 // Both of these read browser-only state that must not differ between the server
@@ -14975,6 +15163,9 @@ export function BirdFlight() {
   const flyingRef = useRef(false);
   const pausedRef = useRef(false);
   const restingRef = useRef(false);
+  const driftRef = useRef(false);
+  const driftPickWaypointRef = useRef(true);
+  const hudHiddenRef = useRef(false);
   const cameraModeRef = useRef<CameraMode>("CHASE");
   const audioRef = useRef<FlightAudio | null>(null);
   const radioRef = useRef<FlightRadio | null>(null);
@@ -14997,6 +15188,7 @@ export function BirdFlight() {
   const [flying, setFlying] = useState(false);
   const [paused, setPaused] = useState(false);
   const [resting, setResting] = useState(false);
+  const [driftOn, setDriftOn] = useState(false);
   const [cameraMode, setCameraMode] = useState<CameraMode>("CHASE");
   const [inspecting, setInspecting] = useState(false);
   // The title opens on the sky alone; any key brings up the take-off menu.
@@ -15045,14 +15237,19 @@ export function BirdFlight() {
     localeRef.current = locale;
     document.documentElement.lang = locale;
     relabelRef.current(locale);
-    if (locale !== "bn") return;
-    // The Bengali face may still be loading; redraw the labels once it is in.
+    // Webfonts load asynchronously; redraw the 3D label canvases once the active
+    // face (Archivo in English, Anek Bangla in Bengali) is ready.
     let cancelled = false;
-    const family = getComputedStyle(document.body).getPropertyValue("--font-bangla");
+    const styles = getComputedStyle(document.body);
+    const family = (locale === "bn"
+      ? styles.getPropertyValue("--font-bangla")
+      : styles.getPropertyValue("--font-latin-display")).trim();
+    const sample = locale === "bn" ? "ঢাকা" : "Dhaka";
+    const spec = locale === "bn" ? `600 34px ${family}` : `600 28px ${family}`;
     if (family) {
-      void document.fonts.load(`700 38px ${family}`, "ঢাকা").then(() => {
+      void document.fonts.load(spec, sample).then(() => {
         if (!cancelled) relabelRef.current(locale);
-      });
+      }).catch(() => {});
     }
     return () => {
       cancelled = true;
@@ -15137,14 +15334,31 @@ export function BirdFlight() {
     else void radioRef.current?.resume();
   }, [flying, paused]);
 
+  const toggleDrift = useCallback(() => {
+    if (pausedRef.current && !sheetHoldRef.current) return;
+    const next = !driftRef.current;
+    driftRef.current = next;
+    setDriftOn(next);
+    if (next) {
+      driftPickWaypointRef.current = true;
+      flightActionsRef.current?.releaseInspection();
+      if (restingRef.current) flightActionsRef.current?.togglePerch();
+    }
+  }, []);
+
   useEffect(() => {
     const onRadioKey = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
       // `event.target` is only an Element when a DOM node has focus; it is the
       // window itself for synthetic events, so feature-test before matching.
       if (focusedControlClaimsKey(focusedControlClaim(event.target), event.code)) return;
       if (event.code === "KeyR" && !event.repeat) {
         event.preventDefault();
         toggleRadio();
+      }
+      if (event.code === "KeyG" && !event.repeat && flyingRef.current && !pausedRef.current) {
+        event.preventDefault();
+        toggleDrift();
       }
       if (event.code === "BracketLeft" && !event.repeat) {
         event.preventDefault();
@@ -15157,7 +15371,7 @@ export function BirdFlight() {
     };
     window.addEventListener("keydown", onRadioKey);
     return () => window.removeEventListener("keydown", onRadioKey);
-  }, [cycleRadio, toggleRadio]);
+  }, [cycleRadio, toggleDrift, toggleRadio]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -15176,6 +15390,7 @@ export function BirdFlight() {
       && Math.min(window.innerWidth, window.innerHeight) < 820;
 
     const scene = new THREE.Scene();
+    HORIZON_MASS_INNER_RADIUS.value = 0;
     scene.background = new THREE.Color(0xc3ced6);
     scene.fog = new THREE.FogExp2(0xc5ccd2, 0.0005);
     // A 2 m near plane quadruples 24-bit depth-buffer precision across the city
@@ -15273,7 +15488,7 @@ void main() {`,
     immediateRoadFallback.name = "Immediate Greater Dhaka road network";
     scene.add(immediateRoadFallback);
     scene.userData.proceduralRoadFallback = immediateRoadFallback;
-    void addRoadNetworkMeshes(immediateRoadFallback, fallbackRoads, "Immediate fallback", () => disposed, scene);
+    const immediateRoadPromise = addRoadNetworkMeshes(immediateRoadFallback, fallbackRoads, "Immediate fallback", () => disposed, scene, true);
     const mapRequestStartedAt = performance.now();
     // The bundled snapshot first: it is a static file, so the real city appears
     // as soon as it is built instead of waiting on Overpass, which the worker
@@ -15292,6 +15507,89 @@ void main() {`,
     };
     let pendingOsmWorld: Awaited<ReturnType<typeof addOpenStreetMapWorld>> = null;
     let pendingProceduralTiles: Awaited<ReturnType<typeof addProceduralDistrictTiles>> | null = null;
+    let activeProceduralTiles: Awaited<ReturnType<typeof addProceduralDistrictTiles>> | null = null;
+    type WorldRevealTransition = {
+      progress: number;
+      fallbackGroups: THREE.Group[];
+      fallbackMaterials: THREE.Material[];
+    };
+    let worldReveal: WorldRevealTransition | null = null;
+    const collectFallbackMaterials = (groups: THREE.Group[]) => {
+      const seen = new Set<THREE.Material>();
+      for (const grp of groups) {
+        grp.traverse((obj) => {
+          if (!(obj instanceof THREE.Mesh)) return;
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const mat of mats) {
+            if (mat instanceof THREE.Material && mat.alphaHash) seen.add(mat);
+          }
+        });
+      }
+      return [...seen];
+    };
+    const trimImmediateCanopy = () => {
+      const immediateGroup = scene.userData.immediateCityMass as THREE.Group | undefined;
+      const canopyMesh = immediateGroup?.userData.canopyMesh as THREE.InstancedMesh | undefined;
+      if (immediateGroup && canopyMesh) {
+        immediateGroup.remove(canopyMesh);
+        canopyMesh.dispose();
+        canopyMesh.geometry.dispose();
+        if (canopyMesh.material instanceof THREE.Material) canopyMesh.material.dispose();
+        delete immediateGroup.userData.canopyMesh;
+      }
+    };
+    const disposeFallbackGroups = (groups: THREE.Group[]) => {
+      HORIZON_MASS_INNER_RADIUS.value = 3_080;
+      trimImmediateCanopy();
+      const dropSet = new Set<THREE.Object3D>(groups);
+      for (const grp of groups) {
+        grp.visible = false;
+        scene.remove(grp);
+      }
+      const liveGeoms = new Set<THREE.BufferGeometry>();
+      const liveMats = new Set<THREE.Material>();
+      scene.traverse((obj) => {
+        if (dropSet.has(obj) || !(obj instanceof THREE.Mesh)) return;
+        liveGeoms.add(obj.geometry);
+        for (const mat of Array.isArray(obj.material) ? obj.material : [obj.material]) {
+          if (mat instanceof THREE.Material) liveMats.add(mat);
+        }
+      });
+      const disposedMats = new Set<THREE.Material>();
+      for (const grp of groups) {
+        grp.traverse((obj) => {
+          if (!(obj instanceof THREE.Mesh)) return;
+          if (obj instanceof THREE.InstancedMesh) obj.dispose();
+          if (!liveGeoms.has(obj.geometry)) obj.geometry.dispose();
+          for (const mat of Array.isArray(obj.material) ? obj.material : [obj.material]) {
+            if (mat instanceof THREE.Material && !liveMats.has(mat)) {
+              mat.dispose();
+              disposedMats.add(mat);
+            }
+          }
+        });
+      }
+      if (disposedMats.size > 0 && Array.isArray(scene.userData.nightGlowMaterials)) {
+        scene.userData.nightGlowMaterials = (scene.userData.nightGlowMaterials as THREE.MeshStandardMaterial[])
+          .filter((mat) => !disposedMats.has(mat));
+      }
+      if (groups.includes(scene.userData.fallbackWorld as THREE.Group)) {
+        scene.userData.waterRibbons = [];
+        scene.userData.fallbackFade = 0;
+      }
+    };
+    const registerStreamedOuterTile = (tile: ProceduralDistrictTile) => {
+      for (const collider of tile.colliders) {
+        buildingColliders.push(collider);
+        insertColliderIntoGrid(buildingColliderGrid, collider);
+      }
+      const anchor = inspectionTarget ?? crow.position;
+      const detail = proceduralTileDetailAt(tile, anchor.x, anchor.z, 2_250);
+      if (detail > 0) {
+        setProceduralTileDetail(scene, tile, detail);
+        requestShadowUpdate();
+      }
+    };
     void fetchMapData()
       .then(async (data) => {
         if (disposed) return;
@@ -15313,6 +15611,7 @@ void main() {`,
           for (const collider of group) nextColliders.push(collider);
         }
         const nextColliderGrid = await buildColliderGridAsync([...nextColliders, ...elevatedRoadColliders], () => disposed);
+        await immediateRoadPromise.catch(() => {});
         if (disposed) {
           proceduralTiles.dispose();
           osmWorld.dispose();
@@ -15320,14 +15619,39 @@ void main() {`,
           pendingOsmWorld = null;
           return;
         }
-        // Install the collision grid and switch the visible world in the same
-        // synchronous turn so a flying bird never hits hidden buildings or flies
-        // through newly revealed ones.
+        // Core tiles within sight (~3.7 km) are ready right away; reveal Dhaka at
+        // true 1:1 scale while outer districts stream quietly in the background,
+        // keeping immediateCityMass beyond 2.86 km so the far horizon stays full.
         buildingColliders.length = 0;
         for (const collider of nextColliders) buildingColliders.push(collider);
         buildingColliderGrid = nextColliderGrid;
-        osmWorld.reveal();
+        activeProceduralTiles = proceduralTiles;
+        const smoothReveal = flyingRef.current && !reducedMotion;
+        const fallbackGroups = [
+          scene.userData.fallbackWorld as THREE.Group | undefined,
+          osmWorld.hasRoads ? (scene.userData.proceduralRoadFallback as THREE.Group | undefined) : undefined,
+        ].filter((g): g is THREE.Group => Boolean(g));
+        osmWorld.reveal(smoothReveal);
         proceduralTiles.reveal(crow.position);
+        if (smoothReveal) {
+          HORIZON_MASS_INNER_RADIUS.value = 3_080;
+          HORIZON_MASS_ANCHOR.value.set(crow.position.x, crow.position.z);
+          trimImmediateCanopy();
+          for (const g of fallbackGroups) {
+            g.traverse((obj) => {
+              if (obj instanceof THREE.Mesh) obj.castShadow = false;
+            });
+          }
+          scene.userData.fallbackFade = 1;
+          worldReveal = {
+            progress: 0,
+            fallbackGroups,
+            fallbackMaterials: collectFallbackMaterials(fallbackGroups),
+          };
+        } else {
+          HORIZON_MASS_ANCHOR.value.set(crow.position.x, crow.position.z);
+          disposeFallbackGroups(fallbackGroups);
+        }
         pendingOsmWorld = null;
         pendingProceduralTiles = null;
         const rebuildMetro = scene.userData.rebuildMetro as
@@ -15337,10 +15661,13 @@ void main() {`,
         (scene.userData.placeElevatedRoadPiers as ((water: OsmMapData["water"], roads: OsmMapData["roads"]) => void) | undefined)?.(data.water, data.roads);
         renderer.domElement.dataset.mapRequestMs = (performance.now() - mapRequestStartedAt).toFixed(1);
         renderer.domElement.dataset.mapBuildMs = (performance.now() - mapBuildStartedAt).toFixed(1);
-        // New geometry needs one shadow pass now that the map is no longer redrawn
-        // into the shadow camera on every frame.
         requestShadowUpdate();
         setMapStatus("live");
+        void proceduralTiles.buildOuterTiles(
+          registerStreamedOuterTile,
+          () => inspectionTarget ?? crow.position,
+          () => flyingRef.current && takeoffBlend < 1,
+        ).catch(() => {});
       })
       .catch(async (error: unknown) => {
         pendingProceduralTiles?.dispose();
@@ -15376,8 +15703,17 @@ void main() {`,
           buildingColliders.length = 0;
           for (const collider of nextColliders) buildingColliders.push(collider);
           buildingColliderGrid = nextColliderGrid;
+          activeProceduralTiles = proceduralTiles;
           proceduralTiles.reveal(crow.position);
+          HORIZON_MASS_INNER_RADIUS.value = 3_080;
+          HORIZON_MASS_ANCHOR.value.set(crow.position.x, crow.position.z);
+          trimImmediateCanopy();
           pendingProceduralTiles = null;
+          void proceduralTiles.buildOuterTiles(
+            registerStreamedOuterTile,
+            () => inspectionTarget ?? crow.position,
+            () => flyingRef.current && takeoffBlend < 1,
+          ).catch(() => {});
         }
         requestShadowUpdate();
         setMapStatus("fallback");
@@ -15638,6 +15974,22 @@ void main() {`,
     let yawRate = 0;
     let pitch = 0;
     let roll = 0;
+    let smoothedTurn = 0;
+    let smoothedClimb = 0;
+    let highStage1 = THREE.MathUtils.smoothstep(crow.position.y, 35, 600);
+    let smoothedHighAmount = highStage1;
+    let slopeStage1 = 0;
+    let smoothedCameraSlope = 0;
+    let wasFlying = false;
+    let takeoffBlend = 1;
+    let restLookOffset = 0;
+    let driftWaypointIndex = 0;
+    let driftManualHold = 0;
+    let silentApproachPerch: Perch | null = null;
+    const visitedUpdraftCells = new Set<number>();
+    const updraftSamplesX = new Float64Array(5);
+    const updraftSamplesZ = new Float64Array(5);
+    let sceneTime = 0;
     let speed = CRUISE_SPEED;
     let verticalSpeed = 0;
     let previousVerticalSpeed = 0;
@@ -15646,7 +15998,7 @@ void main() {`,
     let climbPose = 0;
     let flarePose = 0;
     let bankPose = 0;
-    let smoothedFlapRate = 0.85;
+    let smoothedFlapRate = 0.78;
     let strokeLiftSignal = 0;
     let flapKick = 0;
     let cameraKick = 0;
@@ -15660,6 +16012,16 @@ void main() {`,
     // second and only handed to React when the answer changes.
     const areaPoints = AREA_LANDMARKS.map((area) => ({ label: area.label, world: coordinatesToWorld(area.lat, area.lon) }));
     const landmarkPoints = DHAKA_LANDMARKS.map((landmark) => ({ label: landmark.label, world: coordinatesToWorld(landmark.lat, landmark.lon) }));
+    const driftWaypoints = [
+      { lat: 23.77051, lon: 90.41635, alt: 118 }, // Hatirjheel Lake
+      { lat: 23.79308, lon: 90.41693, alt: 128 }, // Gulshan Lake
+      { lat: 23.76229, lon: 90.37855, alt: 116 }, // Jatiya Sangsad Bhaban
+      { lat: 23.74608, lon: 90.37506, alt: 110 }, // Dhanmondi Lake
+      { lat: 23.71884, lon: 90.38815, alt: 108 }, // Lalbagh Fort
+      { lat: 23.70848, lon: 90.40560, alt: 114 }, // Ahsan Manzil & Buriganga
+      { lat: 23.72733, lon: 90.40193, alt: 112 }, // Curzon Hall
+      { lat: 23.73569, lon: 90.40135, alt: 115 }, // Ramna Park
+    ].map((spot) => ({ world: coordinatesToWorld(spot.lat, spot.lon), alt: spot.alt }));
     let hudFrame = 0;
     let shownArea = "";
     let shownLandmark = "";
@@ -15724,20 +16086,28 @@ void main() {`,
     const flapWings = () => {
       if (!flyingRef.current || pausedRef.current || restingRef.current) return;
       flapKick = 1;
-      cameraKick = 1;
+      cameraKick = 0.18;
       const flapLiftScale = THREE.MathUtils.smoothstep(
         MAX_FLIGHT_ALTITUDE - crow.position.y,
         0,
         CEILING_EASE_DEPTH,
       );
       verticalSpeed = Math.min(22, verticalSpeed + 8.5 * flapLiftScale);
-      speed = Math.max(BRAKE_SPEED, speed - 1.6);
+      speed = Math.max(BRAKE_SPEED, speed - 1.2);
       flightAudio.flap();
     };
     const settleOnPerch = (perch: Perch) => {
       restingRef.current = true;
       setResting(true);
       landingCommit = null;
+      restLookOffset = 0;
+      if (driftRef.current) {
+        driftRef.current = false;
+        setDriftOn(false);
+      }
+      driftPickWaypointRef.current = true;
+      driftManualHold = 0;
+      keys.clear();
       crow.position.copy(perch.position);
       crow.position.y += 1.28;
       flightAudio.land();
@@ -15746,6 +16116,8 @@ void main() {`,
       yawRate = 0;
       pitch = 0;
       roll = 0;
+      smoothedTurn = 0;
+      smoothedClimb = 0;
       speed = 0;
       verticalSpeed = 0;
       previousVerticalSpeed = 0;
@@ -15755,33 +16127,35 @@ void main() {`,
       flarePose = 0;
     };
     const togglePerch = () => {
-      if (!flyingRef.current || pausedRef.current) return;
+      if (!flyingRef.current || (pausedRef.current && !(restingRef.current && sheetHoldRef.current))) return;
       if (restingRef.current) {
         restingRef.current = false;
         setResting(false);
         landingCommit = null;
         crow.position.y += 5;
-        speed = 34;
-        verticalSpeed = 9;
-        pitch = 0.2;
-        flapKick = 1;
-        cameraKick = 1;
+        speed = CRUISE_SPEED * 0.9;
+        verticalSpeed = 7.5;
+        pitch = 0.16;
+        flapKick = 0.85;
+        cameraKick = 0.2;
         flightAudio.flap();
       } else if (landingCommit) {
         // Second press waves off the approach and hands control straight back.
         landingCommit = null;
       } else if (nearestPerch) {
         settleOnPerch(nearestPerch);
-      } else if (approachPerch) {
+      } else if (approachPerch ?? silentApproachPerch) {
         // Too far to sit down but lined up on the perch: commit, and the bird
         // flies the rest of the approach itself. This is the difference between
         // threading a 34 m sphere at speed and simply choosing to land.
-        landingCommit = approachPerch;
+        landingCommit = approachPerch ?? silentApproachPerch;
       }
     };
     const toggleCameraMode = () => {
       focusLandmark(null);
       setInspecting(false);
+      slopeStage1 = 0;
+      smoothedCameraSlope = 0;
       const next: CameraMode = cameraModeRef.current === "CHASE" ? "BIRD'S EYE" : "CHASE";
       cameraModeRef.current = next;
       setCameraMode(next);
@@ -15836,6 +16210,21 @@ void main() {`,
         climbPose = 0;
         flarePose = 0;
         landingCommit = null;
+        highStage1 = THREE.MathUtils.smoothstep(alt, 35, 600);
+        smoothedHighAmount = highStage1;
+        slopeStage1 = 0;
+        smoothedCameraSlope = 0;
+        driftPickWaypointRef.current = true;
+        HORIZON_MASS_ANCHOR.value.set(crow.position.x, crow.position.z);
+        const districtTiles = scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined;
+        const baseTileRadius = scene.userData.proceduralTileVisibilityRadius as number | undefined;
+        if (districtTiles && baseTileRadius) {
+          for (const tile of districtTiles) {
+            const detail = proceduralTileDetailAt(tile, crow.position.x, crow.position.z, baseTileRadius);
+            if (tile.detail !== detail) setProceduralTileDetail(scene, tile, detail);
+          }
+          requestShadowUpdate();
+        }
         camera.position.copy(crow.position).add(new THREE.Vector3(10, 26, 26));
         cameraTarget.copy(crow.position);
       },
@@ -15941,15 +16330,67 @@ void main() {`,
         if (frameMs > 50) longFrames++;
       }
       elapsedTime += dt;
+      if (!pausedRef.current) sceneTime += dt;
       const active = flyingRef.current && !pausedRef.current && !restingRef.current;
-      if (!active) clearFlightControls();
+      if (!flyingRef.current || pausedRef.current) clearFlightControls();
       const keyTurn = (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0) - (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0);
       const keyClimb = (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0) - (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0);
       // Keys win when held; otherwise the touch stick supplies a continuous axis.
       let turn = active ? (keyTurn || pointerTurn) : 0;
       let climb = active ? (keyClimb || pointerClimb) : 0;
+      const manualTurn = turn;
+      const manualClimb = climb;
+      if (restingRef.current && !pausedRef.current) {
+        restLookOffset += (keyTurn || pointerTurn) * 0.72 * dt;
+      }
       const boost = active && (keys.has("ShiftLeft") || keys.has("ShiftRight"));
       const braking = active && (keys.has("ControlLeft") || keys.has("ControlRight") || keys.has("KeyQ"));
+
+      // Scenic drift: when turned on, weave lazily from river to park to landmark
+      // across Dhaka at a comfortable sightseeing height, yielding smoothly for a
+      // few seconds whenever the player nudges the controls.
+      const driftingNow = active && driftRef.current && !landingCommit;
+      if (manualTurn !== 0 || manualClimb !== 0 || boost || braking) {
+        driftManualHold = 3.2;
+        driftPickWaypointRef.current = true;
+      } else if (!pausedRef.current) {
+        driftManualHold = Math.max(0, driftManualHold - dt);
+      }
+      if (driftingNow && driftPickWaypointRef.current) {
+        driftPickWaypointRef.current = false;
+        const fwdX = -Math.sin(yaw);
+        const fwdZ = -Math.cos(yaw);
+        let bestScore = Infinity;
+        for (let i = 0; i < driftWaypoints.length; i++) {
+          const dx = driftWaypoints[i].world.x - crow.position.x;
+          const dz = driftWaypoints[i].world.y - crow.position.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist <= 320) continue;
+          const alignment = (dx * fwdX + dz * fwdZ) / dist;
+          const penalty = alignment < -0.2 ? 900 : (1 - alignment) * 260;
+          const score = dist + penalty;
+          if (score < bestScore) {
+            bestScore = score;
+            driftWaypointIndex = i;
+          }
+        }
+      }
+      const driftPassive = driftingNow && driftManualHold <= 0;
+      if (driftPassive) {
+        const wp = driftWaypoints[driftWaypointIndex];
+        const dx = wp.world.x - crow.position.x;
+        const dz = wp.world.y - crow.position.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 280) {
+          driftWaypointIndex = (driftWaypointIndex + 1) % driftWaypoints.length;
+        }
+        const desiredYaw = Math.atan2(-dx, -dz);
+        const yawError = Math.atan2(Math.sin(desiredYaw - yaw), Math.cos(desiredYaw - yaw));
+        const lazyMeander = reducedMotion ? 0 : Math.sin(sceneTime * 0.14) * 0.16;
+        turn = clamp(yawError * 0.58 + lazyMeander, -0.36, 0.36);
+        const targetAlt = wp.alt + (reducedMotion ? 0 : Math.sin(sceneTime * 0.11) * 16);
+        climb = clamp((targetAlt - crow.position.y) / 55, -0.26, 0.3);
+      }
 
       // A committed landing flies itself: the bird banks onto the perch and trims
       // its sink so it arrives level with the rooftop instead of through it.
@@ -15961,19 +16402,25 @@ void main() {`,
         // at the perch inverts both components before the atan2.
         const desiredYaw = Math.atan2(-perchDelta.x, -perchDelta.z);
         const yawError = Math.atan2(Math.sin(desiredYaw - yaw), Math.cos(desiredYaw - yaw));
-        turn = clamp(yawError * 1.9, -1, 1);
+        turn = clamp(yawError * 1.85, -1, 1);
         climb = 0;
         // Spread the remaining height gap over however long the ground distance
         // will take at the current speed, so the descent is always on profile.
         const timeToPerch = Math.max(0.5, flatDistance / Math.max(speed, 6));
-        guidedSink = clamp((perchDelta.y + 1.28) / timeToPerch, -18, 12);
+        guidedSink = clamp((perchDelta.y + 1.28) / timeToPerch, -16, 11);
       }
 
-      const targetYawRate = turn * (0.58 + speed / 180);
-      yawRate = THREE.MathUtils.lerp(yawRate, targetYawRate, 1 - Math.pow(0.82, dt * 60));
+      const inputBlend = 1 - Math.exp(-4.6 * dt);
+      // Bypass turn/climb smoothing during a committed landing so final turn-in
+      // stays crisp enough to hit the 4.5 m capture sphere without orbiting.
+      smoothedTurn = !active ? 0 : landingCommit ? turn : THREE.MathUtils.lerp(smoothedTurn, turn, inputBlend);
+      smoothedClimb = !active ? 0 : landingCommit ? 0 : THREE.MathUtils.lerp(smoothedClimb, climb, inputBlend);
+
+      const targetYawRate = smoothedTurn * (landingCommit ? 0.58 + speed / 180 : 0.44 + speed / 210);
+      yawRate = THREE.MathUtils.lerp(yawRate, targetYawRate, 1 - Math.pow(landingCommit ? 0.82 : 0.88, dt * 60));
       yaw += yawRate * dt;
-      flapKick = Math.max(0, flapKick - dt * 1.8);
-      cameraKick = Math.max(0, cameraKick - dt * 3.3);
+      flapKick = Math.max(0, flapKick - dt * 1.45);
+      cameraKick = Math.max(0, cameraKick - dt * 1.9);
 
       const speedAmountBeforeThrottle = clamp((speed - BRAKE_SPEED) / (BOOST_SPEED - BRAKE_SPEED), 0, 1);
       const ceilingClimbScale = THREE.MathUtils.smoothstep(
@@ -15987,73 +16434,119 @@ void main() {`,
         0,
         FLOOR_EASE_DEPTH,
       );
-      const effectiveClimb = climb > 0 ? climb * ceilingClimbScale : climb;
-      // Keyboard climb is always ±1, so scaling by magnitude leaves key flight
-      // untouched while giving the touch stick a genuinely proportional climb.
-      const climbAmount = Math.abs(climb);
+      const effectiveClimb = smoothedClimb > 0 ? smoothedClimb * ceilingClimbScale : smoothedClimb;
+      const climbAmount = Math.abs(smoothedClimb);
       // Diving stores kinetic energy that lingers after pull-out so swooping low
       // over a river or converting a dive into a zoom-climb feels buoyant and real.
       if (!active || braking) {
-        swoopMomentum = Math.max(0, swoopMomentum - 14 * dt);
+        swoopMomentum = Math.max(0, swoopMomentum - 10 * dt);
       } else if (verticalSpeed < -2) {
-        const diveFeed = clamp((-verticalSpeed - 2) / 20, 0, 1);
-        swoopMomentum = Math.min(18, swoopMomentum + diveFeed * 16 * dt);
+        const diveFeed = clamp((-verticalSpeed - 2) / 18, 0, 1);
+        swoopMomentum = Math.min(12, swoopMomentum + diveFeed * 11 * dt);
       } else if (verticalSpeed > 1) {
-        swoopMomentum = Math.max(0, swoopMomentum - (4.2 + verticalSpeed * 0.28) * dt);
+        swoopMomentum = Math.max(0, swoopMomentum - (3.4 + verticalSpeed * 0.24) * dt);
       } else {
-        swoopMomentum = Math.max(0, swoopMomentum - 3.6 * dt);
+        swoopMomentum = Math.max(0, swoopMomentum - 2.8 * dt);
       }
-      const zoomClimbBonus = swoopMomentum * 0.22;
-      const climbBeatPulse = climb > 0 ? strokeLiftSignal * 1.35 * climbAmount * ceilingClimbScale : 0;
+      // Gentle rooftop thermal cushion: when cruising hands-off (or on Scenic Drift)
+      // without diving or lining up on a perch, sample the flight path out to 2.6 s
+      // ahead and lift cleanly over tall roofs before reaching them.
+      let rooftopUpdraft = 0;
+      if (active && manualTurn === 0 && manualClimb >= -0.05 && !landingCommit && !approachPerch && !nearestPerch) {
+        const fwdX = -Math.sin(yaw);
+        const fwdZ = -Math.cos(yaw);
+        let highestRoof = 0;
+        visitedUpdraftCells.clear();
+        for (let step = 0; step <= 4; step++) {
+          const leadSeconds = step * 0.65;
+          updraftSamplesX[step] = crow.position.x + fwdX * speed * leadSeconds;
+          updraftSamplesZ[step] = crow.position.z + fwdZ * speed * leadSeconds;
+        }
+        for (let step = 0; step <= 4; step++) {
+          const baseCellX = Math.floor(updraftSamplesX[step] / COLLISION_CELL_SIZE);
+          const baseCellZ = Math.floor(updraftSamplesZ[step] / COLLISION_CELL_SIZE);
+          for (let ox = -1; ox <= 1; ox++) {
+            const cellX = baseCellX + ox;
+            for (let oz = -1; oz <= 1; oz++) {
+              const cellZ = baseCellZ + oz;
+              const packedKey = ((cellX + 32_768) << 16) | ((cellZ + 32_768) & 0xffff);
+              if (visitedUpdraftCells.has(packedKey)) continue;
+              visitedUpdraftCells.add(packedKey);
+              const cellColliders = buildingColliderGrid.get(`${cellX}:${cellZ}`);
+              if (!cellColliders) continue;
+              for (const b of cellColliders) {
+                if (b.top <= highestRoof) continue;
+                for (let s = 0; s <= 4; s++) {
+                  if (
+                    Math.abs(updraftSamplesX[s] - b.x) < b.halfWidth + 14
+                    && Math.abs(updraftSamplesZ[s] - b.z) < b.halfDepth + 14
+                  ) {
+                    highestRoof = b.top;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (highestRoof > 0 && crow.position.y < highestRoof + 18) {
+          rooftopUpdraft = clamp((highestRoof + 18 - crow.position.y) * 0.62, 0, 13.5);
+        }
+      }
+      const zoomClimbBonus = swoopMomentum * 0.2;
+      const climbBeatPulse = smoothedClimb > 0.04 ? strokeLiftSignal * 0.9 * climbAmount * ceilingClimbScale : 0;
+      const gentleThermalFloat = reducedMotion ? 0 : Math.sin(sceneTime * 0.42) * 0.26 * floorSinkScale;
       const targetVerticalSpeed = !active
         ? (restingRef.current ? 0 : verticalSpeed)
         : guidedSink !== null
           ? guidedSink
-          : climb > 0
-            ? altitudeHeadroom <= 1
-              ? 0
-              : Math.max(
-                  MIN_CEILING_CLIMB_SPEED,
-                  (15.5 + speedAmountBeforeThrottle * 8 + zoomClimbBonus) * ceilingClimbScale * climbAmount + climbBeatPulse,
-                )
-            : climb < 0
-              ? -22.5 * climbAmount * floorSinkScale
-              : -0.45 * floorSinkScale;
-      const pullingOutOfDive = climb > 0 && verticalSpeed < -1;
+          : rooftopUpdraft > 0 && manualClimb <= 0
+            ? rooftopUpdraft
+            : smoothedClimb > 0.02
+              ? altitudeHeadroom <= 1
+                ? 0
+                : Math.max(
+                    MIN_CEILING_CLIMB_SPEED,
+                    (11.5 + speedAmountBeforeThrottle * 5.5 + zoomClimbBonus) * ceilingClimbScale * climbAmount + climbBeatPulse,
+                    rooftopUpdraft,
+                  )
+              : smoothedClimb < -0.02
+                ? -14.8 * climbAmount * floorSinkScale
+                : gentleThermalFloat;
+      const pullingOutOfDive = smoothedClimb > 0.05 && verticalSpeed < -1;
       const verticalResponse = guidedSink !== null
-        ? 3.1
+        ? 2.6
         : pullingOutOfDive
-          ? 3.6
-          : climb < 0 && floorSinkScale < 1
-            ? THREE.MathUtils.lerp(4.6, 2.05, floorSinkScale)
-            : climb === 0
-              ? 2.1
-              : climb > 0 && ceilingClimbScale < 1
-                ? THREE.MathUtils.lerp(4.6, 2.35, ceilingClimbScale)
-                : climb < 0
-                  ? 1.95
-                  : 2.4;
+          ? 2.8
+          : smoothedClimb < -0.02 && floorSinkScale < 1
+            ? THREE.MathUtils.lerp(3.8, 1.75, floorSinkScale)
+            : Math.abs(smoothedClimb) <= 0.02
+              ? 1.65
+              : smoothedClimb > 0.02 && ceilingClimbScale < 1
+                ? THREE.MathUtils.lerp(3.8, 1.95, ceilingClimbScale)
+                : smoothedClimb < -0.02
+                  ? 1.65
+                  : 1.95;
       verticalSpeed = THREE.MathUtils.lerp(verticalSpeed, targetVerticalSpeed, 1 - Math.exp(-verticalResponse * dt));
       const verticalAccel = dt > 1e-4 ? (verticalSpeed - previousVerticalSpeed) / dt : 0;
       previousVerticalSpeed = verticalSpeed;
 
       const trajectoryPitch = Math.atan2(verticalSpeed, Math.max(speed, 1));
-      // Angle-of-attack leads trajectory: the bird tips its beak into a climb or
-      // stoop first, then lift and gravity bend the flight path behind it.
-      const pitchLead = effectiveClimb >= 0 ? effectiveClimb * 0.21 : effectiveClimb * 0.27;
-      const brakeFlarePitch = braking ? 0.16 : 0;
+      // Angle-of-attack leads trajectory gently so climbs and glides look fluid.
+      const pitchLead = effectiveClimb >= 0 ? effectiveClimb * 0.16 : effectiveClimb * 0.2;
+      const brakeFlarePitch = braking ? 0.13 : 0;
       const targetPitch = restingRef.current
         ? 0
         : clamp(
-            trajectoryPitch * 0.92 + pitchLead + flapKick * 0.14 + brakeFlarePitch + strokeLiftSignal * 0.024,
-            -0.66,
-            0.56,
+            trajectoryPitch * 0.86 + pitchLead + flapKick * 0.1 + brakeFlarePitch + strokeLiftSignal * 0.018,
+            -0.48,
+            0.44,
           );
-      pitch = THREE.MathUtils.lerp(pitch, targetPitch, 1 - Math.pow(0.84, dt * 60));
-      const targetRoll = turn * 0.48;
-      roll = THREE.MathUtils.lerp(roll, targetRoll, 1 - Math.pow(0.8, dt * 60));
-      const diveEnergy = Math.max(clamp(-verticalSpeed * 0.72, 0, 16), swoopMomentum);
-      const climbCost = clamp(verticalSpeed * 0.34, 0, 8.5);
+      pitch = THREE.MathUtils.lerp(pitch, targetPitch, 1 - Math.pow(0.88, dt * 60));
+      const targetRoll = smoothedTurn * 0.36;
+      roll = THREE.MathUtils.lerp(roll, targetRoll, 1 - Math.pow(0.87, dt * 60));
+      const diveEnergy = Math.max(clamp(-verticalSpeed * 0.58, 0, 11), swoopMomentum);
+      const climbCost = clamp(verticalSpeed * 0.28, 0, 6);
       const cruiseTarget = (boost ? BOOST_SPEED : CRUISE_SPEED) + diveEnergy - climbCost;
       // How deep into the approach envelope the bird is: 0 at the outer radius,
       // 1 once inside the flare. Holding BOOST opts out completely, so anyone who
@@ -16061,10 +16554,6 @@ void main() {`,
       const approachBlend = active && approachPerch && !boost
         ? 1 - THREE.MathUtils.smoothstep(approachDistance, LANDING_FLARE_RADIUS, LANDING_APPROACH_RADIUS)
         : 0;
-      // Inside the flare the bird keeps shedding speed all the way down to the
-      // perch. This is the whole reason landing used to be so hard: nothing here
-      // had any idea a perch was ahead, so cruise speed carried straight through
-      // the capture sphere in about a second.
       const closeness = 1 - THREE.MathUtils.smoothstep(approachDistance, LANDMARK_LANDING_RADIUS, LANDING_FLARE_RADIUS);
       const flareTarget = THREE.MathUtils.lerp(
         landingCommit ? LANDING_COMMIT_SPEED : LANDING_APPROACH_SPEED,
@@ -16074,27 +16563,22 @@ void main() {`,
       const assistedTarget = THREE.MathUtils.lerp(cruiseTarget, flareTarget, approachBlend);
       const targetSpeed = !active
         ? (restingRef.current ? 0 : speed)
-        // Braking now bites below the old 18 m/s floor during an approach, so
-        // manually flying a landing is rewarded rather than capped.
         : braking
           ? Math.min(BRAKE_SPEED, assistedTarget)
           : assistedTarget;
-      const throttleResponse = braking ? 4.6 : boost ? 2.2 : THREE.MathUtils.lerp(1.55, 3.6, approachBlend);
+      const throttleResponse = braking ? 3.4 : boost ? 1.7 : THREE.MathUtils.lerp(1.2, 2.8, approachBlend);
       speed = THREE.MathUtils.lerp(speed, targetSpeed, 1 - Math.exp(-throttleResponse * dt));
 
       horizontalForward.set(-Math.sin(yaw), 0, -Math.cos(yaw));
-      forward.set(horizontalForward.x, clamp(verticalSpeed / Math.max(speed, 1), -0.62, 0.58), horizontalForward.z).normalize();
+      forward.set(horizontalForward.x, clamp(verticalSpeed / Math.max(speed, 1), -0.52, 0.48), horizontalForward.z).normalize();
       previousPosition.copy(crow.position);
       if (active) {
         crow.position.addScaledVector(horizontalForward, speed * dt);
         crow.position.y += verticalSpeed * dt;
-        // The live wind already blows the rain and the clouds; letting it push the
-        // bird too is what turns the weather readout into something you can feel.
-        // Gusting is sampled from two detuned sines so it never repeats obviously.
+        // The live wind gently carries the bird along the same air mass as the clouds.
         weatherVfx.readWind(windDrift);
-        const gust = 1 + Math.sin(elapsedTime * 0.37) * 0.28 + Math.sin(elapsedTime * 1.13 + 2.1) * 0.14;
-        // Higher air is windier, and a crow low between buildings is sheltered.
-        const exposure = 0.35 + THREE.MathUtils.smoothstep(crow.position.y, 40, 420) * 0.65;
+        const gust = 1 + Math.sin(elapsedTime * 0.24) * 0.16 + Math.sin(elapsedTime * 0.71 + 2.1) * 0.07;
+        const exposure = 0.28 + THREE.MathUtils.smoothstep(crow.position.y, 50, 440) * 0.52;
         crow.position.addScaledVector(windDrift, WIND_DRIFT_SCALE * gust * exposure * dt);
       }
       // Deliberately no title-screen drift or yaw wander. The camera orbit below
@@ -16134,12 +16618,12 @@ void main() {`,
         if (buildingAt(crow.position.x, crow.position.y, crow.position.z)) {
           resolveBuildingCollision(crow.position, previousPosition);
         }
-        pitch = Math.max(pitch, 0.15);
-        verticalSpeed = Math.max(5, verticalSpeed);
-        cameraKick = 0.7;
+        pitch = Math.max(pitch, 0.12);
+        verticalSpeed = Math.max(5.5, verticalSpeed);
+        cameraKick = 0.12;
         // Clipping a facade used to *accelerate* the bird to 28 m/s, which fought
-        // every landing flown at brake speed. Near a perch, keep the slow.
-        speed = Math.max(approachPerch ? LANDING_FLARE_SPEED : 28, speed * 0.82);
+        // every landing or slow glide. Keep the floor at brake speed.
+        speed = Math.max(approachPerch ? LANDING_FLARE_SPEED : BRAKE_SPEED, speed * 0.82);
       }
       const floorAltitude = landingCommit
         ? Math.min(MIN_FLIGHT_ALTITUDE, Math.max(2.5, landingCommit.position.y - 0.5))
@@ -16171,45 +16655,45 @@ void main() {`,
       // skyward (+Y) on climbs and a negative X rotation points it into dives.
       euler.set(pitch, yaw, roll);
       targetQuat.setFromEuler(euler);
-      crow.quaternion.slerp(targetQuat, 1 - Math.pow(0.8, dt * 60));
+      crow.quaternion.slerp(targetQuat, 1 - Math.pow(0.86, dt * 60));
       if (!pausedRef.current && mixer && flapAction && glideAction && restAction) {
         const desiredRestWeight = restingRef.current ? 0.96 : 0;
-        const restWeight = THREE.MathUtils.lerp(restAction.getEffectiveWeight(), desiredRestWeight, 1 - Math.pow(0.78, dt * 60));
+        const restWeight = THREE.MathUtils.lerp(restAction.getEffectiveWeight(), desiredRestWeight, 1 - Math.pow(0.82, dt * 60));
         restAction.setEffectiveWeight(restWeight);
-        restAction.timeScale = 0.55;
+        restAction.timeScale = 0.45;
 
-        // Climbing takes sustained, energetic wingbeats; diving shuts flapping off
-        // and tucks the wings into a streamlined stoop unless the player flaps out.
+        // Climbing takes sustained wingbeats; diving shuts flapping off and tucks
+        // the wings into a streamlined glide unless the player flaps out.
         const climbIntent = active ? Math.max(0, effectiveClimb) : 0;
-        const climbVelFactor = active ? clamp((verticalSpeed - 1.2) / 16, 0, 1) : 0;
-        const diveIntent = active ? Math.max(0, -climb) : 0;
-        const diveVelFactor = active ? clamp((-verticalSpeed - 1.5) / 18, 0, 1) : 0;
-        const climbFlap = clamp(climbIntent * 0.88 + climbVelFactor * 0.34, 0, 0.96);
+        const climbVelFactor = active ? clamp((verticalSpeed - 1.2) / 14, 0, 1) : 0;
+        const diveIntent = active ? Math.max(0, -smoothedClimb) : 0;
+        const diveVelFactor = active ? clamp((-verticalSpeed - 1.5) / 16, 0, 1) : 0;
+        const climbFlap = clamp(climbIntent * 0.82 + climbVelFactor * 0.3, 0, 0.92);
         const diveSuppression = clamp(diveIntent * 0.92 + diveVelFactor * 0.88, 0, 1);
-        const brakeFlap = active && braking && speed > BRAKE_SPEED + 3 ? 0.42 : 0;
-        const cruiseFlap = birdTraits.cruiseFlap * (1 - diveSuppression) + (boost && diveSuppression < 0.4 ? 0.3 * (1 - diveSuppression) : 0);
+        const brakeFlap = active && braking && speed > BRAKE_SPEED + 3 ? 0.36 : 0;
+        const cruiseFlap = birdTraits.cruiseFlap * (1 - diveSuppression) + (boost && diveSuppression < 0.4 ? 0.24 * (1 - diveSuppression) : 0);
         const desiredFlapWeight = active
-          ? (flapKick > 0 ? 0.98 : clamp(Math.max(climbFlap, cruiseFlap, brakeFlap), 0, 0.98))
+          ? (flapKick > 0 ? 0.96 : clamp(Math.max(climbFlap, cruiseFlap, brakeFlap), 0, 0.94))
           : 0;
-        const flapWeight = THREE.MathUtils.lerp(flapAction.getEffectiveWeight(), desiredFlapWeight, 1 - Math.pow(0.78, dt * 60));
+        const flapWeight = THREE.MathUtils.lerp(flapAction.getEffectiveWeight(), desiredFlapWeight, 1 - Math.pow(0.84, dt * 60));
         flapAction.setEffectiveWeight(flapWeight);
-        const targetFlapRate = (0.78 + climbFlap * 1.05 + flapKick * 0.85 + (boost ? 0.32 : 0)) * birdTraits.flapRate;
-        smoothedFlapRate = THREE.MathUtils.lerp(smoothedFlapRate, targetFlapRate, 1 - Math.exp(-8.5 * dt));
+        const targetFlapRate = (0.72 + climbFlap * 0.85 + flapKick * 0.65 + (boost ? 0.22 : 0)) * birdTraits.flapRate;
+        smoothedFlapRate = THREE.MathUtils.lerp(smoothedFlapRate, targetFlapRate, 1 - Math.exp(-6.5 * dt));
         flapAction.timeScale = smoothedFlapRate;
 
         // Birds differ in leg length, so seat each one's own feet on the perch.
         if (birdModel) birdModel.position.y = birdTraits.restLift * restWeight;
         glideAction.setEffectiveWeight(Math.max(0, 1 - flapWeight - restWeight));
-        glideAction.timeScale = 0.72;
-        // Sound each wingbeat as the flap clip starts its downstroke, so what is
-        // heard matches the wings: the kite barely beats, the parakeet never stops.
+        glideAction.timeScale = 0.62;
+        // Sound each wingbeat softly when actively flapping or climbing; steady
+        // cruise gliding stays peaceful instead of clicking on every cycle.
         const flapPhaseBefore = flapAction.time;
         mixer.update(dt);
         const flapPhase = flapAction.time;
         const crossedDownstroke = flapPhaseBefore <= flapPhase
           ? flapPhaseBefore < 0.42 && flapPhase >= 0.42
           : flapPhaseBefore < 0.42 || flapPhase >= 0.42;
-        if (crossedDownstroke && flapWeight > 0.05 && restWeight < 0.5) flightAudio.wingbeat(0.35 + flapWeight * 0.65);
+        if (crossedDownstroke && flapWeight > 0.22 && restWeight < 0.5) flightAudio.wingbeat(0.12 + flapWeight * 0.32);
 
         // Layer flight biomechanics over the freshly evaluated clip pose: swept
         // M-wing stoop and furled tail in dives, cupped wings and fanned tail on
@@ -16301,8 +16785,10 @@ void main() {`,
       // Treetops are everywhere, and letting them grab the throttle would mean
       // the bird braking at random all the way across the city.
       approachPerch = null;
+      silentApproachPerch = null;
       approachDistance = 0;
       let approachScore = Number.POSITIVE_INFINITY;
+      let silentApproachScore = Number.POSITIVE_INFINITY;
       if (!restingRef.current && !pausedRef.current) {
         for (const perch of scene.userData.perches as Perch[]) {
           const distance = crow.position.distanceTo(perch.position);
@@ -16310,19 +16796,21 @@ void main() {`,
             nearestPerch = perch;
             nearestDistance = distance;
           }
-          if (distance >= LANDING_APPROACH_RADIUS || distance >= approachScore) continue;
-          // Only count perches inside the forward cone, so flying past a rooftop
-          // never triggers a flare — you have to actually be heading at it.
+          if (distance >= LANDING_APPROACH_RADIUS) continue;
           perchFlat.copy(perch.position).sub(crow.position);
           perchFlat.y = 0;
-          if (perchFlat.lengthSq() < 1e-4) {
+          if (perchFlat.lengthSq() >= 1e-4 && perchFlat.normalize().dot(horizontalForward) < LANDING_APPROACH_COS) continue;
+          if (distance < silentApproachScore) {
+            silentApproachPerch = perch;
+            silentApproachScore = distance;
+          }
+          // Hands-off Scenic Drift glides past landmarks without auto-flaring or
+          // flashing landing prompts unless the player steers in or presses E to commit.
+          if (driftPassive) continue;
+          if (distance < approachScore) {
             approachPerch = perch;
             approachScore = distance;
-            continue;
           }
-          if (perchFlat.normalize().dot(horizontalForward) < LANDING_APPROACH_COS) continue;
-          approachPerch = perch;
-          approachScore = distance;
         }
         // A committed landing owns the target until it lands or is waved off,
         // even if the bird swings wide enough to leave the cone mid-approach.
@@ -16360,7 +16848,7 @@ void main() {`,
           prompt.dataset.visible = "true";
           prompt.dataset.state = "rest";
           perchLabelRef.current.textContent = strings.perchTakeOff;
-          if (range) range.textContent = "";
+          if (range) range.textContent = strings.resting;
         } else if (landingCommit) {
           prompt.dataset.visible = "true";
           prompt.dataset.state = "commit";
@@ -16393,48 +16881,110 @@ void main() {`,
           cloud.position.x += (cloud.userData.weatherSpeed ?? cloud.userData.speed) * dt;
         }
         const markerTime = elapsedTime;
-        for (const ribbon of scene.userData.waterRibbons as WaterRibbon[]) {
-          const wave = Math.sin(markerTime * 0.42 + ribbon.userData.phase);
-          ribbon.material.opacity = 0.105 + (wave + 1) * 0.055;
-          ribbon.scale.y = 0.72 + (wave + 1) * 0.18;
+        const fallbackFade = (scene.userData.fallbackFade as number | undefined) ?? 1;
+        if (fallbackFade > 0.001) {
+          for (const ribbon of scene.userData.waterRibbons as WaterRibbon[]) {
+            const wave = Math.sin(markerTime * 0.42 + ribbon.userData.phase);
+            ribbon.material.opacity = (0.105 + (wave + 1) * 0.055) * fallbackFade;
+            ribbon.scale.y = 0.72 + (wave + 1) * 0.18;
+          }
         }
-        // Every ring in the city used to pulse identically, so nothing told you
-        // which one you were actually lined up on. The targeted perch now runs a
-        // faster, brighter, wider beat than the rest.
+        // Perch halos stay hidden until you fly near a landmark, so the distant
+        // skyline remains calm and clean instead of speckled with rings.
         const targetMarker = (landingCommit ?? approachPerch ?? nearestPerch)?.marker ?? null;
         for (const marker of scene.userData.perchMarkers as THREE.Group[]) {
+          if (restingRef.current || (hudHiddenRef.current && !landingCommit)) {
+            marker.visible = false;
+            continue;
+          }
+          const dist = crow.position.distanceTo(marker.position);
           const focused = marker === targetMarker;
-          const pulse = Math.sin(markerTime * (focused ? 4.2 : 1.8) + marker.userData.phase);
-          const settled = restingRef.current;
-          marker.position.y = marker.userData.baseY + (settled ? 0 : pulse * (focused ? 0.5 : 0.28));
-          const markerScale = settled ? 0.86 : (focused ? 1.5 : 1) + pulse * (focused ? 0.16 : 0.08);
+          const revealRadius = focused ? 310 : 230;
+          if (dist > revealRadius) {
+            marker.visible = false;
+            continue;
+          }
+          marker.visible = true;
+          const rawProximity = 1 - THREE.MathUtils.smoothstep(dist, 75, revealRadius);
+          const proximity = focused ? Math.max(0.45, rawProximity) : rawProximity;
+          const pulse = Math.sin(markerTime * (focused ? 1.7 : 0.95) + marker.userData.phase);
+          marker.position.y = marker.userData.baseY + pulse * (focused ? 0.28 : 0.16);
+          const markerScale = (focused ? 1.24 : 0.96) + pulse * (focused ? 0.08 : 0.04);
           marker.scale.setScalar(markerScale);
-          marker.rotation.y += dt * (focused ? 0.9 : 0.18);
+          marker.rotation.y += dt * (focused ? 0.42 : 0.12);
           for (const child of marker.children) {
             if (child instanceof THREE.Mesh && child.material instanceof THREE.MeshBasicMaterial) {
               const base = child.geometry.type === "CylinderGeometry"
-                ? (settled ? 0.06 : 0.13 + (pulse + 1) * 0.035)
-                : (settled ? 0.24 : 0.52 + (pulse + 1) * 0.08);
-              child.material.opacity = focused ? Math.min(1, base * 1.75) : base;
+                ? 0.08 + (pulse + 1) * 0.022
+                : 0.36 + (pulse + 1) * 0.055;
+              child.material.opacity = (focused ? Math.min(0.86, base * 1.45) : base) * proximity;
             }
           }
         }
       }
 
+      // Fade floating world labels smoothly by proximity so only the places
+      // right beneath your wings whisper their names, keeping the horizon clear.
+      if (hudFrame % 3 === 0) {
+        const labelAnchor = inspectionTarget ?? crow.position;
+        const labels = (scene.userData.worldLabels as WorldLabelEntry[] | undefined) ?? [];
+        for (const entry of labels) {
+          if (hudHiddenRef.current) {
+            entry.sprite.visible = false;
+            continue;
+          }
+          const dx = entry.sprite.position.x - labelAnchor.x;
+          const dz = entry.sprite.position.z - labelAnchor.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist >= entry.fadeFar) {
+            entry.sprite.visible = false;
+            continue;
+          }
+          const farFade = 1 - THREE.MathUtils.smoothstep(dist, entry.fadeNear, entry.fadeFar);
+          const dist3d = Math.hypot(dx, entry.sprite.position.y - labelAnchor.y, dz);
+          const closeFade = inspectionTarget ? 1 : THREE.MathUtils.smoothstep(dist3d, 18, 48);
+          const opacity = entry.maxOpacity * farFade * closeFade;
+          entry.sprite.visible = opacity > 0.02;
+          if (entry.sprite.visible) entry.sprite.material.opacity = opacity;
+        }
+      }
+
       // Reuse one scratch vector: this block runs 60 times a second, and fresh
       // Vector3s here were the only per-frame garbage left in the hot loop.
+      const rawHighAmount = THREE.MathUtils.smoothstep(crow.position.y, 35, 600);
+      if (!pausedRef.current) {
+        const highAlpha = 1 - Math.exp(-0.75 * dt);
+        highStage1 = THREE.MathUtils.lerp(highStage1, rawHighAmount, highAlpha);
+        smoothedHighAmount = THREE.MathUtils.lerp(smoothedHighAmount, highStage1, highAlpha);
+      }
+      if (scene.fog instanceof THREE.FogExp2 && typeof scene.userData.baseFogDensity === "number") {
+        scene.fog.density = (scene.userData.baseFogDensity as number) * (1 - smoothedHighAmount * 0.22);
+      }
+      if (flyingRef.current && !wasFlying) {
+        takeoffBlend = reducedMotion ? 1 : 0;
+        if (!reducedMotion) {
+          camera.position.copy(crow.position)
+            .addScaledVector(horizontalForward, -38)
+            .add(new THREE.Vector3(0, 15.5, 0));
+          cameraTarget.copy(crow.position)
+            .addScaledVector(horizontalForward, 14)
+            .add(new THREE.Vector3(0, 1.4, 0));
+        }
+      }
+      wasFlying = flyingRef.current;
+      if (flyingRef.current && !pausedRef.current && takeoffBlend < 1) {
+        takeoffBlend = Math.min(1, takeoffBlend + dt / 2.1);
+      }
+      const takeoffEase = 1 - Math.pow(1 - takeoffBlend, 3);
+
       if (!flyingRef.current) {
-        // Attract mode. The title screen used to hold a single frozen chase frame;
-        // orbiting the drifting bird opens the game on a moving skyline instead,
-        // and the lerp below turns BEGIN FLIGHT into a swoop down into the chase.
-        // Picking a bird pulls the orbit in close for a few seconds, so the
-        // choice shows itself before the camera drifts back out to the skyline.
-        const orbit = elapsedTime * 0.085;
+        // Attract mode: a slow, unhurried orbit around the skyline.
+        const orbit = sceneTime * 0.055;
         birdPreview = THREE.MathUtils.lerp(birdPreview, elapsedTime < birdPreviewUntil ? 1 : 0, 1 - Math.pow(0.94, dt * 60));
         const orbitRadius = THREE.MathUtils.lerp(82, 13, birdPreview);
         desiredCamera.set(
           crow.position.x + Math.cos(orbit) * orbitRadius,
-          crow.position.y + THREE.MathUtils.lerp(27 + Math.sin(orbit * 0.7) * 9, 4.5, birdPreview),
+          crow.position.y + THREE.MathUtils.lerp(27 + Math.sin(orbit * 0.7) * 7, 4.5, birdPreview),
           crow.position.z + Math.sin(orbit) * orbitRadius,
         );
         desiredTarget.copy(crow.position);
@@ -16442,52 +16992,62 @@ void main() {`,
         cameraOffset.set(inspectionCameraOffset, Math.max(52, inspectionCameraOffset * 0.52), inspectionCameraOffset);
         desiredCamera.copy(inspectionTarget).add(cameraOffset);
         desiredTarget.copy(inspectionTarget);
+      } else if (restingRef.current && cameraModeRef.current === "CHASE") {
+        // Perched and watching Dhaka: slowly glide the camera in a peaceful
+        // scenic arc over the bird's shoulder unless reduced motion is active.
+        const autoSway = reducedMotion ? 0 : Math.sin(sceneTime * 0.085) * 0.52;
+        const autoBob = reducedMotion ? 0 : Math.sin(sceneTime * 0.13) * 0.55;
+        const scenicArc = yaw + restLookOffset + autoSway;
+        const restDist = 14.5;
+        desiredCamera.set(
+          crow.position.x + Math.sin(scenicArc) * restDist,
+          crow.position.y + 5.2 + autoBob,
+          crow.position.z + Math.cos(scenicArc) * restDist,
+        );
+        desiredTarget.set(
+          crow.position.x - Math.sin(scenicArc) * 24,
+          crow.position.y + 0.6,
+          crow.position.z - Math.cos(scenicArc) * 24,
+        );
       } else if (cameraModeRef.current === "CHASE") {
         const speedAmount = clamp((speed - BRAKE_SPEED) / (BOOST_SPEED - BRAKE_SPEED), 0, 1);
-        // High up, a level chase camera sees mostly sky with the bird as a dark
-        // silhouette against it. With altitude, rise above the bird and tilt down
-        // so the city fills the frame below its back. During climbs and dives,
-        // follow only part of the flight-path slope so the bird visibly pitches
-        // up or down relative to the view while keeping the receding or rushing
-        // rooftops in frame for vertical depth perception.
-        const highAmount = THREE.MathUtils.smoothstep(crow.position.y, 60, 300);
-        const climbSlope = clamp(verticalSpeed / Math.max(speed, 1), -0.62, 0.58);
-        const cameraSlope = climbSlope >= 0 ? climbSlope * 0.36 : climbSlope * 0.58;
-        cameraForward.set(horizontalForward.x, cameraSlope, horizontalForward.z).normalize();
-        const divePullback = Math.max(0, -verticalSpeed) * 0.18;
-        const chaseDistance = 14.5 + speedAmount * 9 + highAmount * 8 + divePullback;
+        const highAmount = smoothedHighAmount;
+        const climbSlope = clamp(verticalSpeed / Math.max(speed, 1), -0.52, 0.48);
+        const targetCameraSlope = climbSlope >= 0 ? climbSlope * 0.075 : climbSlope * 0.26;
+        const slopeAlpha = 1 - Math.exp(-1.45 * dt);
+        slopeStage1 = THREE.MathUtils.lerp(slopeStage1, targetCameraSlope, slopeAlpha);
+        smoothedCameraSlope = THREE.MathUtils.lerp(smoothedCameraSlope, slopeStage1, slopeAlpha);
+        cameraForward.set(horizontalForward.x, smoothedCameraSlope, horizontalForward.z).normalize();
+        const divePullback = Math.max(0, -verticalSpeed) * 0.1;
+        const entryExtraDist = (1 - takeoffEase) * 21;
+        const entryExtraLift = (1 - takeoffEase) * 9;
+        const chaseDistance = 15.5 + speedAmount * 5.5 + highAmount * 4.4 + divePullback + entryExtraDist;
         desiredCamera.copy(crow.position).addScaledVector(cameraForward, -chaseDistance);
-        const climbFrameDrop = Math.max(0, verticalSpeed) * 0.14;
-        const diveFrameLift = Math.max(0, -verticalSpeed) * (0.12 - highAmount * 0.05);
-        desiredCamera.y += 6.4 + highAmount * 10 - climbFrameDrop + diveFrameLift - cameraKick * 1.5;
-        const lookAhead = 13 + speedAmount * 10 - highAmount * 3;
+        const diveFrameLift = Math.max(0, -verticalSpeed) * (0.06 - highAmount * 0.02);
+        desiredCamera.y += 6.2 + highAmount * 4.4 + diveFrameLift + entryExtraLift - cameraKick * 0.4;
+        const lookAhead = 15 + speedAmount * 6.5 - highAmount * 1.1;
         desiredTarget.copy(crow.position).addScaledVector(cameraForward, lookAhead);
-        const verticalTargetOffset = verticalSpeed >= 0 ? -verticalSpeed * 0.08 : verticalSpeed * 0.05;
-        desiredTarget.y += 1.4 - highAmount * 2.5 + verticalTargetOffset;
+        desiredTarget.y += 1.35 - highAmount * 0.85;
+      } else if (restingRef.current) {
+        // First-person perched view: pan freely around the skyline with A/D or stick.
+        const lookYaw = yaw + restLookOffset;
+        cameraForward.set(-Math.sin(lookYaw), 0, -Math.cos(lookYaw));
+        desiredCamera.copy(crow.position).addScaledVector(cameraForward, 2.6);
+        desiredCamera.y += 1.3;
+        desiredTarget.copy(crow.position).addScaledVector(cameraForward, 42);
+        desiredTarget.y += 1;
       } else {
-        // The camera eases toward this point, so at speed it trails by a couple
-        // of metres and ends up looking at the back of the bird's own head. Lead
-        // the point by that lag so the view stays out in front of the bill.
-        desiredCamera.copy(crow.position).addScaledVector(forward, 3.1 + speed * 0.059);
+        // The camera eases toward this point with 0.875 smoothing (~0.115 s lag),
+        // so lead the point by that lag to keep the view clear of the bird's head.
+        desiredCamera.copy(crow.position).addScaledVector(forward, 3.1 + speed * 0.105);
         desiredCamera.y += 1.2;
         desiredTarget.copy(crow.position).addScaledVector(forward, 42);
         desiredTarget.y += 1;
       }
       const speedAmount = clamp((speed - BRAKE_SPEED) / (BOOST_SPEED - BRAKE_SPEED), 0, 1);
-      if (!reducedMotion) {
-        const diveShake = clamp((-verticalSpeed - 12) / 14, 0, 1) * 0.08;
-        const shakeAmount = (boost ? 0.16 * speedAmount : Math.max(0, speedAmount - 0.78) * 0.12) + diveShake;
-        desiredCamera.x += Math.sin(elapsedTime * 43) * shakeAmount;
-        desiredCamera.y += Math.sin(elapsedTime * 57 + 1.2) * shakeAmount * 0.65;
-      }
-      const camPosAlpha = 1 - Math.pow(0.78, dt * 60);
-      const camVerticalAlpha = flyingRef.current && cameraModeRef.current === "CHASE" && !inspectionTarget
-        ? 1 - Math.pow(0.84, dt * 60)
-        : camPosAlpha;
-      camera.position.x = THREE.MathUtils.lerp(camera.position.x, desiredCamera.x, camPosAlpha);
-      camera.position.y = THREE.MathUtils.lerp(camera.position.y, desiredCamera.y, camVerticalAlpha);
-      camera.position.z = THREE.MathUtils.lerp(camera.position.z, desiredCamera.z, camPosAlpha);
-      cameraTarget.lerp(desiredTarget, 1 - Math.pow(0.75, dt * 60));
+      const camFollowAlpha = 1 - Math.pow(0.875, dt * 60);
+      camera.position.lerp(desiredCamera, camFollowAlpha);
+      cameraTarget.lerp(desiredTarget, camFollowAlpha);
       camera.lookAt(cameraTarget);
       // Keep every cloud within the field around this frame's camera, even while
       // paused or after a jump to a far landmark, and fade it out over the outer
@@ -16503,10 +17063,10 @@ void main() {`,
         const material = (cloud.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>).material;
         material.opacity = (cloud.userData.weatherOpacity ?? 0.55) * edgeFade;
       }
-      const diveFovRush = clamp(-verticalSpeed / 22, 0, 1) * 5;
-      const climbFovTighten = clamp(verticalSpeed / 20, 0, 1) * 1.5;
-      const targetFov = reducedMotion ? 58 : 52 + speedAmount * 13 + (boost ? 5 : 0) + diveFovRush - climbFovTighten;
-      const nextFov = THREE.MathUtils.lerp(camera.fov, targetFov, 1 - Math.exp(-3.4 * dt));
+      const diveFovRush = clamp(-verticalSpeed / 22, 0, 1) * 2.2;
+      const climbFovTighten = clamp(verticalSpeed / 20, 0, 1) * 0.8;
+      const targetFov = reducedMotion ? 58 : 55 + speedAmount * 4.2 + (boost ? 2.4 : 0) + diveFovRush - climbFovTighten;
+      const nextFov = THREE.MathUtils.lerp(camera.fov, targetFov, 1 - Math.exp(-1.9 * dt));
       if (Math.abs(nextFov - camera.fov) > 0.01) {
         camera.fov = nextFov;
         camera.updateProjectionMatrix();
@@ -16523,16 +17083,16 @@ void main() {`,
       if (verticalSpeedRef.current) verticalSpeedRef.current.textContent = localDigits(locale, `${verticalSpeed >= 0 ? "+" : ""}${verticalSpeed.toFixed(1)}`);
       if (flightModeRef.current) {
         // `data-mode` drives styling and stays in English whatever is displayed.
-        const mode = braking ? "braking" : boost ? "surge" : verticalSpeed > 4 ? "climb" : verticalSpeed < -4 ? "dive" : speed < 30 ? "slow-glide" : "cruise";
+        const mode = braking ? "braking" : boost ? "surge" : verticalSpeed > 3.5 ? "climb" : verticalSpeed < -3.5 ? "dive" : speed < 23 ? "slow-glide" : "cruise";
         flightModeRef.current.textContent = strings[FLIGHT_MODE_KEYS[mode]];
         flightModeRef.current.dataset.mode = mode;
       }
       if (flightEffectRef.current) {
-        const effectStrength = reducedMotion ? 0 : clamp((speedAmount - 0.38) * 1.35 + Math.abs(verticalSpeed) / 55, 0, 0.72);
+        const effectStrength = reducedMotion ? 0 : clamp((speedAmount - 0.72) * 0.65 + (boost ? 0.1 : 0), 0, 0.22);
         flightEffectRef.current.style.opacity = effectStrength.toFixed(3);
-        flightEffectRef.current.style.transform = `translateY(${clamp(verticalSpeed * -0.32, -7, 7)}px) scale(${1 + effectStrength * 0.025})`;
+        flightEffectRef.current.style.transform = `scale(${1 + effectStrength * 0.012})`;
       }
-      flightAudio.setFlight(restingRef.current ? 0 : speed, crow.position.y, restingRef.current ? 0 : verticalSpeed);
+      flightAudio.setFlight(restingRef.current ? 0 : speed, crow.position.y, restingRef.current ? 0 : verticalSpeed, restingRef.current);
       if (compassRef.current) {
         // Forward is (-sin yaw, 0, -cos yaw), so the true compass bearing
         // (clockwise from north) is -yaw — using +yaw mirrors east and west.
@@ -16582,6 +17142,20 @@ void main() {`,
         }
       }
 
+      // Smoothly cross-dissolve any early fallback geometry out at true 1:1 scale
+      // without stretching buildings vertically or scrolling world-space windows.
+      if (worldReveal && !pausedRef.current) {
+        worldReveal.progress = Math.min(1, worldReveal.progress + dt / 1.8);
+        const fadeOut = 1 - THREE.MathUtils.smoothstep(worldReveal.progress, 0.0, 1.0);
+        scene.userData.fallbackFade = fadeOut;
+        for (const mat of worldReveal.fallbackMaterials) mat.opacity = fadeOut;
+        if (worldReveal.progress >= 1) {
+          disposeFallbackGroups(worldReveal.fallbackGroups);
+          requestShadowUpdate();
+          worldReveal = null;
+        }
+      }
+
       sky.position.copy(camera.position);
       // Shadow casters do still change — the crow moves, and district tiles are
       // shown and hidden below — so refresh on a slow cadence. At 1-in-12 frames
@@ -16591,14 +17165,15 @@ void main() {`,
       if (shadowFrame % SHADOW_REFRESH_FRAMES === 0) requestShadowUpdate();
       renderer.render(scene, camera);
       diagnosticFrame++;
-      if (diagnosticFrame % 30 === 0) {
+      if (diagnosticFrame % 12 === 0) {
+        const visibilityAnchor = inspectionTarget ?? crow.position;
+        HORIZON_MASS_ANCHOR.value.set(visibilityAnchor.x, visibilityAnchor.z);
         const districtTiles = scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined;
-        const tileVisibilityRadius = scene.userData.proceduralTileVisibilityRadius as number | undefined;
-        if (districtTiles && tileVisibilityRadius) {
-          const visibilityAnchor = inspectionTarget ?? crow.position;
+        const baseTileRadius = scene.userData.proceduralTileVisibilityRadius as number | undefined;
+        if (districtTiles && baseTileRadius) {
           let visibilityChanged = false;
           for (const tile of districtTiles) {
-            const detail = proceduralTileDetailAt(tile, visibilityAnchor.x, visibilityAnchor.z, tileVisibilityRadius);
+            const detail = proceduralTileDetailAt(tile, visibilityAnchor.x, visibilityAnchor.z, baseTileRadius);
             if (tile.detail !== detail) {
               setProceduralTileDetail(scene, tile, detail);
               visibilityChanged = true;
@@ -16607,6 +17182,8 @@ void main() {`,
           // A tile appearing or disappearing adds or removes shadow casters.
           if (visibilityChanged) requestShadowUpdate();
         }
+      }
+      if (diagnosticFrame % 30 === 0) {
         renderer.domElement.dataset.calls = renderer.info.render.calls.toString();
         renderer.domElement.dataset.triangles = renderer.info.render.triangles.toString();
         renderer.domElement.dataset.geometries = renderer.info.memory.geometries.toString();
@@ -16622,6 +17199,9 @@ void main() {`,
 
     return () => {
       disposed = true;
+      HORIZON_MASS_INNER_RADIUS.value = 0;
+      activeProceduralTiles?.dispose();
+      activeProceduralTiles = null;
       delete (window as BirdFlightWindow).__birdFlightDiagnostics;
       const devWindow = window as BirdFlightWindow & { __scene?: unknown; __renderer?: unknown; __THREE?: unknown };
       delete devWindow.__scene;
@@ -16734,7 +17314,7 @@ void main() {`,
     setHudOpen("");
     // The painted sky fades out over the swoop down into the chase camera.
     setTitleLeaving(true);
-    window.setTimeout(() => setTitleLeaving(false), 900);
+    window.setTimeout(() => setTitleLeaving(false), 1_400);
     setSoundOn(await audioRef.current?.start() ?? false);
   }, []);
 
@@ -16776,6 +17356,7 @@ void main() {`,
       const panel = event.code === "KeyI" ? "place" : event.code === "KeyM" ? "map" : event.key === "?" ? "readout" : null;
       if (panel) {
         event.preventDefault();
+        hudHiddenRef.current = false;
         setHudHidden(false);
         setHudOpen((open) => (open === panel ? "" : panel));
         return;
@@ -16783,7 +17364,11 @@ void main() {`,
       if (event.code === "KeyH") {
         event.preventDefault();
         setHudOpen("");
-        setHudHidden((hidden) => !hidden);
+        setHudHidden((hidden) => {
+          const next = !hidden;
+          hudHiddenRef.current = next;
+          return next;
+        });
       }
     };
     window.addEventListener("keydown", onHudKey);
@@ -16863,11 +17448,14 @@ void main() {`,
     flyingRef.current = false;
     pausedRef.current = false;
     restingRef.current = false;
+    driftRef.current = false;
     audioRef.current?.pause();
     setFlying(false);
     setPaused(false);
     setResting(false);
+    setDriftOn(false);
     setHudOpen("");
+    hudHiddenRef.current = false;
     setHudHidden(false);
     setTitleBeat("menu");
   };
@@ -16930,7 +17518,7 @@ void main() {`,
   const radioActive = radioStatus === "playing" || radioStatus === "buffering";
   const radioStateText = radioStatus === "playing" ? t.radioStatePlaying : radioStatus === "buffering" ? t.radioStateTuning : radioStatus === "paused" ? t.radioStatePaused : radioStatus === "error" ? t.radioStateLost : t.radioStateOff;
   const flightKeys: Array<[string[], string]> = [[["W", "S"], t.hintClimbDive], [["A", "D"], t.hintBank], [["Space"], t.hintFlap], [["Ctrl", "Q"], t.hintBrakeKey], [["Shift"], t.hintBoostKey], [["E"], t.hintLand]];
-  const hudKeys: Array<[string[], string]> = [[["I"], t.keyPlace], [["M"], t.keyMap], [["C"], t.keyCamera], [["L"], t.keyLandmarks], [["R", "[", "]"], t.keyRadio], [["H"], t.keyHide], [["Esc"], t.keyEsc]];
+  const hudKeys: Array<[string[], string]> = [[["G"], t.keyDrift], [["I"], t.keyPlace], [["M"], t.keyMap], [["C"], t.keyCamera], [["L"], t.keyLandmarks], [["R", "[", "]"], t.keyRadio], [["H"], t.keyHide], [["Esc"], t.keyEsc]];
   const keyRow = (list: Array<[string[], string]>) => (
     <div className="hud-keys">
       {list.map(([caps, label]) => (
@@ -17095,11 +17683,11 @@ void main() {`,
           <div className={`hud-w hud-place${hudOpen === "place" ? " open" : ""}`}>
             <button type="button" className="hud-chip" onClick={() => toggleHud("place")} aria-expanded={hudOpen === "place"} aria-controls="hud-place" aria-label={t.placeOpen}>
               <HudIcon name="pin" />
-              <span>{areaName}</span>
+              <span className="place-name">{areaName}</span>
               <i className="chip-sep" />
               <HudIcon name={weatherIconKey} />
               <span className="num">{temperature}</span>
-              {radioActive && <span className="eq" aria-hidden="true"><i /><i /><i /></span>}
+              {radioActive && <span className="eq place-eq" aria-hidden="true"><i /><i /><i /></span>}
               <HudIcon name="chev" className="hud-chev" />
             </button>
             <div className="hud-panel" id="hud-place" role="dialog" aria-label={fill(t.placeOver, { place: areaName })}>
@@ -17162,15 +17750,42 @@ void main() {`,
             </div>
           </div>
 
-          {/* Top right: pause, and everything else. */}
+          {/* Top right: scenic drift, sky radio, pause, and everything else. */}
           <div className={`hud-w hud-more${hudOpen === "more" ? " open" : ""}`}>
+            <button
+              type="button"
+              className={`hud-chip hud-drift-chip${touchDevice ? " icon" : ""}${driftOn ? " active" : ""}`}
+              onClick={toggleDrift}
+              aria-pressed={driftOn}
+              aria-label={t.driftLabel}
+              title={t.driftNote}
+            >
+              <HudIcon name="drift" />
+              {!touchDevice && <span className="hud-drift-text">{t.driftLabel}</span>}
+            </button>
+            <button
+              type="button"
+              className={`hud-chip icon hud-radio-quick${radioActive ? " active" : ""}`}
+              onClick={toggleRadio}
+              aria-pressed={radioActive}
+              aria-label={t.radioTitle}
+              title={selectedStationText.name}
+            >
+              {radioActive ? <span className="eq" aria-hidden="true"><i /><i /><i /></span> : <HudIcon name="radio" />}
+            </button>
             <button type="button" className="hud-chip icon" onClick={togglePause} aria-label={t.flightPause}><HudIcon name="pause" /></button>
             <button type="button" className="hud-chip icon" onClick={() => toggleHud("more")} aria-expanded={hudOpen === "more"} aria-controls="hud-more" aria-label={t.moreOpen}><HudIcon name="more" /></button>
             <div className="hud-panel" id="hud-more" role="dialog" aria-label={t.moreTitle}>
               {touchDevice && <div className="sheet-grab" aria-hidden="true" />}
               {panelHead(t.moreTitle)}
               {sheetNote}
-              <div className="hud-label first">{t.language}</div>
+              <button type="button" className="hud-row" role="switch" aria-checked={driftOn} onClick={toggleDrift}>
+                <span>{t.driftLabel}</span>
+                <span className={`hud-toggle${driftOn ? " on" : ""}`} aria-hidden="true" />
+              </button>
+              <p className="hud-note">{t.driftNote}</p>
+              <div className="hud-rule" />
+              <div className="hud-label">{t.language}</div>
               <div className="hud-seg" role="group" aria-label={t.language}>
                 {(["en", "bn"] as const).map((code) => (
                   <button key={code} type="button" lang={code} className={code === locale ? "selected" : ""} aria-pressed={code === locale} onClick={() => chooseLocale(code)}>
@@ -17231,7 +17846,7 @@ void main() {`,
                 </div>
               )}
               <button type="button" className="readout-chip" onClick={() => toggleHud("readout")} aria-expanded={hudOpen === "readout"} aria-label={t.readoutOpen}>
-                <span className="tele"><b ref={speedRef} className="num">{localDigits(locale, 48)}</b><small>{t.unitSpeed}</small></span>
+                <span className="tele"><b ref={speedRef} className="num">{localDigits(locale, CRUISE_SPEED)}</b><small>{t.unitSpeed}</small></span>
                 <i className="chip-sep" />
                 <span className="tele"><b ref={altitudeRef} className="num">{localDigits(locale, DEFAULT_FLIGHT_ALTITUDE)}</b><small>{t.unitAltitude}</small></span>
                 {hudOpen === "readout" && (
