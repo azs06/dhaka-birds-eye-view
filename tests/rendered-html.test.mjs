@@ -602,14 +602,33 @@ test("climb and dive orientation pitches the bird nose-up on ascent and nose-dow
 });
 
 test("horizontal bird picker ships portrait cards, sky sprites and per-bird animations", async () => {
-  const [component, css] = await Promise.all([
+  const [component, layout, css] = await Promise.all([
     readFile(new URL("../app/BirdFlight.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/layout.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
   ]);
 
   assert.match(component, /className="bird-card-media"/);
-  assert.match(component, /className="title-sky-stage"/);
+  assert.match(component, /className="title-sky-stage/);
   assert.match(css, /\.menu-bird \.menu-list \{[^}]*grid-template-columns: repeat\(6,/);
+
+  // Welcome screen stability & animation craft: pre-paint art/bird resolution,
+  // latched live sky (never flipped mid-visit by /api/weather), no baked-crow
+  // fallback plates in CSS, repeat-key guard, shoulder-hinged 3-part wing masks
+  // without whole-sprite scaleY squashing, and open-gallery bird auditioning.
+  assert.match(layout, /dataset\.initialLiveDay/);
+  assert.match(layout, /dataset\.initialArt/);
+  assert.match(layout, /dataset\.initialBird/);
+  assert.match(component, /function readWelcomeLiveIsDay/);
+  assert.match(component, /function readOpeningBird/);
+  assert.match(component, /function readOpeningTitleArt/);
+  assert.match(component, /if \(event\.repeat \|\| event\.metaKey/);
+  assert.match(component, /departurePoseRef/);
+  assert.match(component, /sky-bird-wing-l/);
+  assert.match(component, /sky-bird-wing-r/);
+  assert.match(component, /sky-bird-body/);
+  assert.doesNotMatch(css, /url\("\/title\/sky-dawn\.jpg"\)|url\("\/title\/sky-dusk\.jpg"\)|url\("\/title\/sky-dawn-phone\.jpg"\)/);
+  assert.doesNotMatch(css, /scaleY\(\.(?:68|7|72|75)\)/);
 
   for (const plate of ["sky-dawn-clean", "sky-dusk-clean", "sky-dawn-phone-clean"]) {
     await access(new URL(`../public/title/${plate}.jpg`, import.meta.url));
@@ -620,6 +639,7 @@ test("horizontal bird picker ships portrait cards, sky sprites and per-bird anim
     await access(new URL(`../public/title/bird-sky-dusk-${bird.id}.png`, import.meta.url));
     assert.match(css, new RegExp(`@keyframes bird-enter-${bird.id}\\b`), `${bird.id} missing entrance animation`);
     assert.match(css, new RegExp(`@keyframes bird-flap-${bird.id}\\b`), `${bird.id} missing wing animation`);
+    assert.match(css, new RegExp(`@keyframes bird-cruise-${bird.id}\\b`), `${bird.id} missing cruise wingbeat animation`);
   }
 });
 

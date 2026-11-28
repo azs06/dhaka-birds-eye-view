@@ -17,11 +17,11 @@ body { --font-latin-display: var(--font-display); --font-latin-mono: var(--font-
    tradition, its conjuncts break apart under letter-spacing, and its vowel signs
    need more room above and below the line. In Bengali the whole interface moves
    to Anek Bangla; key caps and map codes marked lang="en" keep the Latin faces. */
-.flight-shell[lang="bn"] { --font-display: var(--font-bangla); --font-mono: var(--font-bangla); font-family: var(--font-bangla), sans-serif; }
-.flight-shell[lang="bn"] [lang="en"] { --font-display: var(--font-latin-display); --font-mono: var(--font-latin-mono); font-family: var(--font-latin-display), sans-serif; }
+.flight-shell[lang="bn"], html[lang="bn"] .flight-shell:not([data-hydrated]) { --font-display: var(--font-bangla); --font-mono: var(--font-bangla); font-family: var(--font-bangla), sans-serif; }
+.flight-shell[lang="bn"] [lang="en"], html[lang="bn"] .flight-shell [lang="en"] { --font-display: var(--font-latin-display); --font-mono: var(--font-latin-mono); font-family: var(--font-latin-display), sans-serif; }
 .flight-shell [lang="bn"] { font-family: var(--font-bangla), sans-serif; }
-.flight-shell[lang="bn"] *:not([lang="en"]) { letter-spacing: 0; text-transform: none; }
-.flight-shell[lang="bn"] :is(p, h2) { line-height: 1.55; }
+.flight-shell[lang="bn"] *:not([lang="en"]), html[lang="bn"] .flight-shell *:not([lang="en"]) { letter-spacing: 0; text-transform: none; }
+.flight-shell[lang="bn"] :is(p, h2), html[lang="bn"] .flight-shell :is(p, h2) { line-height: 1.55; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
 /* Keyboard focus has to show on the glass, on paper and on brick. */
 :focus-visible { outline: 2px solid var(--mist); outline-offset: 2px; }
@@ -244,131 +244,339 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
    Beat one is the sky alone, drifting, with the name and "press any key".
    Beat two raises a slim bar of tiles from the bottom edge; the upper two
    thirds of the sky stay clear. */
+@property --flap {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
 .title-screen { position: absolute; inset: 0; z-index: 6; overflow: hidden; color: var(--chalk); transition: opacity 1.35s cubic-bezier(.22, .61, .36, 1); }
 .title-screen.leaving { opacity: 0; pointer-events: none; }
-/* Clean painted sky plate + independent bird sprite layer, so each species can
-   fly into the sky along its own path while drifting together with the clouds. */
-.title-sky { position: absolute; inset: -4%; z-index: -2; overflow: hidden; container-type: size; animation: title-drift 38s ease-in-out infinite alternate; }
-.title-sky-stage { position: absolute; left: 50%; top: 50%; width: max(100cqw, 160cqh); height: max(100cqh, 62.5cqw); transform: translate(-50%, -50%); background: url("/title/sky-dawn-clean.jpg") center / 100% 100% no-repeat, url("/title/sky-dawn.jpg") center / 100% 100% no-repeat; }
-.title-sky[data-art="dusk"] .title-sky-stage { background-image: url("/title/sky-dusk-clean.jpg"), url("/title/sky-dusk.jpg"); }
-.sky-bird { --bird-dawn: url("/title/bird-sky-dawn-crow.png"); --bird-dusk: url("/title/bird-sky-dusk-crow.png"); position: absolute; left: 58.25%; top: 34.8%; width: 19.5%; height: 15.2%; pointer-events: none; will-change: transform, opacity; }
-.title-sky[data-art="dusk"] .sky-bird { left: 61.125%; top: 29.6%; width: 15.375%; height: 10.2%; }
-.sky-bird[data-bird="doel"] { --bird-dawn: url("/title/bird-sky-dawn-doel.png"); --bird-dusk: url("/title/bird-sky-dusk-doel.png"); }
-.sky-bird[data-bird="shalik"] { --bird-dawn: url("/title/bird-sky-dawn-shalik.png"); --bird-dusk: url("/title/bird-sky-dusk-shalik.png"); }
-.sky-bird[data-bird="chil"] { --bird-dawn: url("/title/bird-sky-dawn-chil.png"); --bird-dusk: url("/title/bird-sky-dusk-chil.png"); }
-.sky-bird[data-bird="tiya"] { --bird-dawn: url("/title/bird-sky-dawn-tiya.png"); --bird-dusk: url("/title/bird-sky-dusk-tiya.png"); }
-.sky-bird[data-bird="machhranga"] { --bird-dawn: url("/title/bird-sky-dawn-machhranga.png"); --bird-dusk: url("/title/bird-sky-dusk-machhranga.png"); }
-.sky-bird-wing { display: block; width: 100%; height: 100%; transform-origin: 48% 54%; animation: sky-bird-soar 5.4s ease-in-out infinite; will-change: transform; }
-.sky-bird-sprite { display: block; width: 100%; height: 100%; background: var(--bird-dawn) center / contain no-repeat; }
-.title-sky[data-art="dusk"] .sky-bird-sprite { background-image: var(--bird-dusk); }
-.sky-bird.leaving { animation: sky-bird-leave .62s cubic-bezier(.32, 0, .67, 0) forwards; }
-@keyframes sky-bird-leave {
-  from { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
-  to { opacity: 0; transform: translate3d(-115%, -75%, 0) scale(.52) rotate(-14deg); }
+.title-screen.returning { animation: title-return .42s cubic-bezier(.22, .61, .36, 1) both; }
+@keyframes title-return { from { opacity: 0; } to { opacity: 1; } }
+
+/* Clean painted sky plate over an opaque sky-matched gradient veil so the 3D
+   world never flashes through while textures decode, and baked-crow fallbacks
+   are never stacked behind the articulated bird sprite. */
+.title-sky {
+  --mask-wing-l: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' preserveAspectRatio='none'%3E%3Cdefs%3E%3Cfilter id='f'%3E%3CfeGaussianBlur stdDeviation='1.8'/%3E%3C/filter%3E%3C/defs%3E%3Cpolygon filter='url(%23f)' fill='%23fff' points='-6,36 33,42 45.8,45.5 46.2,66 -6,74'/%3E%3C/svg%3E");
+  --mask-wing-r: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' preserveAspectRatio='none'%3E%3Cdefs%3E%3Cfilter id='f'%3E%3CfeGaussianBlur stdDeviation='1.8'/%3E%3C/filter%3E%3C/defs%3E%3Cpolygon filter='url(%23f)' fill='%23fff' points='54.5,35 106,-6 106,56 66,54.5 55.2,49'/%3E%3C/svg%3E");
+  --mask-body: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' preserveAspectRatio='none'%3E%3Cdefs%3E%3Cfilter id='f'%3E%3CfeGaussianBlur stdDeviation='1.6'/%3E%3C/filter%3E%3C/defs%3E%3Cpolygon filter='url(%23f)' fill='%23fff' points='32,20 58,24 58.5,46 69,54 84,104 44,104 43.2,62 43,45 32,40'/%3E%3C/svg%3E");
+  position: absolute;
+  inset: -4%;
+  z-index: -2;
+  overflow: hidden;
+  container-type: size;
+  background: linear-gradient(180deg, #8db7be 0%, #d8a6b2 38%, #afa0b7 72%, #9a91a6 100%);
+  animation: title-drift 38s ease-in-out infinite alternate;
 }
-@keyframes sky-bird-soar {
-  0%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
-  50% { transform: translate3d(-1.4%, -2.6%, 0) rotate(-1.4deg); }
+.title-sky[data-art="dusk"],
+html[data-initial-art="dusk"] .title-sky:not([data-hydrated="true"]) {
+  background: linear-gradient(180deg, #3c2642 0%, #6c3f63 42%, #4a334d 74%, #352639 100%);
 }
-/* 1. House crow: steady rooftop climb from lower-right foreground with 4 deliberate strokes. */
-.sky-bird:is(.entering, .initial)[data-bird="crow"] { animation: bird-enter-crow 1.35s cubic-bezier(.18, .82, .22, 1) both; }
-.sky-bird:is(.entering, .initial)[data-bird="crow"] .sky-bird-wing { animation: bird-flap-crow 1.35s ease-in-out, sky-bird-soar 5.4s ease-in-out 1.35s infinite; }
+.title-sky-stage {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: max(100cqw, 160cqh);
+  height: max(100cqh, 62.5cqw);
+  transform: translate(-50%, -50%);
+  background: url("/title/sky-dawn-clean.jpg") center / 100% 100% no-repeat;
+  opacity: 0;
+  transition: opacity .65s cubic-bezier(.22, .61, .36, 1);
+}
+.title-sky[data-ready="true"] .title-sky-stage,
+html:not([data-js="1"]) .title-sky-stage {
+  opacity: 1;
+}
+.title-sky-stage[data-stage-art="dusk"],
+.title-sky[data-hydrated="true"][data-art="dusk"] .title-sky-stage:not([data-stage-art]),
+html[data-initial-art="dusk"] .title-sky:not([data-hydrated="true"]) .title-sky-stage {
+  background-image: url("/title/sky-dusk-clean.jpg");
+}
+.title-sky-stage.leaving-art { --stage-leave-from: 1; z-index: 1; pointer-events: none; opacity: var(--stage-leave-from); animation: sky-stage-out .92s cubic-bezier(.22, .61, .36, 1) forwards; }
+@keyframes sky-stage-out { from { opacity: var(--stage-leave-from); } to { opacity: 0; } }
+
+.sky-bird {
+  --bird-dawn: url("/title/bird-sky-dawn-crow.png");
+  --bird-dusk: url("/title/bird-sky-dusk-crow.png");
+  --bird-scale: 1;
+  position: absolute;
+  left: 58.25%;
+  top: 34.8%;
+  width: 19.5%;
+  height: 15.2%;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+.title-sky-stage[data-stage-art="dusk"] .sky-bird,
+.title-sky[data-hydrated="true"][data-art="dusk"] .title-sky-stage:not([data-stage-art]) .sky-bird,
+html[data-initial-art="dusk"] .title-sky:not([data-hydrated="true"]) .sky-bird {
+  left: 61.125%;
+  top: 29.6%;
+  width: 15.375%;
+  height: 10.2%;
+}
+.sky-bird[data-bird="doel"],
+html[data-initial-bird="doel"] .title-sky:not([data-hydrated="true"]) .sky-bird { --bird-dawn: url("/title/bird-sky-dawn-doel.png"); --bird-dusk: url("/title/bird-sky-dusk-doel.png"); --bird-scale: .88; }
+.sky-bird[data-bird="shalik"],
+html[data-initial-bird="shalik"] .title-sky:not([data-hydrated="true"]) .sky-bird { --bird-dawn: url("/title/bird-sky-dawn-shalik.png"); --bird-dusk: url("/title/bird-sky-dusk-shalik.png"); --bird-scale: .93; }
+.sky-bird[data-bird="chil"],
+html[data-initial-bird="chil"] .title-sky:not([data-hydrated="true"]) .sky-bird { --bird-dawn: url("/title/bird-sky-dawn-chil.png"); --bird-dusk: url("/title/bird-sky-dusk-chil.png"); --bird-scale: 1.08; }
+.sky-bird[data-bird="tiya"],
+html[data-initial-bird="tiya"] .title-sky:not([data-hydrated="true"]) .sky-bird { --bird-dawn: url("/title/bird-sky-dawn-tiya.png"); --bird-dusk: url("/title/bird-sky-dusk-tiya.png"); --bird-scale: .91; }
+.sky-bird[data-bird="machhranga"],
+html[data-initial-bird="machhranga"] .title-sky:not([data-hydrated="true"]) .sky-bird { --bird-dawn: url("/title/bird-sky-dawn-machhranga.png"); --bird-dusk: url("/title/bird-sky-dusk-machhranga.png"); --bird-scale: .9; }
+
+/* Two nested thermal layers with incommensurate periods trace a gentle,
+   non-repeating figure-eight across the clouds with turn-coupled bank roll. */
+.sky-bird-air {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform-origin: 51% 50%;
+  animation: sky-bird-soar-x 11.6s ease-in-out infinite;
+  will-change: transform;
+}
+.sky-bird-soar-y {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform-origin: 51% 50%;
+  animation: sky-bird-soar-y 7.8s ease-in-out infinite;
+  will-change: transform;
+}
+.sky-bird[data-bird="chil"] .sky-bird-air { animation-duration: 15.2s; }
+.sky-bird[data-bird="chil"] .sky-bird-soar-y { animation-duration: 10.4s; }
+.sky-bird[data-bird="doel"] .sky-bird-air { animation-duration: 9.8s; }
+.sky-bird[data-bird="doel"] .sky-bird-soar-y { animation-duration: 6.4s; }
+.sky-bird[data-bird="tiya"] .sky-bird-air { animation-duration: 9.2s; }
+.sky-bird[data-bird="tiya"] .sky-bird-soar-y { animation-duration: 6.1s; }
+@keyframes sky-bird-soar-x {
+  0%, 100% { transform: translate3d(-3.2%, -1.2%, 0) rotate(-1.9deg); }
+  50% { transform: translate3d(2.8%, 1.1%, 0) rotate(1.7deg); }
+}
+@keyframes sky-bird-soar-y {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(-1.2%, -3.8%, 0); }
+}
+
+/* Three feathered layers share the painted sprite: left and right wings hinge
+   cleanly from their own shoulder sockets while the head, bill, torso and tail
+   remain completely crisp and un-squashed. */
+.sky-bird-wing {
+  --flap: 0;
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  scale: var(--bird-scale);
+  animation: bird-cruise-crow 9.2s ease-in-out infinite;
+}
+.sky-bird-part {
+  position: absolute;
+  inset: 0;
+  display: block;
+  background: var(--bird-dawn) center / contain no-repeat;
+  will-change: transform;
+}
+.title-sky-stage[data-stage-art="dusk"] .sky-bird-part,
+.title-sky[data-hydrated="true"][data-art="dusk"] .title-sky-stage:not([data-stage-art]) .sky-bird-part,
+html[data-initial-art="dusk"] .title-sky:not([data-hydrated="true"]) .sky-bird-part {
+  background-image: var(--bird-dusk);
+}
+.sky-bird-wing-l {
+  -webkit-mask: var(--mask-wing-l) center / 100% 100% no-repeat;
+  mask: var(--mask-wing-l) center / 100% 100% no-repeat;
+  transform-origin: 44.5% 53.5%;
+  transform: translate3d(0, calc(var(--flap) * -.7%), 0) rotate(calc(var(--flap) * -7deg));
+}
+.sky-bird-wing-r {
+  -webkit-mask: var(--mask-wing-r) center / 100% 100% no-repeat;
+  mask: var(--mask-wing-r) center / 100% 100% no-repeat;
+  transform-origin: 57.5% 45.5%;
+  transform: translate3d(0, calc(var(--flap) * -.7%), 0) rotate(calc(var(--flap) * 6.5deg));
+}
+.sky-bird-body {
+  -webkit-mask: var(--mask-body) center / 100% 100% no-repeat;
+  mask: var(--mask-body) center / 100% 100% no-repeat;
+  transform-origin: 51% 52%;
+  transform: translate3d(0, calc(var(--flap) * -1.3%), 0);
+}
+
+/* Opening shot: gated on `data-ready` so none of the settle runs behind an
+   unrevealed stage, then easing gently onto its thermal lane. */
+.sky-bird.initial { opacity: 0; }
+.title-sky[data-ready="true"] .sky-bird.initial,
+html:not([data-js="1"]) .sky-bird.initial { animation: sky-bird-initial 2.7s cubic-bezier(.22, .61, .36, 1) both; }
+@keyframes sky-bird-initial {
+  0% { opacity: 0; transform: translate3d(13%, 17%, 0) scale(1.05) rotate(2.2deg); }
+  26% { opacity: 1; }
+  100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
+}
+.sky-bird.settled { transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
+.sky-bird.leaving { pointer-events: none; }
+
+/* Intermittent cruise wingbeats while soaring on the welcome screen, derived
+   from each species' real rhythm: occasional strokes between long glides. */
+.sky-bird[data-bird="doel"] .sky-bird-wing { animation-name: bird-cruise-doel; animation-duration: 7.2s; }
+.sky-bird[data-bird="shalik"] .sky-bird-wing { animation-name: bird-cruise-shalik; animation-duration: 6.8s; }
+.sky-bird[data-bird="chil"] .sky-bird-wing { animation-name: bird-cruise-chil; animation-duration: 13s; }
+.sky-bird[data-bird="tiya"] .sky-bird-wing { animation-name: bird-cruise-tiya; animation-duration: 5.8s; }
+.sky-bird[data-bird="machhranga"] .sky-bird-wing { animation-name: bird-cruise-machhranga; animation-duration: 7.6s; }
+@keyframes bird-cruise-crow {
+  0%, 66%, 100% { --flap: 0; }
+  73% { --flap: 1; }
+  79% { --flap: -.48; }
+  85% { --flap: .88; }
+  92% { --flap: -.32; }
+}
+@keyframes bird-cruise-doel {
+  0%, 58%, 100% { --flap: 0; }
+  63% { --flap: 1.05; }
+  67% { --flap: -.5; }
+  72% { --flap: .95; }
+  77% { --flap: -.35; }
+}
+@keyframes bird-cruise-shalik {
+  0%, 54%, 100% { --flap: 0; }
+  60% { --flap: .92; }
+  65% { --flap: -.45; }
+  71% { --flap: .92; }
+  76% { --flap: -.45; }
+  82% { --flap: .78; }
+  88% { --flap: -.25; }
+}
+@keyframes bird-cruise-chil {
+  0%, 100% { --flap: 0; }
+  45% { --flap: -.22; }
+  78% { --flap: .18; }
+}
+@keyframes bird-cruise-tiya {
+  0%, 48%, 100% { --flap: 0; }
+  53% { --flap: .85; }
+  57% { --flap: -.45; }
+  62% { --flap: .85; }
+  66% { --flap: -.45; }
+  71% { --flap: .75; }
+  76% { --flap: -.3; }
+}
+@keyframes bird-cruise-machhranga {
+  0%, 62%, 100% { --flap: 0; }
+  67% { --flap: 1; }
+  71% { --flap: -.52; }
+  76% { --flap: .95; }
+  81% { --flap: -.38; }
+}
+
+/* Deliberate bird switches glide nose-first on one unbroken C-infinity cubic-bezier
+   segment (opacity fades in early without splitting the transform interval so
+   velocity never steps or stalls), while interrupted entrances keep their wing
+   animation running seamlessly through departure. */
+/* 1. House crow: steady rooftop climb with three measured shoulder strokes. */
+.sky-bird.entering[data-bird="crow"] { animation: bird-enter-crow 2.05s cubic-bezier(.16, .84, .24, 1) both; }
+.sky-bird:is(.entering, .leaving[data-entered="true"])[data-bird="crow"] .sky-bird-wing { animation: bird-flap-crow 2.05s ease-in-out, bird-cruise-crow 9.2s ease-in-out 2.05s infinite; }
 @keyframes bird-enter-crow {
-  0% { opacity: 0; transform: translate3d(165%, 275%, 0) scale(1.95) rotate(-10deg); }
-  16% { opacity: 1; }
-  52% { transform: translate3d(52%, 78%, 0) scale(1.32) rotate(7deg); }
-  82% { transform: translate3d(-8%, 8%, 0) scale(1.04) rotate(-4deg); }
+  0% { opacity: 0; transform: translate3d(76%, 108%, 0) scale(1.25) rotate(7.5deg); }
+  18% { opacity: 1; }
   100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
 }
 @keyframes bird-flap-crow {
-  0%, 100% { transform: scaleY(1); }
-  14% { transform: scaleY(.72) translateY(3%); }
-  28% { transform: scaleY(1.07) translateY(-2%); }
-  44% { transform: scaleY(.75) translateY(2.5%); }
-  58% { transform: scaleY(1.05) translateY(-1.5%); }
-  74% { transform: scaleY(.84) translateY(1.5%); }
-  88% { transform: scaleY(1.02); }
+  0%, 100% { --flap: 0; }
+  12% { --flap: 1.05; }
+  24% { --flap: -.52; }
+  38% { --flap: .98; }
+  50% { --flap: -.46; }
+  64% { --flap: .76; }
+  78% { --flap: -.26; }
 }
-/* 2. Magpie-robin: classic passerine flap-and-bound undulating wave arcs. */
-.sky-bird:is(.entering, .initial)[data-bird="doel"] { animation: bird-enter-doel 1.48s cubic-bezier(.2, .8, .2, 1) both; }
-.sky-bird:is(.entering, .initial)[data-bird="doel"] .sky-bird-wing { animation: bird-flap-doel 1.48s ease-in-out, sky-bird-soar 4.8s ease-in-out 1.48s infinite; }
+/* 2. Magpie-robin: buoyant passerine bound-and-glide rising smoothly forward. */
+.sky-bird.entering[data-bird="doel"] { animation: bird-enter-doel 1.92s cubic-bezier(.18, .84, .24, 1) both; }
+.sky-bird:is(.entering, .leaving[data-entered="true"])[data-bird="doel"] .sky-bird-wing { animation: bird-flap-doel 1.92s ease-in-out, bird-cruise-doel 7.2s ease-in-out 1.92s infinite; }
 @keyframes bird-enter-doel {
-  0% { opacity: 0; transform: translate3d(205%, 135%, 0) scale(1.55) rotate(14deg); }
-  14% { opacity: 1; }
-  32% { transform: translate3d(132%, 22%, 0) scale(1.34) rotate(18deg); }
-  54% { transform: translate3d(74%, 78%, 0) scale(1.2) rotate(-12deg); }
-  78% { transform: translate3d(20%, -18%, 0) scale(1.07) rotate(12deg); }
+  0% { opacity: 0; transform: translate3d(84%, 94%, 0) scale(1.18) rotate(11deg); }
+  18% { opacity: 1; }
   100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
 }
 @keyframes bird-flap-doel {
-  0%, 100% { transform: scale(1, 1); }
-  10%, 24% { transform: scale(1, .68); }
-  17%, 30% { transform: scale(1, 1.08); }
-  40%, 50% { transform: scale(.88, .8); }
-  62%, 74% { transform: scale(1, .72); }
-  68%, 82% { transform: scale(1, 1.06); }
+  0%, 34%, 46%, 100% { --flap: 0; }
+  9% { --flap: 1.05; }
+  17% { --flap: -.52; }
+  25% { --flap: .98; }
+  54% { --flap: .92; }
+  63% { --flap: -.44; }
+  72% { --flap: .8; }
+  82% { --flap: -.24; }
 }
-/* 3. Common myna: bold upward street-mist burst with an energetic S-bank. */
-.sky-bird:is(.entering, .initial)[data-bird="shalik"] { animation: bird-enter-shalik 1.24s cubic-bezier(.18, .86, .22, 1) both; }
-.sky-bird:is(.entering, .initial)[data-bird="shalik"] .sky-bird-wing { animation: bird-flap-shalik 1.24s linear, sky-bird-soar 5s ease-in-out 1.24s infinite; }
+/* 3. Common myna: purposeful street-mist climb with brisk, compact strokes. */
+.sky-bird.entering[data-bird="shalik"] { animation: bird-enter-shalik 1.78s cubic-bezier(.17, .85, .24, 1) both; }
+.sky-bird:is(.entering, .leaving[data-entered="true"])[data-bird="shalik"] .sky-bird-wing { animation: bird-flap-shalik 1.78s ease-in-out, bird-cruise-shalik 6.8s ease-in-out 1.78s infinite; }
 @keyframes bird-enter-shalik {
-  0% { opacity: 0; transform: translate3d(75%, 320%, 0) scale(2.15) rotate(16deg); }
-  15% { opacity: 1; }
-  44% { transform: translate3d(62%, 118%, 0) scale(1.48) rotate(22deg); }
-  76% { transform: translate3d(-22%, 24%, 0) scale(1.1) rotate(-15deg); }
+  0% { opacity: 0; transform: translate3d(68%, 112%, 0) scale(1.22) rotate(8.5deg); }
+  18% { opacity: 1; }
   100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
 }
 @keyframes bird-flap-shalik {
-  0%, 100% { transform: scaleY(1); }
-  10%, 30%, 50%, 70% { transform: scaleY(.7); }
-  20%, 40%, 60%, 82% { transform: scaleY(1.07); }
+  0%, 100% { --flap: 0; }
+  10% { --flap: 1; }
+  20% { --flap: -.48; }
+  31% { --flap: .96; }
+  42% { --flap: -.46; }
+  54% { --flap: .86; }
+  65% { --flap: -.36; }
+  77% { --flap: .62; }
+  88% { --flap: -.18; }
 }
-/* 4. Black kite: wide high-altitude thermal circle on motionless outstretched wings. */
-.sky-bird:is(.entering, .initial)[data-bird="chil"] { animation: bird-enter-chil 1.85s cubic-bezier(.22, .74, .18, 1) both; }
-.sky-bird:is(.entering, .initial)[data-bird="chil"] .sky-bird-wing { animation: bird-flap-chil 1.85s ease-in-out, sky-bird-soar 6.8s ease-in-out 1.85s infinite; }
+/* 4. Black kite: wide effortless thermal sweep on motionless outstretched wings. */
+.sky-bird.entering[data-bird="chil"] { animation: bird-enter-chil 2.6s cubic-bezier(.18, .8, .22, 1) both; }
+.sky-bird:is(.entering, .leaving[data-entered="true"])[data-bird="chil"] .sky-bird-wing { animation: bird-flap-chil 2.6s ease-in-out, bird-cruise-chil 13s ease-in-out 2.6s infinite; }
 @keyframes bird-enter-chil {
-  0% { opacity: 0; transform: translate3d(175%, -155%, 0) scale(.68) rotate(-28deg); }
-  18% { opacity: 1; }
-  48% { transform: translate3d(58%, 74%, 0) scale(1.22) rotate(-12deg); }
-  78% { transform: translate3d(-24%, 26%, 0) scale(1.06) rotate(9deg); }
+  0% { opacity: 0; transform: translate3d(102%, 72%, 0) scale(1.24) rotate(12.5deg); }
+  20% { opacity: 1; }
   100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
 }
 @keyframes bird-flap-chil {
-  0%, 100% { transform: scale(1, 1); }
-  38% { transform: scale(.93, .97) skewX(-3deg); }
-  74% { transform: scale(1.02, 1.01) skewX(2deg); }
+  0%, 100% { --flap: 0; }
+  32% { --flap: -.24; }
+  68% { --flap: .2; }
 }
-/* 5. Rose-ringed parakeet: fast emerald arrow streak from far right + tight whip-turn. */
-.sky-bird:is(.entering, .initial)[data-bird="tiya"] { animation: bird-enter-tiya 1.04s cubic-bezier(.14, .9, .22, 1) both; }
-.sky-bird:is(.entering, .initial)[data-bird="tiya"] .sky-bird-wing { animation: bird-flap-tiya 1.04s linear, sky-bird-soar 4.4s ease-in-out 1.04s infinite; }
+/* 5. Rose-ringed parakeet: swift emerald arrow with crisp low-amplitude beats. */
+.sky-bird.entering[data-bird="tiya"] { animation: bird-enter-tiya 1.54s cubic-bezier(.15, .86, .24, 1) both; }
+.sky-bird:is(.entering, .leaving[data-entered="true"])[data-bird="tiya"] .sky-bird-wing { animation: bird-flap-tiya 1.54s ease-in-out, bird-cruise-tiya 5.8s ease-in-out 1.54s infinite; }
 @keyframes bird-enter-tiya {
-  0% { opacity: 0; transform: translate3d(235%, 58%, 0) scale(1.5) rotate(9deg); }
-  12% { opacity: 1; }
-  66% { transform: translate3d(-28%, -22%, 0) scale(.94) rotate(-20deg); }
-  86% { transform: translate3d(-4%, -3%, 0) scale(.99) rotate(5deg); }
+  0% { opacity: 0; transform: translate3d(106%, 78%, 0) scale(1.18) rotate(6.5deg); }
+  16% { opacity: 1; }
   100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
 }
 @keyframes bird-flap-tiya {
-  0%, 100% { transform: scaleY(1); }
-  8%, 22%, 36%, 50%, 64% { transform: scaleY(.68); }
-  15%, 29%, 43%, 57%, 72% { transform: scaleY(1.08); }
+  0%, 100% { --flap: 0; }
+  8% { --flap: .9; }
+  16% { --flap: -.46; }
+  25% { --flap: .9; }
+  34% { --flap: -.46; }
+  43% { --flap: .84; }
+  52% { --flap: -.4; }
+  62% { --flap: .72; }
+  72% { --flap: -.3; }
+  83% { --flap: .46; }
 }
-/* 6. White-throated kingfisher: steep river-hunter stoop followed by a sharp J-curve hover pull-up. */
-.sky-bird:is(.entering, .initial)[data-bird="machhranga"] { animation: bird-enter-machhranga 1.42s cubic-bezier(.18, .82, .2, 1) both; }
-.sky-bird:is(.entering, .initial)[data-bird="machhranga"] .sky-bird-wing { animation: bird-flap-machhranga 1.42s ease-in-out, sky-bird-soar 5.2s ease-in-out 1.42s infinite; }
+/* 6. White-throated kingfisher: direct river-skimming rise into a poised hover-settle. */
+.sky-bird.entering[data-bird="machhranga"] { animation: bird-enter-machhranga 1.76s cubic-bezier(.16, .84, .24, 1) both; }
+.sky-bird:is(.entering, .leaving[data-entered="true"])[data-bird="machhranga"] .sky-bird-wing { animation: bird-flap-machhranga 1.76s ease-in-out, bird-cruise-machhranga 7.6s ease-in-out 1.76s infinite; }
 @keyframes bird-enter-machhranga {
-  0% { opacity: 0; transform: translate3d(145%, -245%, 0) scale(.82) rotate(-42deg); }
-  14% { opacity: 1; }
-  50% { transform: translate3d(34%, 98%, 0) scale(1.32) rotate(-8deg); }
-  74% { transform: translate3d(-12%, 16%, 0) scale(1.06) rotate(16deg); }
+  0% { opacity: 0; transform: translate3d(86%, 98%, 0) scale(1.2) rotate(9.5deg); }
+  18% { opacity: 1; }
   100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
 }
 @keyframes bird-flap-machhranga {
-  0% { transform: scale(.86, .82); }
-  44% { transform: scale(.88, .84); }
-  54%, 68%, 80% { transform: scale(1.02, .68); }
-  61%, 74%, 88% { transform: scale(1, 1.08); }
-  100% { transform: scale(1, 1); }
+  0%, 100% { --flap: 0; }
+  9% { --flap: .98; }
+  18% { --flap: -.48; }
+  27% { --flap: .95; }
+  36% { --flap: -.44; }
+  46% { --flap: .84; }
+  58% { --flap: -.2; }
+  70% { --flap: .74; }
+  82% { --flap: -.26; }
 }
 @keyframes title-drift { from { transform: scale(1.02) translate(0, 0); } to { transform: scale(1.09) translate(-2.2%, -1.2%); } }
 .title-shade { position: absolute; inset: 0; z-index: -1; pointer-events: none; background: linear-gradient(180deg, rgba(20,12,8,.28), transparent 22%, transparent 58%, rgba(20,12,8,.55)); }
@@ -504,10 +712,38 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
   .menu-bird .menu-list { position: fixed; top: auto; left: 12px; right: 12px; bottom: calc(max(14px, env(safe-area-inset-bottom)) + 262px); width: auto; max-height: none; grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 168px; -webkit-overflow-scrolling: touch; transform-origin: 50% 100%; }
 }
 @media (max-width: 700px) and (orientation: portrait) {
-  .title-sky[data-art="dawn"] .title-sky-stage { width: max(100cqw, 46.1538cqh); height: max(100cqh, 216.6667cqw); background-image: url("/title/sky-dawn-phone-clean.jpg"), url("/title/sky-dawn-phone.jpg"); }
-  .title-sky[data-art="dawn"] .sky-bird { left: 41.2%; top: 17.6%; width: 15.7%; height: 3.55%; }
-  /* The dusk art is landscape; slide it so the bird, right of centre, stays on screen. */
-  .title-sky[data-art="dusk"] .title-sky-stage { left: 73%; transform: translate(-73%, -50%); }
+  .title-sky-stage[data-stage-art="dawn"],
+  .title-sky[data-hydrated="true"][data-art="dawn"] .title-sky-stage:not([data-stage-art]),
+  html:not([data-initial-art="dusk"]) .title-sky:not([data-hydrated="true"]) .title-sky-stage {
+    width: max(100cqw, 46.1538cqh);
+    height: max(100cqh, 216.6667cqw);
+    background-image: url("/title/sky-dawn-phone-clean.jpg");
+  }
+  .title-sky-stage[data-stage-art="dawn"] .sky-bird,
+  .title-sky[data-hydrated="true"][data-art="dawn"] .title-sky-stage:not([data-stage-art]) .sky-bird,
+  html:not([data-initial-art="dusk"]) .title-sky:not([data-hydrated="true"]) .sky-bird {
+    left: 41.2%;
+    top: 17.6%;
+    width: 15.7%;
+    height: 3.55%;
+  }
+  /* The dusk art is landscape; slide it to the violet cloud gap and match the
+     portrait bird's upper-sky height and ~88 px wingspan so switching arts on a
+     phone keeps one cohesive composition clear of the menu. */
+  .title-sky-stage[data-stage-art="dusk"],
+  .title-sky[data-hydrated="true"][data-art="dusk"] .title-sky-stage:not([data-stage-art]),
+  html[data-initial-art="dusk"] .title-sky:not([data-hydrated="true"]) .title-sky-stage {
+    left: 73%;
+    transform: translate(-73%, -50%);
+  }
+  .title-sky-stage[data-stage-art="dusk"] .sky-bird,
+  .title-sky[data-hydrated="true"][data-art="dusk"] .title-sky-stage:not([data-stage-art]) .sky-bird,
+  html[data-initial-art="dusk"] .title-sky:not([data-hydrated="true"]) .sky-bird {
+    left: 65.5%;
+    top: 18.2%;
+    width: 6.4%;
+    height: 4.25%;
+  }
 }
 /* Short screens: keep the bar and its lists clear of the title. */
 @media (max-height: 640px) {
@@ -525,8 +761,8 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .title-sky, .title-any, .eq i, .perch-prompt[data-state="commit"], .title-live i, .sky-bird, .sky-bird-wing { animation: none !important; }
+  .title-sky, .title-any, .eq i, .perch-prompt[data-state="commit"], .title-live i, .sky-bird, .sky-bird-air, .sky-bird-soar-y, .sky-bird-wing, .title-screen.returning, .title-sky-stage.leaving-art { animation: none !important; }
   .title-sky { transform: scale(1.03); }
-  .sky-bird.leaving { display: none; }
+  .title-sky-stage, .sky-bird.initial { opacity: 1 !important; transition: none; }
   .flight-dynamics, .bird-card, .bird-card-art { transition: none; }
 }
