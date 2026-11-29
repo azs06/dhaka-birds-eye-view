@@ -243,6 +243,32 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
 .touch-land { background: var(--brick); box-shadow: 0 2px 0 var(--brick-2); color: var(--chalk); font-size: 13px; }
 .touch-flap { width: 100%; min-height: 72px; background: var(--paper); box-shadow: 0 3px 0 #cfc5ae; color: var(--kohl); font-size: 20px; }
 
+/* ================= boot loader: the rule under the title is the progress bar =================
+   Server-rendered inside the title hero, in the slot the "press any key" prompt
+   takes over, so the welcome screen is complete from first paint and nothing
+   jumps when loading ends. */
+/* min-height holds the loader's height after it leaves, so the title never drops. */
+.title-slot { display: grid; justify-items: center; min-height: 34px; margin-top: 34px; }
+.title-slot > * { grid-area: 1 / 1; }
+/* The prompt waits out the loader's fade, then eases in and starts breathing. */
+.title-slot .title-any { margin-top: 0; align-self: start; animation: title-any-in .5s .44s both, breathe 2.6s .94s ease-in-out infinite; }
+@keyframes title-any-in { from { opacity: 0; } to { opacity: 1; } }
+.title-slot[data-booting] .title-any { opacity: 0; pointer-events: none; animation: none; }
+.boot-loader { width: min(340px, 78vw); display: grid; gap: 11px; opacity: 1; transition: opacity .48s cubic-bezier(.22, .61, .36, 1); }
+.boot-loader.leaving { opacity: 0; pointer-events: none; }
+html:not([data-js="1"]) .boot-loader { display: none; }
+html:not([data-js="1"]) .title-slot[data-booting] .title-any { opacity: 1; }
+.boot-progress-track { position: relative; width: 100%; height: 1px; background: rgba(251,245,232,.28); }
+.boot-progress-fill { position: absolute; left: 0; right: 0; top: -.5px; height: 2px; background: var(--chalk); box-shadow: 0 0 10px rgba(251,245,232,.6); transform-origin: 0 50%; transition: transform .34s var(--ease); }
+.boot-loader:not([data-hydrated="true"]) .boot-progress-fill { animation: boot-indeterminate 1.8s ease-in-out infinite; }
+@keyframes boot-indeterminate {
+  0%, 100% { transform: scaleX(.14); }
+  50% { transform: scaleX(.32); }
+}
+.boot-loader-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-family: var(--font-mono), ui-monospace, monospace; font-size: 13px; font-weight: 500; color: var(--soft); text-shadow: 0 1px 6px rgba(20,10,6,.5); }
+.flight-shell[lang="bn"] .boot-loader-meta { font-size: 14px; }
+.boot-loader-meta .num { color: var(--chalk); font-weight: 600; }
+
 /* ================= title: two beats, like a flight-sim opening =================
    Beat one is the sky alone, drifting, with the name and "press any key".
    Beat two raises a slim bar of tiles from the bottom edge; the upper two
@@ -614,8 +640,9 @@ html:not([data-js="1"]) .sky-bird.initial { animation: sky-bird-initial 2.7s cub
 .beat-menu .menu-bar { pointer-events: auto; }
 .menu-w { position: relative; }
 .menu-w.menu-bird { position: static; }
-.menu-tile { position: relative; width: 100%; height: 124px; display: flex; flex-direction: column; justify-content: space-between; padding: 16px 18px; border-radius: 14px; background: var(--glass); -webkit-backdrop-filter: blur(16px) saturate(1.15); backdrop-filter: blur(16px) saturate(1.15); box-shadow: inset 0 0 0 1px var(--line); color: var(--paper); transition: background .15s, transform .15s; }
-.menu-tile:hover { background: var(--glass-solid); transform: translateY(-2px); }
+.menu-tile { position: relative; width: 100%; height: 124px; display: flex; flex-direction: column; justify-content: space-between; padding: 16px 18px; border-radius: 14px; background: var(--glass); -webkit-backdrop-filter: blur(16px) saturate(1.15); backdrop-filter: blur(16px) saturate(1.15); box-shadow: inset 0 0 0 1px var(--line); color: var(--paper); transition: background .15s, transform .15s, box-shadow .15s; }
+.menu-tile:hover, .menu-tile:focus-visible { background: var(--glass-solid); transform: translateY(-2px); }
+.menu-tile:focus-visible { outline: 2px solid var(--mist); outline-offset: 2px; box-shadow: inset 0 0 0 1px rgba(169,211,203,.55), 0 10px 26px rgba(20,10,6,.32); }
 .tile-k { color: var(--soft); font-size: 12.5px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
 .flight-shell[lang="bn"] .tile-k { font-size: 14px; }
 .tile-v { display: flex; align-items: center; gap: 10px; font-size: 21px; font-weight: 700; letter-spacing: -.3px; }
@@ -625,7 +652,8 @@ html:not([data-js="1"]) .sky-bird.initial { animation: sky-bird-initial 2.7s cub
 .menu-tile .hud-chev { position: absolute; top: 18px; right: 16px; }
 .menu-w.open .hud-chev { transform: rotate(180deg); }
 .menu-tile.go { background: var(--brick); box-shadow: 0 2px 0 var(--brick-2), 0 14px 30px rgba(70,20,10,.28); color: var(--chalk); }
-.menu-tile.go:hover { background: #c44f34; }
+.menu-tile.go:hover, .menu-tile.go:focus-visible { background: #c44f34; }
+.menu-tile.go:focus-visible { outline: 2px solid var(--chalk); outline-offset: 3px; box-shadow: 0 2px 0 var(--brick-2), 0 16px 32px rgba(70,20,10,.36); }
 .menu-tile.go .tile-k { color: rgba(251,245,232,.82); }
 .menu-tile.go .tile-v { font-size: 30px; letter-spacing: -.6px; }
 .menu-tile.go kbd { position: absolute; top: 14px; right: 14px; border-color: rgba(251,245,232,.6); }
@@ -634,7 +662,8 @@ html:not([data-js="1"]) .sky-bird.initial { animation: sky-bird-initial 2.7s cub
 .menu-sky .menu-list { left: auto; width: max(100%, 300px); }
 .menu-w.open .menu-list { opacity: 1; visibility: visible; transform: none; transition: opacity .16s, transform .22s var(--ease); }
 .menu-opt { width: 100%; min-height: 52px; display: grid; grid-template-columns: 12px 1fr auto; column-gap: 12px; align-items: center; padding: 6px 12px; border-radius: 10px; color: var(--paper); }
-.menu-opt:hover { background: rgba(246,240,225,.08); }
+.menu-opt:hover, .menu-opt:focus-visible { background: rgba(246,240,225,.11); }
+.menu-opt:focus-visible { outline: 2px solid var(--mist); outline-offset: -2px; }
 .menu-opt > i { grid-row: 1 / 3; width: 12px; height: 12px; border-radius: 50%; box-shadow: 0 0 0 1px rgba(127,127,127,.45); }
 .menu-opt.no-swatch { grid-template-columns: 0 1fr auto; column-gap: 0; }
 .menu-opt.no-swatch > i { display: none; }
@@ -642,18 +671,21 @@ html:not([data-js="1"]) .sky-bird.initial { animation: sky-bird-initial 2.7s cub
 .menu-opt small { grid-column: 2; grid-row: 2; color: var(--soft); font-size: 13.5px; line-height: 1.35; }
 .flight-shell[lang="bn"] .menu-opt small { font-size: 14px; }
 .menu-opt.selected { background: var(--paper); color: var(--kohl); }
+.menu-opt.selected:focus-visible { background: var(--paper); color: var(--kohl); outline: 2px solid var(--teal); outline-offset: -3px; }
 .menu-opt.selected small { color: #6a5d55; }
 .opt-check { grid-row: 1 / 3; grid-column: 3; width: 16px; height: 16px; margin-left: 10px; }
 
 /* Horizontal bird gallery: painted portrait cards across the take-off bar. */
 .tile-bird-glyph { width: 22px; height: 22px; flex: none; display: block; }
 .bird-card { display: flex; flex-direction: column; gap: 9px; padding: 7px 7px 11px; border-radius: 12px; background: rgba(246,240,225,.05); box-shadow: inset 0 0 0 1px rgba(246,240,225,.09); color: var(--chalk); scroll-snap-align: start; transition: background .16s, transform .18s var(--ease), box-shadow .16s; }
-.bird-card:hover { background: rgba(246,240,225,.1); transform: translateY(-2px); }
+.bird-card:hover, .bird-card:focus-visible { background: rgba(246,240,225,.12); transform: translateY(-2px); }
+.bird-card:focus-visible { outline: 2px solid var(--mist); outline-offset: 2px; }
 .bird-card.selected { background: var(--paper); color: var(--kohl); box-shadow: 0 8px 22px rgba(15,8,4,.32); }
+.bird-card.selected:focus-visible { background: var(--paper); color: var(--kohl); outline: 2px solid var(--mist); outline-offset: 2px; }
 .bird-card-media { position: relative; width: 100%; aspect-ratio: 480 / 340; overflow: hidden; border-radius: 8px; background: #352a27; box-shadow: inset 0 0 0 1px rgba(246,240,225,.14); }
 .bird-card.selected .bird-card-media { box-shadow: inset 0 0 0 1px rgba(42,35,32,.14); }
 .bird-card-art { display: block; width: 100%; height: 100%; background: center / cover no-repeat; transition: transform .32s var(--ease); }
-.bird-card:hover .bird-card-art { transform: scale(1.05); }
+.bird-card:hover .bird-card-art, .bird-card:focus-visible .bird-card-art { transform: scale(1.05); }
 .bird-card-check { position: absolute; top: 7px; right: 7px; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: var(--paper); color: var(--kohl); box-shadow: 0 2px 8px rgba(18,10,6,.36); }
 .bird-card-check .opt-check { width: 14px; height: 14px; margin: 0; }
 .bird-card-body { min-width: 0; display: flex; flex-direction: column; gap: 3px; padding: 0 4px; }
@@ -764,8 +796,8 @@ html:not([data-js="1"]) .sky-bird.initial { animation: sky-bird-initial 2.7s cub
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .title-sky, .title-any, .eq i, .perch-prompt[data-state="commit"], .title-live i, .sky-bird, .sky-bird-air, .sky-bird-soar-y, .sky-bird-wing, .title-screen.returning, .title-sky-stage.leaving-art { animation: none !important; }
+  .title-sky, .title-any, .eq i, .perch-prompt[data-state="commit"], .title-live i, .sky-bird, .sky-bird-air, .sky-bird-soar-y, .sky-bird-wing, .title-screen.returning, .title-sky-stage.leaving-art, .boot-progress-fill { animation: none !important; }
   .title-sky { transform: scale(1.03); }
   .title-sky-stage, .sky-bird.initial { opacity: 1 !important; transition: none; }
-  .flight-dynamics, .bird-card, .bird-card-art { transition: none; }
+  .flight-dynamics, .bird-card, .bird-card-art, .boot-loader, .boot-progress-fill { transition: none; }
 }
