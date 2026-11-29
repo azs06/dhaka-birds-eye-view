@@ -6,7 +6,7 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import { Sky } from "three/examples/jsm/objects/Sky.js";
-import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { mergeGeometries, mergeVertices } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { resolveBuildingCollision } from "./flight-collision.mjs";
 import {
   ELEVATED_ROAD_GROUND,
@@ -2476,6 +2476,14 @@ function createWeatherVfx(
     windX = Math.sin(windToward) * 7.5 * windScale;
     windZ = Math.cos(windToward) * 7.5 * windScale;
     dropletMaterial.uniforms.uSlant.value = clamp((windX + windZ) / 44, -0.34, 0.34);
+    // Trees lean the same way the rain slants. A calm day still breathes; a
+    // gusty one rolls visible gust fronts across the parks.
+    FOLIAGE_WIND_TARGET.set(
+      Math.sin(windToward),
+      Math.cos(windToward),
+      0.08 + clamp(weather.windSpeed / 28, 0, 1) * 0.24,
+      0.06 + clamp(weather.windGusts / 38, 0, 1) * 0.28 + (mode === "storm" ? 0.12 : 0),
+    );
     if (mode !== previousMode && (mode === "rain" || mode === "storm")) {
       lightningClock = mode === "storm" ? 20 + random() * 22 : 42 + random() * 36;
     }
@@ -2599,6 +2607,13 @@ function createWeatherVfx(
     // Windows come on through dusk and fade out at dawn. Overcast and rain
     // scatter the glow, so the city reads slightly brighter through cloud.
     NIGHT_WINDOW_GLOW.value = (1 - daylightStrength) * (1.15 + cloudAmount * 0.35);
+    // Leaf translucency needs a direct sun; cloud and rain flatten it.
+    FOLIAGE_SUN.value.set(
+      sunDirection.x,
+      sunDirection.y,
+      sunDirection.z,
+      daylightStrength * (1 - cloudAmount * 0.6) * (raining ? 0.5 : 1),
+    );
     NIGHT_WINDOW_TINT.value.setHex(mode === "fog" ? 0xffd2a4 : 0xffc074);
 
     const clouds = scene.userData.clouds as THREE.Group[] | undefined ?? [];
@@ -3163,6 +3178,198 @@ if ( bevNightGlow > 0.001 ) {
   return material;
 }
 
+// Living foliage. Every tree crown, bush and palm frond in the world is drawn
+// with a handful of shared materials, so wind and leaf shading are added in
+// their shaders: no extra draw calls, triangles, textures or per-frame matrix
+// uploads. The sway is applied after the world position is taken, so cached
+// shadows and shadow reception keep the rest pose; at well under a metre of
+// travel against ~3.5 m shadow texels the mismatch cannot be seen.
+//
+// FOLIAGE_WIND: xy is the unit downwind direction on the ground plane, z the
+// steady sway and w the extra gust sway, both in metres at a crown's tip.
+const FOLIAGE_WIND = { value: new THREE.Vector4(0, 1, 0, 0) };
+// What the live weather asks for; the frame loop eases FOLIAGE_WIND toward it.
+const FOLIAGE_WIND_TARGET = new THREE.Vector4(0, 1, 0.12, 0.1);
+const FOLIAGE_TIME = { value: 0 };
+// Sway and leaf detail fade out with distance from the bird so far canopy
+// does not shimmer in the isometric and high bird's-eye views.
+const FOLIAGE_FOCUS = { value: new THREE.Vector2(0, 0) };
+// xyz: unit direction toward the sun; w: direct-sun strength for leaf glow.
+const FOLIAGE_SUN = { value: new THREE.Vector4(0, 1, 0, 0) };
+// Phones drop the leaf-clump breakup and the fast cross-wind flutter.
+let foliageLite = false;
+
+/**
+ * The shared crown blob: an icosahedron with its seam-split vertices welded
+ * (240 → 42 at detail 1, 60 → 12 at detail 0, so instanced crowns run a
+ * fraction of the vertex work and shade smooth instead of faceted) and a fixed
+ * lumpy radial warp. Random instance rotations turn the one warped shape into
+ * varied, irregular crowns instead of identical eggs.
+ */
+function createFoliageCrownGeometry(detail: 0 | 1 = 1) {
+  const source = new THREE.IcosahedronGeometry(1, detail);
+  source.deleteAttribute("normal");
+  source.deleteAttribute("uv");
+  const geometry = mergeVertices(source);
+  source.dispose();
+  const position = geometry.getAttribute("position") as THREE.BufferAttribute;
+  const vertex = new THREE.Vector3();
+  for (let index = 0; index < position.count; index++) {
+    vertex.fromBufferAttribute(position, index).normalize();
+    // A deterministic function of direction, so welded vertices stay welded.
+    const lobes = Math.sin(vertex.x * 3.1 + 1.7) * Math.sin(vertex.y * 2.7 + 0.4) * Math.sin(vertex.z * 3.4 + 2.2);
+    const ripple = Math.sin(vertex.x * 7.3 + vertex.z * 5.9 + vertex.y * 4.1);
+    vertex.multiplyScalar(1 + lobes * 0.2 + ripple * 0.045);
+    position.setXYZ(index, vertex.x, vertex.y, vertex.z);
+  }
+  geometry.computeVertexNormals();
+  // Landmark crowns are merged with boxes that carry uvs; give the crown a
+  // matching (unused) attribute so the merged buckets line up.
+  geometry.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(position.count * 2), 2));
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * Wind sway and leaf shading for a foliage material. Instanced crowns sway
+ * about their own centre and bend more at the top; baked landmark crowns and
+ * fronds, which have no pivot, bend with height above the ground instead.
+ */
+function applyFoliageWind<T extends THREE.MeshStandardMaterial>(material: T): T {
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.bevFoliageWind = FOLIAGE_WIND;
+    shader.uniforms.bevFoliageTime = FOLIAGE_TIME;
+    shader.uniforms.bevFoliageFocus = FOLIAGE_FOCUS;
+    shader.uniforms.bevFoliageSun = FOLIAGE_SUN;
+    const liteDefine = foliageLite ? "#define BEV_FOLIAGE_LITE\n" : "";
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+${liteDefine}uniform vec4 bevFoliageWind;
+uniform float bevFoliageTime;
+uniform vec2 bevFoliageFocus;
+varying vec3 bevLeafPos;
+varying float bevCrownY;
+varying float bevGust;
+varying float bevNear;`,
+      )
+      .replace(
+        "#include <project_vertex>",
+        `vec4 mvPosition = vec4( transformed, 1.0 );
+#ifdef USE_INSTANCING
+  mvPosition = instanceMatrix * mvPosition;
+#endif
+vec3 bevWorld = ( modelMatrix * mvPosition ).xyz;
+#ifdef USE_INSTANCING
+  // The instance centre is the crown pivot; the crown's world-space half
+  // height grades the bend from a near-still base to a swaying top.
+  vec3 bevPivot = ( modelMatrix * vec4( instanceMatrix[3].xyz, 1.0 ) ).xyz;
+  mat3 bevBasis = mat3( modelMatrix ) * mat3( instanceMatrix );
+  float bevHalfH = max( length( vec3( bevBasis[0].y, bevBasis[1].y, bevBasis[2].y ) ), 0.3 );
+  bevCrownY = clamp( ( bevWorld.y - bevPivot.y ) / bevHalfH, -1.0, 1.0 );
+  // Small rooftop shrubs and bushes barely move; big park crowns move most.
+  float bevFlex = smoothstep( -0.9, 0.9, bevCrownY ) * clamp( bevHalfH * 0.32, 0.15, 1.0 );
+  vec2 bevAnchor = bevPivot.xz;
+  float bevSeed = sin( dot( bevAnchor, vec2( 0.37, 0.53 ) ) ) * 3.14;
+#else
+  // Baked meshes have no per-crown pivot: phase stays continuous in world
+  // space (never quantised, which would tear a crown) and bend grows with
+  // height, so crown tops move and anything near the ground stays put.
+  bevCrownY = normalize( mat3( modelMatrix ) * objectNormal ).y;
+  float bevFlex = smoothstep( 2.0, 10.0, bevWorld.y );
+  vec2 bevAnchor = bevWorld.xz;
+  float bevSeed = sin( dot( bevAnchor, vec2( 0.041, 0.057 ) ) ) * 3.14;
+#endif
+bevLeafPos = bevWorld;
+float bevFocusDist = length( bevWorld.xz - bevFoliageFocus );
+bevNear = 1.0 - smoothstep( 520.0, 1000.0, bevFocusDist );
+vec2 bevDir = bevFoliageWind.xy;
+vec2 bevSide = vec2( -bevDir.y, bevDir.x );
+float bevAlong = dot( bevAnchor, bevDir );
+float bevAcross = dot( bevAnchor, bevSide );
+// Gust fronts roughly 85 m apart roll downwind at about 6 m/s, broken into
+// patches by a slower cross-wind swell so they never read as parallel bands.
+float bevFront = 0.5 + 0.5 * sin( bevAlong * 0.074 - bevFoliageTime * 0.45 );
+float bevPatch = 0.55 + 0.45 * sin( bevAcross * 0.021 + bevAlong * 0.009 - bevFoliageTime * 0.13 );
+float bevGustRaw = bevFront * bevFront * bevPatch;
+float bevMotion = step( 0.001, bevFoliageWind.z + bevFoliageWind.w );
+bevGust = bevGustRaw * bevNear * bevMotion;
+float bevReach = bevFlex * bevNear;
+// Downwind lean: a slow bough sway at ~0.27 Hz plus the passing gust.
+float bevLean = bevFoliageWind.z * ( 0.45 + 0.55 * sin( bevFoliageTime * 1.7 + bevSeed ) )
+  + bevFoliageWind.w * bevGustRaw * ( 0.7 + 0.3 * sin( bevFoliageTime * 2.9 + bevSeed * 1.7 ) );
+vec3 bevOffset = vec3( bevDir.x, 0.0, bevDir.y ) * bevLean;
+#ifndef BEV_FOLIAGE_LITE
+  // Leaf flutter across the wind, phased by height so a crown ripples.
+  float bevFlutter = sin( bevFoliageTime * 5.3 + bevSeed * 2.1 + bevWorld.y * 0.9 )
+    * 0.2 * ( bevFoliageWind.z + bevFoliageWind.w * bevGustRaw );
+  bevOffset.xz += bevSide * bevFlutter;
+#endif
+// A leaning crown dips a little, rather than stretching sideways.
+bevOffset.y = -abs( bevLean ) * 0.12;
+bevOffset *= bevReach;
+mvPosition = modelViewMatrix * mvPosition;
+mvPosition.xyz += mat3( viewMatrix ) * bevOffset;
+gl_Position = projectionMatrix * mvPosition;`,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+${liteDefine}uniform vec4 bevFoliageSun;
+varying vec3 bevLeafPos;
+varying float bevCrownY;
+varying float bevGust;
+varying float bevNear;`,
+      )
+      .replace(
+        "#include <color_fragment>",
+        `#include <color_fragment>
+// Shaded underside, sunlit top: overlapping blobs separate into layers.
+float bevTop = smoothstep( -0.85, 0.75, bevCrownY );
+float bevShade = mix( 0.68, 1.08, bevTop );
+#ifndef BEV_FOLIAGE_LITE
+  // Leaf clumps: three gyroid octaves (boughs ~7 m, clumps ~3 m, sprays
+  // ~1.2 m) in rest-pose world space, so the pattern rides with the crown.
+  // Each octave fades by its screen footprint, so none of them sparkles.
+  vec3 bevP = bevLeafPos * 0.85;
+  vec3 bevQ = bevLeafPos * 2.1 + 1.7;
+  vec3 bevR = bevLeafPos * 5.2 + 3.1;
+  float bevClumpA = dot( sin( bevP ), cos( bevP.yzx ) ) * 0.4;
+  float bevClumpB = dot( sin( bevQ ), cos( bevQ.yzx ) ) * 0.4;
+  float bevClumpC = dot( sin( bevR ), cos( bevR.yzx ) ) * 0.4;
+  float bevFilterA = 1.0 - smoothstep( 0.35, 1.2, length( fwidth( bevP ) ) );
+  float bevFilterB = 1.0 - smoothstep( 0.35, 1.2, length( fwidth( bevQ ) ) );
+  float bevFilterC = 1.0 - smoothstep( 0.35, 1.2, length( fwidth( bevR ) ) );
+  // Clumps facing the sky catch more light than those turned down.
+  float bevLeaf = 0.15 * bevClumpA * bevFilterA + 0.17 * bevClumpB * bevFilterB + 0.13 * bevClumpC * bevFilterC;
+  bevShade *= 1.0 + bevLeaf * ( 0.75 + 0.5 * bevTop ) * bevNear;
+#endif
+// Leaves turn their paler undersides up as a gust passes, so the wind is
+// visible as a travelling sheen even from far above.
+bevShade *= 1.0 + 0.1 * bevGust;
+diffuseColor.rgb *= bevShade;`,
+      )
+      .replace(
+        "#include <lights_fragment_end>",
+        `#include <lights_fragment_end>
+// Cheap leaf translucency: a warm glow where you look toward the sun through
+// the canopy, plus a soft wrap on sun-facing tops. Off at night.
+vec3 bevNormalW = inverseTransformDirection( normal, viewMatrix );
+vec3 bevViewDir = normalize( bevLeafPos - cameraPosition );
+float bevSunDot = dot( bevNormalW, bevFoliageSun.xyz );
+float bevBack = pow( saturate( dot( bevViewDir, bevFoliageSun.xyz ) ), 4.0 ) * saturate( 0.6 - bevSunDot );
+float bevWrap = saturate( bevSunDot * 0.5 + 0.5 );
+float bevGlow = ( 0.24 * bevBack + 0.07 * bevWrap * bevWrap * bevTop ) * bevFoliageSun.w;
+reflectedLight.directDiffuse += diffuseColor.rgb * vec3( 1.15, 1.22, 0.62 ) * bevGlow;`,
+      );
+  };
+  // Patched and unpatched standard materials must not share a compiled program.
+  material.customProgramCacheKey = () => `bev-foliage-v1-${material.alphaHash ? 1 : 0}-${foliageLite ? 1 : 0}`;
+  return material;
+}
+
 // The elevated-road table projected into world metres, and the clearance index
 // over it. Both depend only on the table, so they are worked out once.
 let elevatedRoadLayoutCache: ElevatedRoadLayout[] | null = null;
@@ -3403,8 +3610,8 @@ function addImmediateCityMass(scene: THREE.Scene, roads: OsmMapData["roads"]) {
 
   // Immediate-load tree canopy layer (1 draw call, hidden on live reveal) so
   // Dhaka's parks and leafy avenues read green on frame 1 while OSM builds.
-  const canopyGeometry = new THREE.IcosahedronGeometry(1, 0);
-  const canopyMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 });
+  const canopyGeometry = createFoliageCrownGeometry(0);
+  const canopyMaterial = applyFoliageWind(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 }));
   const canopyPalette = [0x1f4027, 0x254a2b, 0x2d532e, 0x375c33].map((color) => new THREE.Color(color));
   const krishnachura = new THREE.Color(0xc84628);
   const canopyTransforms: THREE.Matrix4[] = [];
@@ -3537,7 +3744,7 @@ async function addProceduralDistrictTiles(
   const boxIndex = Array.from(unitBox.getIndex()?.array ?? []);
   unitBox.setIndex([...boxIndex.slice(0, 18), ...boxIndex.slice(24)]);
   unitBox.clearGroups();
-  const foliageGeometry = new THREE.IcosahedronGeometry(1, 1);
+  const foliageGeometry = createFoliageCrownGeometry();
   const trunkGeometry = new THREE.CylinderGeometry(0.5, 0.72, 1, 6);
   // One white, night-windowed material for every procedural building; the
   // colour comes per instance from the Dhaka masonry palette below.
@@ -3545,7 +3752,7 @@ async function addProceduralDistrictTiles(
   const landmarkColliders = (scene.userData.landmarkColliders as BuildingCollider[] | undefined) ?? [];
   const shadeColor = new THREE.Color();
   const trunkMaterial = new THREE.MeshStandardMaterial({ color: 0x5d4739, roughness: 1 });
-  const foliageMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86 });
+  const foliageMaterial = applyFoliageWind(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86 }));
   // Tropical Dhaka canopy palette: mango/banyan shade, mahogany, kadam, koroi,
   // roadside olive, plus flowering Krishnachura, Radhachura, Jarul, and rooftop plants.
   const foliagePalette = [0x1f4027, 0x254a2b, 0x2d532e, 0x375c33, 0x284830].map((color) => new THREE.Color(color));
@@ -5393,7 +5600,19 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
   // triangle edges of the dome's own mesh (Military Museum).
   const geodesicFrame = new THREE.MeshStandardMaterial({ color: 0xeef1f1, roughness: 0.5, metalness: 0.3, wireframe: true });
   const unitBox = new THREE.BoxGeometry(1, 1, 1);
-  const treeCrownGeo = new THREE.IcosahedronGeometry(1, 1);
+  const treeCrownGeo = createFoliageCrownGeometry();
+  // Canopy greens are shared with turf stripes, hedges, aircraft and a dome,
+  // so only crowns and palm fronds switch to a swaying twin, when baked.
+  const foliageTwins = new Map<THREE.Material, THREE.Material>();
+  const foliageTwin = (material: THREE.Material) => {
+    if (!(material instanceof THREE.MeshStandardMaterial)) return material;
+    let twin = foliageTwins.get(material);
+    if (!twin) {
+      twin = applyFoliageWind(material.clone());
+      foliageTwins.set(material, twin);
+    }
+    return twin;
+  };
 
   const addLandmarkTree = (
     parent: THREE.Object3D,
@@ -5919,6 +6138,7 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
       palm.add(holder);
       const leaf = addBox(holder, [0.9, 0.1, 3.8], [0, -0.55, 1.75], landmarkLightCanopy);
       leaf.rotation.x = 0.42;
+      leaf.userData.foliage = true;
     }
   };
 
@@ -5932,6 +6152,7 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     const relative = new THREE.Matrix4();
     group.traverse((object) => {
       if (!(object instanceof THREE.Mesh) || object instanceof THREE.InstancedMesh || Array.isArray(object.material)) return;
+      if (object.geometry === treeCrownGeo || object.userData.foliage) object.material = foliageTwin(object.material);
       const geometry = object.geometry.index ? object.geometry.toNonIndexed() : object.geometry.clone();
       for (const name of Object.keys(geometry.attributes)) {
         if (name !== "position" && name !== "normal" && name !== "uv") geometry.deleteAttribute(name);
@@ -14271,10 +14492,10 @@ function addCity(scene: THREE.Scene) {
   }
 
   const treeTrunk = new THREE.CylinderGeometry(1.1, 1.65, 7.5, 6);
-  const treeTop = new THREE.IcosahedronGeometry(1, 1);
+  const treeTop = createFoliageCrownGeometry();
   const trunkMaterial = new THREE.MeshStandardMaterial({ color: 0x5d4739, roughness: 1, alphaHash: true });
   const leafMaterials = [0x2d5a36, 0x3b6d3a, 0x4d7c3f, 0xc84628].map(
-    (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.86, alphaHash: true }),
+    (color) => applyFoliageWind(new THREE.MeshStandardMaterial({ color, roughness: 0.86, alphaHash: true })),
   );
   const trunkMatrices: THREE.Matrix4[] = [];
   const foliageMatrices: THREE.Matrix4[][] = [[], [], [], []];
@@ -14911,8 +15132,8 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
   }
   if (horizonTransforms.length > 0) {
     const horizonMesh = new THREE.InstancedMesh(
-      new THREE.IcosahedronGeometry(1, 0),
-      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 }),
+      createFoliageCrownGeometry(0),
+      applyFoliageWind(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 })),
       horizonTransforms.length,
     );
     horizonMesh.name = "OSM horizon Dhaka canopy";
@@ -15501,6 +15722,7 @@ export function BirdFlight() {
     reducedMotionQuery.addEventListener("change", onReducedMotionChange);
     const lowPowerDevice = window.matchMedia("(pointer: coarse)").matches
       && Math.min(window.innerWidth, window.innerHeight) < 820;
+    foliageLite = lowPowerDevice;
 
     const scene = new THREE.Scene();
     HORIZON_MASS_INNER_RADIUS.value = 0;
@@ -16163,6 +16385,12 @@ void main() {`,
     const updraftSamplesX = new Float64Array(5);
     const updraftSamplesZ = new Float64Array(5);
     let sceneTime = 0;
+    // Foliage sway eases toward the live weather. A change of wind bearing
+    // fades the sway out, turns it, and fades it back, because re-aiming the
+    // travelling gust fronts in place would whip every crown at once.
+    let foliageSwayFade = 0;
+    let foliageSteady = 0;
+    let foliageGust = 0;
     let speed = CRUISE_SPEED;
     let verticalSpeed = 0;
     let previousVerticalSpeed = 0;
@@ -16543,6 +16771,20 @@ void main() {`,
       }
       elapsedTime += dt;
       if (!pausedRef.current) sceneTime += dt;
+      {
+        const wind = FOLIAGE_WIND.value;
+        const turning = wind.x * FOLIAGE_WIND_TARGET.x + wind.y * FOLIAGE_WIND_TARGET.y < 0.995;
+        if (turning && foliageSwayFade < 0.02) wind.setX(FOLIAGE_WIND_TARGET.x).setY(FOLIAGE_WIND_TARGET.y);
+        const fadeGoal = reducedMotion || turning ? 0 : 1;
+        foliageSwayFade += clamp(fadeGoal - foliageSwayFade, -dt / 1.6, dt / 1.6);
+        const ease = 1 - Math.exp(-dt / 2.5);
+        foliageSteady += (FOLIAGE_WIND_TARGET.z - foliageSteady) * ease;
+        foliageGust += (FOLIAGE_WIND_TARGET.w - foliageGust) * ease;
+        wind.z = foliageSteady * foliageSwayFade;
+        wind.w = foliageGust * foliageSwayFade;
+        FOLIAGE_TIME.value = sceneTime;
+        FOLIAGE_FOCUS.value.set(crow.position.x, crow.position.z);
+      }
       const active = flyingRef.current && !pausedRef.current && !restingRef.current;
       if (!flyingRef.current || pausedRef.current) clearFlightControls();
       const keyTurn = (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0) - (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0);
