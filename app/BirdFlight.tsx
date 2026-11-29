@@ -52,19 +52,21 @@ import {
   type Strings,
 } from "./i18n";
 import { BIRDS, birdById, chooseBird, readBird, subscribeToBird, type Bird, type BirdId } from "./birds";
+import { CAMERA_MODES, cameraModeQueryValue, parseCameraModeParam, type CameraMode } from "./camera-mode";
 import { BirdGlyph, HudIcon, weatherIconName } from "./HudIcon";
 import soundClips from "./sound-clips.json";
 import { DHAKA_LANDMARK_FOOTPRINTS, type LandmarkFootprintPart } from "./dhaka-landmark-footprints";
 import { LANDMARK_MODULES, type LandmarkModuleKey } from "./landmarks";
 import type { LandmarkKit, LandmarkModule } from "./landmarks/kit";
 
-type CameraMode = "CHASE" | "BIRD'S EYE";
 // Discrete flight verbs, shared by the keyboard handler and the touch HUD so both
 // input methods drive one implementation instead of two that can drift apart.
 type FlightActions = {
   flap: () => void;
   togglePerch: () => void;
   toggleCamera: () => void;
+  selectCamera: (mode: CameraMode) => void;
+  rotateIsometric: (quarterTurns: number) => void;
   cycleInspection: () => void;
   releaseInspection: () => boolean;
   setHold: (code: string, held: boolean) => void;
@@ -298,7 +300,7 @@ type AirflowVfx = {
 };
 type WeatherVfx = {
   apply: (weather: WeatherSnapshot) => void;
-  update: (dt: number, anchor: THREE.Vector3, paused: boolean) => void;
+  update: (dt: number, anchor: THREE.Vector3, paused: boolean, isoSpan?: number) => void;
   /** Horizontal air movement in world units per second, for pushing the bird. */
   readWind: (target: THREE.Vector3) => THREE.Vector3;
   /** Local Dhaka hour to render the sky at, or null to follow the real clock. */
@@ -358,6 +360,10 @@ const BOOST_SPEED = 54;
 const DEFAULT_FLIGHT_ALTITUDE = 130;
 const MIN_FLIGHT_ALTITUDE = 10;
 const MAX_FLIGHT_ALTITUDE = 650;
+// True isometric elevation arctan(1 / sqrt(2)) ≈ 35.264°: sin = 1/sqrt(3), cos = sqrt(2/3).
+const ISO_PITCH_SIN = 1 / Math.sqrt(3);
+const ISO_PITCH_COS = Math.sqrt(2 / 3);
+const ISO_CAMERA_DISTANCE = 1_650;
 // The lowest puff bottom sits about 30 m below a cloud's origin at full
 // weather scale, so this keeps about 100 m between the clouds and the bird at
 // the ceiling, and about 84 m above a level chase camera there.
@@ -2359,7 +2365,7 @@ function createWeatherVfx(
       varying float vDepthFade;
       void main() {
         vec4 viewPosition = modelViewMatrix * vec4(position, 1.0);
-        float distanceToCamera = max(45.0, -viewPosition.z);
+        float distanceToCamera = projectionMatrix[2][3] == 0.0 ? 165.0 : max(45.0, -viewPosition.z);
         gl_PointSize = clamp(520.0 / distanceToCamera, 1.6, 7.5) * uPixelRatio;
         gl_Position = projectionMatrix * viewPosition;
         vDepthFade = 1.0 - smoothstep(150.0, 460.0, distanceToCamera);
@@ -2600,7 +2606,9 @@ function createWeatherVfx(
       ? Math.ceil(clouds.length * 0.45)
       : Math.round(clouds.length * clamp(cloudAmount * 1.12 + (raining ? 0.22 : 0), 0.14, 1));
     clouds.forEach((cloud, index) => {
-      cloud.visible = index < visibleClouds;
+      const weatherVisible = index < visibleClouds;
+      cloud.userData.weatherVisible = weatherVisible;
+      cloud.visible = weatherVisible;
       cloud.scale.setScalar(0.92 + cloudAmount * 0.32);
       cloud.userData.weatherSpeed = (0.28 + weather.windSpeed * 0.07) * (0.72 + (index % 4) * 0.12);
       // The frame loop multiplies this by the cloud's edge-of-field fade.
@@ -2624,12 +2632,15 @@ function createWeatherVfx(
       skyHourOverride = hour;
       apply(currentWeather);
     },
-    update(dt, anchor, paused) {
+    update(dt, anchor, paused, isoSpan = 0) {
       daylightRefreshClock -= dt;
       if (daylightRefreshClock <= 0) {
         daylightRefreshClock = 30;
         apply(currentWeather);
       }
+      const rainScale = isoSpan > 0 ? Math.max(1, (isoSpan * 1.9) / 300) : 1;
+      rain.scale.setScalar(rainScale);
+      droplets.scale.setScalar(rainScale);
       rain.position.copy(anchor);
       droplets.position.copy(anchor);
       stars.position.set(anchor.x, 0, anchor.z);
@@ -2972,6 +2983,7 @@ const NIGHT_WINDOW_GLOW = { value: 0 };
 const NIGHT_WINDOW_TINT = { value: new THREE.Color(0xffc074) };
 const HORIZON_MASS_INNER_RADIUS = { value: 0 };
 const HORIZON_MASS_ANCHOR = { value: new THREE.Vector2(0, 0) };
+const NIGHT_WINDOW_FOCUS = { value: new THREE.Vector2(0, 0) };
 
 /**
  * `dayFacade` also dresses generic city buildings for daylight: darker window
@@ -2994,6 +3006,7 @@ function applyNightWindows(
     shader.uniforms.bevNightGlow = NIGHT_WINDOW_GLOW;
     shader.uniforms.bevWindowTint = NIGHT_WINDOW_TINT;
     shader.uniforms.bevWindowDensity = densityUniform;
+    shader.uniforms.bevFocusXZ = NIGHT_WINDOW_FOCUS;
     if (innerClearUniform) {
       shader.uniforms.bevInnerClear = innerClearUniform;
       shader.uniforms.bevInnerAnchor = HORIZON_MASS_ANCHOR;
@@ -3053,6 +3066,7 @@ varying vec3 bevWorldNormal;
 uniform float bevNightGlow;
 uniform float bevWindowDensity;
 uniform vec3 bevWindowTint;
+uniform vec2 bevFocusXZ;
 #ifdef BEV_DAY_FACADE
 float bevGlass = 0.0;
 #endif`,
@@ -3138,7 +3152,7 @@ if ( bevNightGlow > 0.001 ) {
     float bevWarmth = 0.55 + 0.75 * fract( bevNoise * 17.13 );
     float bevMip = smoothstep( 0.28, 1.1, max( bevFw.x, bevFw.y ) );
     float bevWindow = mix( bevPane * bevLit * bevWarmth, 0.255 * bevWindowDensity, bevMip );
-    float bevHorizonFade = 1.0 - smoothstep( 2800.0, 8800.0, length( bevWorldPos.xz - cameraPosition.xz ) );
+    float bevHorizonFade = 1.0 - smoothstep( 2800.0, 8800.0, length( bevWorldPos.xz - bevFocusXZ ) );
     totalEmissiveRadiance += bevWindowTint * ( bevWindow * bevWall * bevStorey * bevNightGlow * bevHorizonFade );
   }
 }`,
@@ -14994,6 +15008,10 @@ function readSkyPresetFromUrl() {
   return SKY_PRESETS.some((preset) => preset.id === requested) ? requested as string : "live";
 }
 
+function readCameraModeFromUrl(): CameraMode {
+  return parseCameraModeParam(new URLSearchParams(window.location.search).get("cam"));
+}
+
 const PORTRAIT_PHONE_QUERY = "(max-width: 700px) and (orientation: portrait)";
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
@@ -15055,7 +15073,6 @@ function readOpeningTitleArt(): "dawn" | "dusk" {
 
 type SkyBirdPhase = "initial" | "settled" | "entering" | "leaving";
 type SkyBirdActor = { key: number; bird: BirdId; phase: SkyBirdPhase; entered?: boolean };
-
 const TOUCH_STICK_RADIUS = 52;
 const TOUCH_STICK_DEADZONE = 0.14;
 
@@ -15261,7 +15278,9 @@ export function BirdFlight() {
   const [paused, setPaused] = useState(false);
   const [resting, setResting] = useState(false);
   const [driftOn, setDriftOn] = useState(false);
-  const [cameraMode, setCameraMode] = useState<CameraMode>("CHASE");
+  const urlCameraMode = useSyncExternalStore(noopSubscribe, readCameraModeFromUrl, () => "CHASE" as CameraMode);
+  const [chosenCameraMode, setChosenCameraMode] = useState<CameraMode | null>(null);
+  const cameraMode = chosenCameraMode ?? urlCameraMode;
   const [inspecting, setInspecting] = useState(false);
   // The title opens on the sky alone; any key brings up the take-off menu.
   const [titleBeat, setTitleBeat] = useState<"title" | "menu">("title");
@@ -15351,6 +15370,10 @@ export function BirdFlight() {
     }, 1_850);
     return () => window.clearTimeout(timer);
   }, [birdId]);
+
+  useEffect(() => {
+    cameraModeRef.current = cameraMode;
+  }, [cameraMode]);
 
   const tuneRadio = useCallback((stationIndex: number) => {
     const nextIndex = (stationIndex + RADIO_STATIONS.length) % RADIO_STATIONS.length;
@@ -15486,6 +15509,17 @@ export function BirdFlight() {
     // A 2 m near plane quadruples 24-bit depth-buffer precision across the city
     // compared to 0.5 m while staying well clear of every camera mode.
     const camera = new THREE.PerspectiveCamera(58, mount.clientWidth / mount.clientHeight, 2, 8000);
+    // Parallel-projected isometric diorama lens, held beside the flight camera so
+    // CHASE and BIRD'S EYE stay untouched while ISOMETRIC swaps in cleanly.
+    const initialAspect = (mount.clientWidth || 1) / (mount.clientHeight || 1);
+    const orthoCamera = new THREE.OrthographicCamera(
+      -190 * initialAspect,
+      190 * initialAspect,
+      190,
+      -190,
+      20,
+      5_200,
+    );
     // Phones pay for MSAA and a 2048² shadow map in both fill rate and memory, and
     // they are exactly the devices that cannot afford either. Detect them once.
     const renderer = new THREE.WebGLRenderer({ antialias: !lowPowerDevice, powerPreference: "high-performance" });
@@ -15825,7 +15859,35 @@ void main() {`,
     const spawnAlt = clamp(Number(spawnParams.get("alt")) || DEFAULT_FLIGHT_ALTITUDE, MIN_FLIGHT_ALTITUDE, MAX_FLIGHT_ALTITUDE);
     const spawnWorld = coordinatesToWorld(spawnLat, spawnLon);
     crow.position.set(spawnWorld.x, spawnAlt, spawnWorld.y);
+    NIGHT_WINDOW_FOCUS.value.set(spawnWorld.x, spawnWorld.y);
     scene.add(crow);
+    // Subtle rooftop/street drop-pin for ISOMETRIC flight: parallel projection
+    // removes perspective size cues, so a hairline stem and shadow ring on the
+    // roof or road directly beneath the bird make height and landing clear.
+    const isoPinGroup = new THREE.Group();
+    isoPinGroup.name = "IsometricAltitudePin";
+    isoPinGroup.visible = false;
+    const isoStemPositions = new Float32Array([0, 0, 0, 0, 1, 0]);
+    const isoStemGeometry = new THREE.BufferGeometry();
+    isoStemGeometry.setAttribute("position", new THREE.BufferAttribute(isoStemPositions, 3));
+    const isoStemLine = new THREE.Line(
+      isoStemGeometry,
+      new THREE.LineBasicMaterial({ color: 0xf6f0e1, transparent: true, opacity: 0.42, depthWrite: false, fog: false, toneMapped: false }),
+    );
+    isoStemLine.frustumCulled = false;
+    const isoShadowDisc = new THREE.Mesh(
+      new THREE.CircleGeometry(2.6, 24),
+      new THREE.MeshBasicMaterial({ color: 0x2a2320, transparent: true, opacity: 0.28, depthWrite: false, fog: false, toneMapped: false }),
+    );
+    isoShadowDisc.rotation.x = -Math.PI / 2;
+    const isoShadowRing = new THREE.Mesh(
+      new THREE.RingGeometry(2.5, 3.6, 28),
+      new THREE.MeshBasicMaterial({ color: 0xf6f0e1, side: THREE.DoubleSide, transparent: true, opacity: 0.68, depthWrite: false, fog: false, toneMapped: false }),
+    );
+    isoShadowRing.rotation.x = -Math.PI / 2;
+    isoShadowRing.position.y = 0.04;
+    isoPinGroup.add(isoStemLine, isoShadowDisc, isoShadowRing);
+    scene.add(isoPinGroup);
     const airflowVfx = createAirflowVfx(scene, crow);
     const weatherVfx = createWeatherVfx(
       scene,
@@ -16087,6 +16149,10 @@ void main() {`,
     let smoothedHighAmount = highStage1;
     let slopeStage1 = 0;
     let smoothedCameraSlope = 0;
+    let isoTargetAzimuth = Math.PI / 4;
+    let smoothedIsoAzimuth = Math.PI / 4;
+    let smoothedOrthoSpan = 380;
+    let smoothedCrowScale = 1;
     let wasFlying = false;
     let takeoffBlend = 1;
     let restLookOffset = 0;
@@ -16258,14 +16324,24 @@ void main() {`,
         landingCommit = approachPerch ?? silentApproachPerch;
       }
     };
-    const toggleCameraMode = () => {
+    const selectCameraMode = (next: CameraMode) => {
       focusLandmark(null);
       setInspecting(false);
       slopeStage1 = 0;
       smoothedCameraSlope = 0;
-      const next: CameraMode = cameraModeRef.current === "CHASE" ? "BIRD'S EYE" : "CHASE";
       cameraModeRef.current = next;
-      setCameraMode(next);
+      setChosenCameraMode(next);
+      requestShadowUpdate();
+    };
+    const toggleCameraMode = () => {
+      const currentIndex = CAMERA_MODES.indexOf(cameraModeRef.current);
+      const next = CAMERA_MODES[(currentIndex + 1) % CAMERA_MODES.length];
+      selectCameraMode(next);
+    };
+    const rotateIsometric = (quarterTurns: number) => {
+      if (pausedRef.current && !sheetHoldRef.current) return;
+      isoTargetAzimuth += quarterTurns * (Math.PI / 2);
+      requestShadowUpdate();
     };
     const cycleInspection = () => {
       inspectionIndex = (inspectionIndex + 1) % DHAKA_LANDMARKS.length;
@@ -16292,6 +16368,8 @@ void main() {`,
       flap: flapWings,
       togglePerch,
       toggleCamera: toggleCameraMode,
+      selectCamera: selectCameraMode,
+      rotateIsometric,
       cycleInspection,
       releaseInspection,
       setHold: (code, held) => {
@@ -16354,6 +16432,19 @@ void main() {`,
         event.preventDefault();
       }
       if (event.code === "KeyC" && !event.repeat && flyingRef.current) toggleCameraMode();
+      if (
+        (event.code === "Comma" || event.code === "Period")
+        && !event.repeat
+        && !event.metaKey
+        && !event.ctrlKey
+        && !event.altKey
+        && flyingRef.current
+        && !pausedRef.current
+        && cameraModeRef.current === "ISOMETRIC"
+      ) {
+        event.preventDefault();
+        rotateIsometric(event.code === "Period" ? 1 : -1);
+      }
       if (event.code === "KeyL" && !event.repeat && flyingRef.current) cycleInspection();
       if (event.code === "Escape" && !event.repeat) {
         // Escape means "dismiss the thing in front of me". Panels first, then the
@@ -16403,8 +16494,15 @@ void main() {`,
       if (width === 0 || height === 0 || (width === viewportWidth && height === viewportHeight)) return;
       viewportWidth = width;
       viewportHeight = height;
-      camera.aspect = width / height;
+      const aspect = width / height;
+      camera.aspect = aspect;
       camera.updateProjectionMatrix();
+      const halfOrtho = smoothedOrthoSpan * 0.5;
+      orthoCamera.left = -halfOrtho * aspect;
+      orthoCamera.right = halfOrtho * aspect;
+      orthoCamera.top = halfOrtho;
+      orthoCamera.bottom = -halfOrtho;
+      orthoCamera.updateProjectionMatrix();
       renderer.setSize(width, height);
       requestShadowUpdate();
     };
@@ -16796,7 +16894,12 @@ void main() {`,
         flapAction.timeScale = smoothedFlapRate;
 
         // Birds differ in leg length, so seat each one's own feet on the perch.
-        if (birdModel) birdModel.position.y = birdTraits.restLift * restWeight;
+        // Scaling `crow` around its body origin (1.28 m above the perch) in ISOMETRIC
+        // would sink the feet into the roof unless lifted back in `crow` space.
+        if (birdModel) {
+          const isoPerchLift = 1.28 * (1 - 1 / Math.max(smoothedCrowScale, 0.01));
+          birdModel.position.y = (birdTraits.restLift + isoPerchLift) * restWeight;
+        }
         glideAction.setEffectiveWeight(Math.max(0, 1 - flapWeight - restWeight));
         glideAction.timeScale = 0.62;
         // Sound each wingbeat softly when actively flapping or climbing; steady
@@ -17037,12 +17140,27 @@ void main() {`,
         }
       }
 
+      const isIsometric = flyingRef.current && cameraModeRef.current === "ISOMETRIC";
+
       // Fade floating world labels smoothly by proximity so only the places
       // right beneath your wings whisper their names, keeping the horizon clear.
       if (hudFrame % 3 === 0) {
         const labelAnchor = inspectionTarget ?? crow.position;
         const labels = (scene.userData.worldLabels as WorldLabelEntry[] | undefined) ?? [];
+        const isoLabelScale = smoothedOrthoSpan / 420;
+        const reachScale = isIsometric ? 1.35 : 1;
         for (const entry of labels) {
+          if (typeof entry.sprite.userData.baseScaleX !== "number") {
+            entry.sprite.userData.baseScaleX = entry.sprite.scale.x;
+            entry.sprite.userData.baseScaleY = entry.sprite.scale.y;
+          }
+          const baseScaleX = entry.sprite.userData.baseScaleX as number;
+          const baseScaleY = entry.sprite.userData.baseScaleY as number;
+          entry.sprite.scale.set(
+            baseScaleX * (isIsometric ? isoLabelScale : 1),
+            baseScaleY * (isIsometric ? isoLabelScale : 1),
+            1,
+          );
           if (hudHiddenRef.current) {
             entry.sprite.visible = false;
             continue;
@@ -17050,13 +17168,14 @@ void main() {`,
           const dx = entry.sprite.position.x - labelAnchor.x;
           const dz = entry.sprite.position.z - labelAnchor.z;
           const dist = Math.hypot(dx, dz);
-          if (dist >= entry.fadeFar) {
+          const fadeFar = entry.fadeFar * reachScale;
+          if (dist >= fadeFar) {
             entry.sprite.visible = false;
             continue;
           }
-          const farFade = 1 - THREE.MathUtils.smoothstep(dist, entry.fadeNear, entry.fadeFar);
+          const farFade = 1 - THREE.MathUtils.smoothstep(dist, entry.fadeNear * reachScale, fadeFar);
           const dist3d = Math.hypot(dx, entry.sprite.position.y - labelAnchor.y, dz);
-          const closeFade = inspectionTarget ? 1 : THREE.MathUtils.smoothstep(dist3d, 18, 48);
+          const closeFade = inspectionTarget || isIsometric ? 1 : THREE.MathUtils.smoothstep(dist3d, 18, 48);
           const opacity = entry.maxOpacity * farFade * closeFade;
           entry.sprite.visible = opacity > 0.02;
           if (entry.sprite.visible) entry.sprite.material.opacity = opacity;
@@ -17072,7 +17191,11 @@ void main() {`,
         smoothedHighAmount = THREE.MathUtils.lerp(smoothedHighAmount, highStage1, highAlpha);
       }
       if (scene.fog instanceof THREE.FogExp2 && typeof scene.userData.baseFogDensity === "number") {
-        scene.fog.density = (scene.userData.baseFogDensity as number) * (1 - smoothedHighAmount * 0.22);
+        // The isometric camera sits 1.65 km out so tall towers never clip its near
+        // plane; 0.3× keeps clear days crisp (~4% haze) while preserving fog and storm veils.
+        scene.fog.density = isIsometric
+          ? (scene.userData.baseFogDensity as number) * 0.3
+          : (scene.userData.baseFogDensity as number) * (1 - smoothedHighAmount * 0.22);
       }
       if (flyingRef.current && !wasFlying) {
         takeoffBlend = reducedMotion ? 1 : 0;
@@ -17159,15 +17282,104 @@ void main() {`,
         desiredTarget.y += 1;
       }
       const speedAmount = clamp((speed - BRAKE_SPEED) / (BOOST_SPEED - BRAKE_SPEED), 0, 1);
+      if (isIsometric) {
+        if (inspectionTarget) {
+          desiredTarget.copy(inspectionTarget);
+        } else if (restingRef.current) {
+          desiredTarget.copy(crow.position);
+        } else {
+          desiredTarget.copy(crow.position).addScaledVector(horizontalForward, 18 + speedAmount * 12);
+          desiredTarget.y = Math.max(crow.position.y * 0.52, crow.position.y - smoothedOrthoSpan * 0.18);
+        }
+      }
       const camFollowAlpha = 1 - Math.pow(0.875, dt * 60);
       camera.position.lerp(desiredCamera, camFollowAlpha);
       cameraTarget.lerp(desiredTarget, camFollowAlpha);
       camera.lookAt(cameraTarget);
+      if (isIsometric) {
+        const desiredAzimuth = isoTargetAzimuth + (restingRef.current ? restLookOffset : 0);
+        smoothedIsoAzimuth = reducedMotion
+          ? desiredAzimuth
+          : THREE.MathUtils.lerp(smoothedIsoAzimuth, desiredAzimuth, 1 - Math.exp(-7.5 * dt));
+        const unitCos = Math.cos(smoothedIsoAzimuth);
+        const unitSin = Math.sin(smoothedIsoAzimuth);
+        const altZoom = THREE.MathUtils.smoothstep(crow.position.y, 24, 520);
+        const baseSpan = THREE.MathUtils.lerp(245, 720, Math.pow(altZoom, 0.82));
+        const targetOrthoSpan = inspectionTarget
+          ? clamp(inspectionCameraOffset * 1.45, 220, 1_150)
+          : restingRef.current
+            ? 215
+            : clamp(baseSpan - approachBlend * 75 - (braking ? 30 : 0) + (boost ? 45 : 0), 210, 780);
+        smoothedOrthoSpan = reducedMotion
+          ? targetOrthoSpan
+          : THREE.MathUtils.lerp(smoothedOrthoSpan, targetOrthoSpan, 1 - Math.exp(-3.2 * dt));
+        const aspect = (viewportWidth || 1) / (viewportHeight || 1);
+        const halfOrtho = smoothedOrthoSpan * 0.5;
+        orthoCamera.left = -halfOrtho * aspect;
+        orthoCamera.right = halfOrtho * aspect;
+        orthoCamera.top = halfOrtho;
+        orthoCamera.bottom = -halfOrtho;
+        orthoCamera.updateProjectionMatrix();
+        orthoCamera.position.set(
+          cameraTarget.x + unitCos * ISO_PITCH_COS * ISO_CAMERA_DISTANCE,
+          cameraTarget.y + ISO_PITCH_SIN * ISO_CAMERA_DISTANCE,
+          cameraTarget.z + unitSin * ISO_PITCH_COS * ISO_CAMERA_DISTANCE,
+        );
+        orthoCamera.lookAt(cameraTarget);
+      }
+      const targetCrowScale = isIsometric && !inspectionTarget
+        ? clamp(smoothedOrthoSpan / 118, 2.2, 4.2)
+        : 1;
+      smoothedCrowScale = reducedMotion
+        ? targetCrowScale
+        : THREE.MathUtils.lerp(smoothedCrowScale, targetCrowScale, 1 - Math.exp(-8 * dt));
+      if (Math.abs(crow.scale.x - smoothedCrowScale) > 0.002) {
+        crow.scale.setScalar(smoothedCrowScale);
+        if (restingRef.current && birdModel) {
+          const restW = restAction ? restAction.getEffectiveWeight() : 0.96;
+          const isoPerchLift = 1.28 * (1 - 1 / Math.max(smoothedCrowScale, 0.01));
+          birdModel.position.y = (birdTraits.restLift + isoPerchLift) * restW;
+        }
+      }
+      const showIsoPin = isIsometric && !restingRef.current && !inspectionTarget && !hudHiddenRef.current;
+      isoPinGroup.visible = showIsoPin;
+      if (showIsoPin) {
+        let surfaceY = 0.45;
+        for (const collider of collisionCandidates(buildingColliderGrid, crow.position.x, crow.position.z)) {
+          if (
+            collider.top > surfaceY
+            && collider.top <= crow.position.y + 2
+            && Math.abs(crow.position.x - collider.x) < collider.halfWidth
+            && Math.abs(crow.position.z - collider.z) < collider.halfDepth
+          ) {
+            surfaceY = collider.top;
+          }
+        }
+        for (const perch of scene.userData.perches as Perch[]) {
+          if (
+            perch.position.y > surfaceY
+            && perch.position.y <= crow.position.y + 2
+            && Math.hypot(crow.position.x - perch.position.x, crow.position.z - perch.position.z) < 8
+          ) {
+            surfaceY = perch.position.y;
+          }
+        }
+        isoPinGroup.position.set(crow.position.x, surfaceY + 0.14, crow.position.z);
+        const pinScale = clamp(smoothedOrthoSpan / 380, 0.72, 1.85);
+        isoShadowDisc.scale.setScalar(pinScale);
+        isoShadowRing.scale.setScalar(pinScale);
+        isoStemPositions[1] = 0.06;
+        isoStemPositions[4] = Math.max(0.1, crow.position.y - surfaceY - 0.75);
+        isoStemGeometry.attributes.position.needsUpdate = true;
+      }
       // Keep every cloud within the field around this frame's camera, even while
       // paused or after a jump to a far landmark, and fade it out over the outer
       // edge so wrapping to the far side never pops.
       const cloudFieldSpan = CLOUD_FIELD_RADIUS * 2;
       for (const cloud of scene.userData.clouds as THREE.Group[]) {
+        const shouldShow = (cloud.userData.weatherVisible as boolean | undefined ?? cloud.visible) && !isIsometric;
+        cloud.visible = shouldShow;
+        if (!shouldShow) continue;
         cloud.position.x = camera.position.x - CLOUD_FIELD_RADIUS
           + THREE.MathUtils.euclideanModulo(cloud.position.x - camera.position.x + CLOUD_FIELD_RADIUS, cloudFieldSpan);
         cloud.position.z = camera.position.z - CLOUD_FIELD_RADIUS
@@ -17189,8 +17401,9 @@ void main() {`,
       // Refresh world matrices on the posed bird so wingtip ribbons start flush
       // on the feather tips rather than one frame behind.
       crow.updateMatrixWorld(true);
-      airflowVfx.update(dt, velocityVec, camera.position, speedAmount, verticalSpeed, boost, active, reducedMotion);
-      weatherVfx.update(dt, crow.position, pausedRef.current);
+      const activeCamera = isIsometric ? orthoCamera : camera;
+      airflowVfx.update(dt, velocityVec, activeCamera.position, speedAmount, verticalSpeed, boost, active, reducedMotion);
+      weatherVfx.update(dt, isIsometric ? cameraTarget : crow.position, pausedRef.current, isIsometric ? smoothedOrthoSpan : 0);
 
       if (speedRef.current) speedRef.current.textContent = localDigits(locale, Math.round(speed));
       if (altitudeRef.current) altitudeRef.current.textContent = localDigits(locale, Math.round(crow.position.y));
@@ -17270,6 +17483,8 @@ void main() {`,
         }
       }
 
+      const visibilityAnchor = inspectionTarget ?? crow.position;
+      NIGHT_WINDOW_FOCUS.value.set(visibilityAnchor.x, visibilityAnchor.z);
       sky.position.copy(camera.position);
       // Shadow casters do still change — the crow moves, and district tiles are
       // shown and hidden below — so refresh on a slow cadence. At 1-in-12 frames
@@ -17277,10 +17492,9 @@ void main() {`,
       // shadow-pass fill of the default every-frame behaviour.
       shadowFrame++;
       if (!titleCovered && shadowFrame % SHADOW_REFRESH_FRAMES === 0) requestShadowUpdate();
-      renderer.render(scene, camera);
+      renderer.render(scene, activeCamera);
       diagnosticFrame++;
       if (diagnosticFrame % 12 === 0) {
-        const visibilityAnchor = inspectionTarget ?? crow.position;
         HORIZON_MASS_ANCHOR.value.set(visibilityAnchor.x, visibilityAnchor.z);
         const districtTiles = scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined;
         const baseTileRadius = scene.userData.proceduralTileVisibilityRadius as number | undefined;
@@ -17409,6 +17623,8 @@ void main() {`,
     url.searchParams.set("alt", Math.round(view.alt).toString());
     url.searchParams.set("yaw", view.yaw.toFixed(3));
     if (skyPresetId !== "live") url.searchParams.set("sky", skyPresetId);
+    const camParam = cameraModeQueryValue(cameraMode);
+    if (camParam) url.searchParams.set("cam", camParam);
     const link = url.toString();
     try {
       await navigator.clipboard.writeText(link);
@@ -17418,7 +17634,7 @@ void main() {`,
       setShareState("failed");
       setSharedLink(link);
     }
-  }, [skyPresetId]);
+  }, [cameraMode, skyPresetId]);
 
   useEffect(() => {
     if (shareState !== "copied") return;
@@ -18197,15 +18413,21 @@ void main() {`,
                 ))}
               </div>
               <div className="hud-label">{t.camera}</div>
-              <div className="hud-seg" role="group" aria-label={t.camera}>
-                {(["CHASE", "BIRD'S EYE"] as const).map((mode) => (
+              <div className="hud-seg three camera-seg" role="group" aria-label={t.camera}>
+                {CAMERA_MODES.map((mode) => (
                   <button key={mode} type="button" className={mode === cameraMode ? "selected" : ""} aria-pressed={mode === cameraMode} onClick={() => {
-                    if (mode !== cameraMode) flightActionsRef.current?.toggleCamera();
+                    if (mode !== cameraMode) flightActionsRef.current?.selectCamera(mode);
                   }}>
-                    {mode === "CHASE" ? t.cameraChase : t.cameraBirdsEye}
+                    {mode === "CHASE" ? t.cameraChase : mode === "BIRD'S EYE" ? t.cameraBirdsEye : t.cameraIsometric}
                   </button>
                 ))}
               </div>
+              {cameraMode === "ISOMETRIC" && (
+                <button type="button" className="hud-btn iso-turn-btn" onClick={() => flightActionsRef.current?.rotateIsometric(1)}>
+                  <HudIcon name="turn" />{t.cameraRotate}
+                  {!touchDevice && <span><kbd lang="en">,</kbd><kbd lang="en">.</kbd></span>}
+                </button>
+              )}
               <div className="hud-rule" />
               <button type="button" className="hud-row" role="switch" aria-checked={soundOn} onClick={toggleSound}>
                 <span>{t.soundPanel}</span>

@@ -34,7 +34,8 @@ Cloudflare Worker.
 | `Space` | `FLAP` | Flap for a burst of lift |
 | `Ctrl` / `Q` | hold `BRAKE` | Air-brake into a slow glide |
 | `Shift` | hold `BOOST` | High-speed surge |
-| `C` | `CAM` | Switch chase / first-person camera |
+| `C` | `CAM` | Switch chase / bird's-eye / isometric camera |
+| `,` / `.` | `Turn 90°` | Rotate the isometric camera in 90° steps |
 | `G` | `Scenic drift` | Hands-off soaring across rivers, parks, and landmarks |
 | `L` | `SITES` | Tour the landmarks |
 | `E` | `LAND` | Land, commit to a guided approach, or take off |
@@ -116,6 +117,7 @@ work by hand:
 | `alt` | Spawn altitude in metres |
 | `yaw` | Initial heading in radians |
 | `sky` | `live`, `dawn`, `noon`, `golden`, `dusk`, or `night` |
+| `cam` | `chase`, `eye`, or `iso` |
 | `lang` | `en` or `bn` |
 | `bird` | `crow`, `doel`, `shalik`, `chil`, `tiya`, or `machhranga` |
 | `touch` | `1` forces the touch HUD on, `0` forces it off |
