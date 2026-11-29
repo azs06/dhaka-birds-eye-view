@@ -15344,10 +15344,10 @@ function addCity(scene: THREE.Scene) {
   const treeTop = createFoliageClusterGeometry();
   const trunkMaterial = applyFoliageWind(
     new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, alphaHash: true }),
-    { rooted: true, bark: true },
+    { rooted: true, bark: true, lamp: true },
   );
   const leafMaterials = [0x40703a, 0x4e7e40, 0x5c8a46, 0xc84628].map(
-    (color) => applyFoliageWind(new THREE.MeshStandardMaterial({ color, roughness: 0.86, alphaHash: true }), { rooted: true, leafUv: true }),
+    (color) => applyFoliageWind(new THREE.MeshStandardMaterial({ color, roughness: 0.86, alphaHash: true }), { rooted: true, leafUv: true, lamp: true }),
   );
   const fallbackWoodColors: Record<TreeWoodPart, THREE.Color> = {
     bark: new THREE.Color(0x5d4739),
@@ -15359,24 +15359,61 @@ function addCity(scene: THREE.Scene) {
   const trunkMatrices: THREE.Matrix4[] = [];
   const trunkColors: THREE.Color[] = [];
   const trunkRoots: number[] = [];
+  const trunkLamps: number[] = [];
   const foliageMatrices: THREE.Matrix4[][] = [[], [], [], []];
   const foliageRoots: number[][] = [[], [], [], []];
+  const foliageLamps: number[][] = [[], [], [], []];
   let fallbackRoot: number[] = [];
+  let fallbackLamp: number[] = [0, 0, 0, 0];
   let fallbackLeafIndex = 0;
   const fallbackSink: SpeciesTreeSink = {
     wood(p, q, sc, part) {
       trunkMatrices.push(new THREE.Matrix4().compose(p, q, sc));
       trunkColors.push(fallbackWoodColors[part]);
       trunkRoots.push(...fallbackRoot);
+      trunkLamps.push(...fallbackLamp);
     },
     leaf(p, q, sc, part) {
       // Debdaru takes the darkest green, a palm heart the lightest.
       const index = part === "debdaru" ? 0 : part === "palmHeart" ? 2 : fallbackLeafIndex === -1 ? Math.floor(random() * 3) : fallbackLeafIndex;
       foliageMatrices[index].push(new THREE.Matrix4().compose(p, q, sc));
       foliageRoots[index].push(...fallbackRoot);
+      foliageLamps[index].push(...fallbackLamp);
     },
   };
-  const addFallbackTree = (x: number, z: number, mature: boolean, flowering: boolean) => {
+  // A stable 0-1 value per spot, so lamps vary without drawing from `random`
+  // and shifting everything placed after the trees.
+  const fallbackSpotHash = (x: number, z: number) => {
+    const value = Math.sin(x * 12.9898 + z * 78.233) * 43_758.545;
+    return value - Math.floor(value);
+  };
+  /**
+   * Ground-plane direction toward the light a tree stands by, then strength:
+   * the nearest real street lamp when one is close, otherwise the lake
+   * walkway lights for bank trees, or a gate light for about one courtyard
+   * tree in four, as in the live city.
+   */
+  const fallbackTreeLamp = (x: number, z: number, lakeward: number): number[] => {
+    let nearest = Infinity;
+    let towardX = 0;
+    let towardZ = 0;
+    for (const bulb of lampBulbTransforms) {
+      const dx = bulb.elements[12] - x;
+      const dz = bulb.elements[14] - z;
+      const distance = Math.hypot(dx, dz);
+      if (distance < nearest) {
+        nearest = distance;
+        towardX = dx / Math.max(distance, 0.001);
+        towardZ = dz / Math.max(distance, 0.001);
+      }
+    }
+    if (nearest < 42) return [towardX, towardZ, 1 - smoothRange(nearest, 12, 42) * 0.65, 0];
+    if (lakeward !== 0) return [0, lakeward, 0.85 * (0.55 + 0.45 * fallbackSpotHash(x, z)), 0];
+    const roll = fallbackSpotHash(x * 1.7, z * 0.9);
+    if (roll > 0.25) return [0, 0, 0, 0];
+    return [Math.cos(roll * 44.9), Math.sin(roll * 44.9), 0.45 + roll, 0];
+  };
+  const addFallbackTree = (x: number, z: number, mature: boolean, flowering: boolean, lakeward = 0) => {
     const roll = random();
     const species: TreeSpecies = flowering
       ? "rain"
@@ -15386,6 +15423,7 @@ function addCity(scene: THREE.Scene) {
     const treeHeight = mature ? 0.85 + random() * 0.45 : 0.7 + random() * 0.35;
     const radius = mature ? 4.2 + random() * 2.2 : 3.2 + random() * 1.7;
     fallbackRoot = [x, 0, z, 10];
+    fallbackLamp = fallbackTreeLamp(x, z, lakeward);
     fallbackLeafIndex = flowering ? 3 : -1;
     const trunkStart = trunkRoots.length;
     const foliageStarts = foliageRoots.map((roots) => roots.length);
@@ -15408,7 +15446,8 @@ function addCity(scene: THREE.Scene) {
     const side = i % 2 === 0 ? 1 : -1;
     const z = lakeCenter + side * (122 + random() * 44);
     if (Math.abs(Math.abs(z) - 285) < 28) continue;
-    addFallbackTree(x, z, true, i % 11 === 0);
+    // Bank trees face the lit walkway along the water's edge.
+    addFallbackTree(x, z, true, i % 11 === 0, -side);
   }
   // Scatter additional courtyard trees between fallback blocks.
   for (let i = 0; i < 44; i++) {
@@ -15418,7 +15457,10 @@ function addCity(scene: THREE.Scene) {
     if (Math.abs(z - lakeCenter) < 125 || Math.abs(Math.abs(z) - 285) < 28) continue;
     addFallbackTree(x, z, false, false);
   }
-  const trunks = new THREE.InstancedMesh(withTreeRoots(treeTrunk, trunkRoots), trunkMaterial, trunkMatrices.length);
+  const trunks = new THREE.InstancedMesh(withTreeRoots(treeTrunk, {
+    bevTreeRoot: new THREE.InstancedBufferAttribute(new Float32Array(trunkRoots), 4),
+    bevLamp: new THREE.InstancedBufferAttribute(new Float32Array(trunkLamps), 4),
+  }), trunkMaterial, trunkMatrices.length);
   trunkMatrices.forEach((transform, index) => {
     trunks.setMatrixAt(index, transform);
     trunks.setColorAt(index, trunkColors[index]);
@@ -15428,7 +15470,10 @@ function addCity(scene: THREE.Scene) {
   trunks.castShadow = true;
   fallbackWorld.add(trunks);
   foliageMatrices.forEach((transforms, materialIndex) => {
-    const foliage = new THREE.InstancedMesh(withTreeRoots(treeTop, foliageRoots[materialIndex]), leafMaterials[materialIndex], transforms.length);
+    const foliage = new THREE.InstancedMesh(withTreeRoots(treeTop, {
+      bevTreeRoot: new THREE.InstancedBufferAttribute(new Float32Array(foliageRoots[materialIndex]), 4),
+      bevLamp: new THREE.InstancedBufferAttribute(new Float32Array(foliageLamps[materialIndex]), 4),
+    }), leafMaterials[materialIndex], transforms.length);
     transforms.forEach((transform, index) => foliage.setMatrixAt(index, transform));
     foliage.instanceMatrix.needsUpdate = true;
     foliage.castShadow = true;
