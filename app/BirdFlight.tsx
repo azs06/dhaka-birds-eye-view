@@ -2481,8 +2481,8 @@ function createWeatherVfx(
     FOLIAGE_WIND_TARGET.set(
       Math.sin(windToward),
       Math.cos(windToward),
-      0.08 + clamp(weather.windSpeed / 28, 0, 1) * 0.24,
-      0.06 + clamp(weather.windGusts / 38, 0, 1) * 0.28 + (mode === "storm" ? 0.12 : 0),
+      0.25 + clamp(weather.windSpeed / 28, 0, 1) * 0.6,
+      0.2 + clamp(weather.windGusts / 38, 0, 1) * 0.7 + (mode === "storm" ? 0.4 : 0),
     );
     if (mode !== previousMode && (mode === "rain" || mode === "storm")) {
       lightningClock = mode === "storm" ? 20 + random() * 22 : 42 + random() * 36;
@@ -3178,33 +3178,32 @@ if ( bevNightGlow > 0.001 ) {
   return material;
 }
 
-// Living foliage. Every tree crown, bush and palm frond in the world is drawn
+// Living foliage. Every tree crown, trunk, bush and palm in the world is drawn
 // with a handful of shared materials, so wind and leaf shading are added in
 // their shaders: no extra draw calls, triangles, textures or per-frame matrix
-// uploads. The sway is applied after the world position is taken, so cached
-// shadows and shadow reception keep the rest pose; at well under a metre of
-// travel against ~3.5 m shadow texels the mismatch cannot be seen.
+// uploads. Instanced trees carry their root (ground point and height) per
+// instance, so a crown's lumps and its trunk bend together from the ground
+// up as one tree. The sway is applied after the world position is taken, so
+// cached shadows and shadow reception keep the rest pose.
 //
 // FOLIAGE_WIND: xy is the unit downwind direction on the ground plane, z the
-// steady sway and w the extra gust sway, both in metres at a crown's tip.
+// steady sway and w the extra gust sway, both in metres at the top of a
+// 10 m tree (taller trees move more, shrubs barely at all).
 const FOLIAGE_WIND = { value: new THREE.Vector4(0, 1, 0, 0) };
 // What the live weather asks for; the frame loop eases FOLIAGE_WIND toward it.
-const FOLIAGE_WIND_TARGET = new THREE.Vector4(0, 1, 0.12, 0.1);
+const FOLIAGE_WIND_TARGET = new THREE.Vector4(0, 1, 0.5, 0.4);
 const FOLIAGE_TIME = { value: 0 };
 // Sway and leaf detail fade out with distance from the bird so far canopy
 // does not shimmer in the isometric and high bird's-eye views.
 const FOLIAGE_FOCUS = { value: new THREE.Vector2(0, 0) };
 // xyz: unit direction toward the sun; w: direct-sun strength for leaf glow.
 const FOLIAGE_SUN = { value: new THREE.Vector4(0, 1, 0, 0) };
-// Phones drop the leaf-clump breakup and the fast cross-wind flutter.
+// Phones drop the leaf-clump breakup and the leaf rustle.
 let foliageLite = false;
 
 /**
- * The shared crown blob: an icosahedron with its seam-split vertices welded
- * (240 → 42 at detail 1, 60 → 12 at detail 0, so instanced crowns run a
- * fraction of the vertex work and shade smooth instead of faceted) and a fixed
- * lumpy radial warp. Random instance rotations turn the one warped shape into
- * varied, irregular crowns instead of identical eggs.
+ * A low far-canopy blob: a welded icosahedron (smooth instead of faceted)
+ * with a fixed lumpy radial warp, for the distant and load-time canopies.
  */
 function createFoliageCrownGeometry(detail: 0 | 1 = 1) {
   const source = new THREE.IcosahedronGeometry(1, detail);
@@ -3223,112 +3222,247 @@ function createFoliageCrownGeometry(detail: 0 | 1 = 1) {
     position.setXYZ(index, vertex.x, vertex.y, vertex.z);
   }
   geometry.computeVertexNormals();
-  // Landmark crowns are merged with boxes that carry uvs; give the crown a
-  // matching (unused) attribute so the merged buckets line up.
   geometry.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(position.count * 2), 2));
   geometry.computeBoundingSphere();
   return geometry;
 }
 
 /**
- * Wind sway and leaf shading for a foliage material. Instanced crowns sway
- * about their own centre and bend more at the top; baked landmark crowns and
- * fronds, which have no pivot, bend with height above the ground instead.
+ * The near crown: four smooth leaf lumps clustered into one roughly unit
+ * sphere, 80 triangles like the single blob it replaces. Normals are bent
+ * toward the cluster centre, so the crown shades as one soft mass with
+ * bumps rather than as four balls. `uv` carries leaf data for the shader:
+ * x is openness (0 deep in the gaps between lumps, 1 on the outside) and y
+ * a per-lump tint, so each lump reads as its own clump of leaves.
  */
-function applyFoliageWind<T extends THREE.MeshStandardMaterial>(material: T): T {
+function createFoliageClusterGeometry() {
+  const lumps: [number, number, number, number, number][] = [
+    // x, y, z, radius, tint
+    [0.02, 0.3, -0.03, 0.64, 0.7],
+    [0.5, -0.06, 0.14, 0.58, 0.35],
+    [-0.36, -0.04, 0.4, 0.56, 0.55],
+    [-0.2, -0.12, -0.5, 0.6, 0.2],
+  ];
+  const centre = new THREE.Vector3(0, 0.04, 0);
+  const vertex = new THREE.Vector3();
+  const lumpNormal = new THREE.Vector3();
+  const outward = new THREE.Vector3();
+  const parts = lumps.map(([x, y, z, radius, tint], lumpIndex) => {
+    const source = new THREE.IcosahedronGeometry(1, 0);
+    source.deleteAttribute("normal");
+    source.deleteAttribute("uv");
+    const lump = mergeVertices(source);
+    source.dispose();
+    // Turn each lump differently so their facets never line up.
+    lump.rotateX(lumpIndex * 1.13 + 0.3);
+    lump.rotateY(lumpIndex * 2.29 + 0.7);
+    const position = lump.getAttribute("position") as THREE.BufferAttribute;
+    for (let index = 0; index < position.count; index++) {
+      vertex.fromBufferAttribute(position, index);
+      vertex.multiplyScalar(radius * (1 + Math.sin(vertex.x * 5.1 + vertex.y * 3.7 + lumpIndex) * 0.07));
+      position.setXYZ(index, vertex.x + x, vertex.y + y, vertex.z + z);
+    }
+    lump.computeVertexNormals();
+    const normal = lump.getAttribute("normal") as THREE.BufferAttribute;
+    const uv = new Float32Array(position.count * 2);
+    for (let index = 0; index < position.count; index++) {
+      vertex.fromBufferAttribute(position, index);
+      lumpNormal.fromBufferAttribute(normal, index);
+      outward.subVectors(vertex, centre);
+      const reach = outward.length();
+      outward.divideScalar(Math.max(reach, 1e-4));
+      lumpNormal.lerp(outward, 0.55).normalize();
+      normal.setXYZ(index, lumpNormal.x, lumpNormal.y, lumpNormal.z);
+      uv[index * 2] = THREE.MathUtils.smoothstep(reach, 0.5, 1.0);
+      uv[index * 2 + 1] = tint;
+    }
+    lump.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+    return lump;
+  });
+  const geometry = mergeGeometries(parts, false)!;
+  parts.forEach((part) => part.dispose());
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * A per-mesh view of a shared instanced geometry with each instance's tree
+ * root added: x, y (ground height), z and the tree's full height. The vertex
+ * attributes are the shared objects, so their GPU buffers upload once.
+ */
+function withTreeRoots(base: THREE.BufferGeometry, roots: number[]) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setIndex(base.index);
+  for (const [name, attribute] of Object.entries(base.attributes)) geometry.setAttribute(name, attribute);
+  geometry.setAttribute("bevTreeRoot", new THREE.InstancedBufferAttribute(new Float32Array(roots), 4));
+  geometry.boundingSphere = base.boundingSphere?.clone() ?? null;
+  geometry.boundingBox = base.boundingBox?.clone() ?? null;
+  return geometry;
+}
+
+type FoliageWindOptions = {
+  /** Meshes carry a per-instance `bevTreeRoot` (see withTreeRoots). */
+  rooted?: boolean;
+  /** Bark: bends with the tree but keeps its own shading and no rustle. */
+  bark?: boolean;
+  /** Geometry `uv` holds cluster leaf data (createFoliageClusterGeometry). */
+  leafUv?: boolean;
+  /**
+   * The far horizon canopy: once district tiles with real trees are shown
+   * round the bird, its trunkless crowns shrink away inside their radius.
+   */
+  horizon?: boolean;
+};
+
+/**
+ * Wind sway and leaf shading for a foliage material. Rooted instanced trees
+ * bend from their root as one; baked landmark crowns, fronds and trunks,
+ * which have no root, bend with height above the ground instead.
+ */
+function applyFoliageWind<T extends THREE.MeshStandardMaterial>(material: T, options: FoliageWindOptions = {}): T {
+  const { rooted = false, bark = false, leafUv = false, horizon = false } = options;
   material.onBeforeCompile = (shader) => {
+    if (horizon) {
+      shader.uniforms.bevInnerClear = HORIZON_MASS_INNER_RADIUS;
+      shader.uniforms.bevInnerAnchor = HORIZON_MASS_ANCHOR;
+    }
     shader.uniforms.bevFoliageWind = FOLIAGE_WIND;
     shader.uniforms.bevFoliageTime = FOLIAGE_TIME;
     shader.uniforms.bevFoliageFocus = FOLIAGE_FOCUS;
     shader.uniforms.bevFoliageSun = FOLIAGE_SUN;
-    const liteDefine = foliageLite ? "#define BEV_FOLIAGE_LITE\n" : "";
+    const defines = [
+      foliageLite ? "#define BEV_FOLIAGE_LITE" : "",
+      rooted ? "#define BEV_ROOTED" : "",
+      bark ? "#define BEV_BARK" : "",
+      leafUv ? "#define BEV_LEAF_UV" : "",
+      horizon ? "#define BEV_HORIZON" : "",
+    ].filter(Boolean).join("\n");
     shader.vertexShader = shader.vertexShader
       .replace(
         "#include <common>",
         `#include <common>
-${liteDefine}uniform vec4 bevFoliageWind;
+${defines}
+uniform vec4 bevFoliageWind;
 uniform float bevFoliageTime;
 uniform vec2 bevFoliageFocus;
+#ifdef BEV_ROOTED
+attribute vec4 bevTreeRoot;
+#endif
+#ifdef BEV_HORIZON
+uniform float bevInnerClear;
+uniform vec2 bevInnerAnchor;
+#endif
 varying vec3 bevLeafPos;
 varying float bevCrownY;
 varying float bevGust;
-varying float bevNear;`,
+varying float bevNear;
+varying vec2 bevLeafData;`,
       )
       .replace(
         "#include <project_vertex>",
         `vec4 mvPosition = vec4( transformed, 1.0 );
+#if defined( BEV_HORIZON ) && defined( USE_INSTANCING )
+  // District tiles plant real trees out to 2,250 m; inside that, shrink
+  // this backdrop's crowns to nothing, growing back in across the edge.
+  if ( bevInnerClear > 0.0 ) {
+    vec2 bevCentreXZ = ( modelMatrix * vec4( instanceMatrix[3].xyz, 1.0 ) ).xz;
+    mvPosition.xyz *= smoothstep( 2050.0, 2350.0, length( bevCentreXZ - bevInnerAnchor ) );
+  }
+#endif
 #ifdef USE_INSTANCING
   mvPosition = instanceMatrix * mvPosition;
 #endif
 vec3 bevWorld = ( modelMatrix * mvPosition ).xyz;
 #ifdef USE_INSTANCING
-  // The instance centre is the crown pivot; the crown's world-space half
-  // height grades the bend from a near-still base to a swaying top.
+  // Crown shading runs from the instance centre's underside to its top.
   vec3 bevPivot = ( modelMatrix * vec4( instanceMatrix[3].xyz, 1.0 ) ).xyz;
   mat3 bevBasis = mat3( modelMatrix ) * mat3( instanceMatrix );
   float bevHalfH = max( length( vec3( bevBasis[0].y, bevBasis[1].y, bevBasis[2].y ) ), 0.3 );
   bevCrownY = clamp( ( bevWorld.y - bevPivot.y ) / bevHalfH, -1.0, 1.0 );
-  // Small rooftop shrubs and bushes barely move; big park crowns move most.
-  float bevFlex = smoothstep( -0.9, 0.9, bevCrownY ) * clamp( bevHalfH * 0.32, 0.15, 1.0 );
-  vec2 bevAnchor = bevPivot.xz;
-  float bevSeed = sin( dot( bevAnchor, vec2( 0.37, 0.53 ) ) ) * 3.14;
+  vec3 bevNormalW = normalize( bevBasis * objectNormal );
 #else
-  // Baked meshes have no per-crown pivot: phase stays continuous in world
-  // space (never quantised, which would tear a crown) and bend grows with
-  // height, so crown tops move and anything near the ground stays put.
-  bevCrownY = normalize( mat3( modelMatrix ) * objectNormal ).y;
-  float bevFlex = smoothstep( 2.0, 10.0, bevWorld.y );
+  vec3 bevNormalW = normalize( mat3( modelMatrix ) * objectNormal );
+  bevCrownY = bevNormalW.y;
+#endif
+#ifdef BEV_ROOTED
+  // Every part of one tree shares its root, so trunk and crown lumps bend
+  // together, quadratically from the ground: the trunk curves, the top moves.
+  vec3 bevRoot = ( modelMatrix * vec4( bevTreeRoot.xyz, 1.0 ) ).xyz;
+  float bevTreeH = max( bevTreeRoot.w, 0.4 );
+  float bevRise = clamp( ( bevWorld.y - bevRoot.y ) / bevTreeH, 0.0, 1.15 );
+  float bevFlex = bevRise * bevRise * clamp( bevTreeH / 10.0, 0.1, 1.4 );
+  vec2 bevAnchor = bevRoot.xz;
+  float bevSeed = fract( sin( dot( bevAnchor, vec2( 0.1271, 0.3117 ) ) ) * 4375.85 ) * 6.2832;
+#else
+  // Baked meshes have no root: bend grows with height above the ground and
+  // the phase stays continuous in world space (never quantised, which would
+  // tear a crown), so a landmark's trees move together, gently sheared.
+  float bevRise = clamp( bevWorld.y / 12.0, 0.0, 1.0 );
+  float bevFlex = bevRise * bevRise;
   vec2 bevAnchor = bevWorld.xz;
   float bevSeed = sin( dot( bevAnchor, vec2( 0.041, 0.057 ) ) ) * 3.14;
 #endif
 bevLeafPos = bevWorld;
-float bevFocusDist = length( bevWorld.xz - bevFoliageFocus );
-bevNear = 1.0 - smoothstep( 520.0, 1000.0, bevFocusDist );
+#ifdef BEV_LEAF_UV
+  bevLeafData = uv;
+#else
+  bevLeafData = vec2( 1.0, 0.5 );
+#endif
+bevNear = 1.0 - smoothstep( 520.0, 1000.0, length( bevWorld.xz - bevFoliageFocus ) );
 vec2 bevDir = bevFoliageWind.xy;
 vec2 bevSide = vec2( -bevDir.y, bevDir.x );
 float bevAlong = dot( bevAnchor, bevDir );
 float bevAcross = dot( bevAnchor, bevSide );
-// Gust fronts roughly 85 m apart roll downwind at about 6 m/s, broken into
-// patches by a slower cross-wind swell so they never read as parallel bands.
-float bevFront = 0.5 + 0.5 * sin( bevAlong * 0.074 - bevFoliageTime * 0.45 );
-float bevPatch = 0.55 + 0.45 * sin( bevAcross * 0.021 + bevAlong * 0.009 - bevFoliageTime * 0.13 );
-float bevGustRaw = bevFront * bevFront * bevPatch;
+// Gust fronts about 105 m apart roll downwind at ~9 m/s, broken into
+// patches by a slow cross-wind swell so they never read as parallel bands.
+float bevFront = 0.5 + 0.5 * sin( bevAlong * 0.06 - bevFoliageTime * 0.55 );
+float bevPatch = 0.5 + 0.5 * sin( bevAcross * 0.019 + bevAlong * 0.008 - bevFoliageTime * 0.16 );
+float bevGustRaw = bevFront * bevFront * ( 0.35 + 0.65 * bevPatch );
 float bevMotion = step( 0.001, bevFoliageWind.z + bevFoliageWind.w );
 bevGust = bevGustRaw * bevNear * bevMotion;
-float bevReach = bevFlex * bevNear;
-// Downwind lean: a slow bough sway at ~0.27 Hz plus the passing gust.
-float bevLean = bevFoliageWind.z * ( 0.45 + 0.55 * sin( bevFoliageTime * 1.7 + bevSeed ) )
-  + bevFoliageWind.w * bevGustRaw * ( 0.7 + 0.3 * sin( bevFoliageTime * 2.9 + bevSeed * 1.7 ) );
-vec3 bevOffset = vec3( bevDir.x, 0.0, bevDir.y ) * bevLean;
-#ifndef BEV_FOLIAGE_LITE
-  // Leaf flutter across the wind, phased by height so a crown ripples.
-  float bevFlutter = sin( bevFoliageTime * 5.3 + bevSeed * 2.1 + bevWorld.y * 0.9 )
-    * 0.2 * ( bevFoliageWind.z + bevFoliageWind.w * bevGustRaw );
-  bevOffset.xz += bevSide * bevFlutter;
+// Each tree sways at its own natural rate (0.22-0.38 Hz) and phase, so a
+// park never rocks in lockstep; a passing gust pushes it over and lets go.
+float bevRate = 1.9 + 0.5 * sin( bevSeed * 1.7 );
+float bevWindAmt = bevFoliageWind.z + bevFoliageWind.w * bevGustRaw;
+float bevSwayA = sin( bevFoliageTime * bevRate + bevSeed );
+float bevSwayB = sin( bevFoliageTime * bevRate * 1.37 + bevSeed * 2.3 );
+vec2 bevLean = bevDir * ( bevFoliageWind.z * 0.3 + bevFoliageWind.w * bevGustRaw * 0.85 + bevWindAmt * 0.55 * bevSwayA )
+  + bevSide * ( bevWindAmt * 0.3 * bevSwayB );
+vec3 bevOffset = vec3( bevLean.x, -length( bevLean ) * 0.12, bevLean.y ) * bevFlex;
+#if !defined( BEV_BARK ) && !defined( BEV_FOLIAGE_LITE )
+  // Leaf rustle: the crown surface ripples outward and back, phased by
+  // position so neighbouring clumps move against each other.
+  float bevRustle = sin( bevFoliageTime * 6.3 + bevSeed + dot( bevWorld, vec3( 1.31, 1.73, 1.17 ) ) );
+  bevOffset += bevNormalW * ( bevRustle * ( 0.04 + 0.11 * bevWindAmt ) * min( bevRise * 1.4 + 0.25, 1.0 ) );
 #endif
-// A leaning crown dips a little, rather than stretching sideways.
-bevOffset.y = -abs( bevLean ) * 0.12;
-bevOffset *= bevReach;
+bevOffset *= bevNear * bevMotion;
 mvPosition = modelViewMatrix * mvPosition;
 mvPosition.xyz += mat3( viewMatrix ) * bevOffset;
 gl_Position = projectionMatrix * mvPosition;`,
       );
+    if (bark) return;
     shader.fragmentShader = shader.fragmentShader
       .replace(
         "#include <common>",
         `#include <common>
-${liteDefine}uniform vec4 bevFoliageSun;
+${defines}
+uniform vec4 bevFoliageSun;
+uniform vec4 bevFoliageWind;
+uniform float bevFoliageTime;
 varying vec3 bevLeafPos;
 varying float bevCrownY;
 varying float bevGust;
-varying float bevNear;`,
+varying float bevNear;
+varying vec2 bevLeafData;`,
       )
       .replace(
         "#include <color_fragment>",
         `#include <color_fragment>
-// Shaded underside, sunlit top: overlapping blobs separate into layers.
+// Shaded underside, sunlit top, dark gaps between the cluster's lumps.
 float bevTop = smoothstep( -0.85, 0.75, bevCrownY );
-float bevShade = mix( 0.68, 1.08, bevTop );
+float bevShade = mix( 0.64, 1.1, bevTop ) * mix( 0.6, 1.0, bevLeafData.x );
+// Lumps run from cool deep green to warm sunlit olive.
+diffuseColor.rgb *= mix( vec3( 0.9, 0.95, 1.03 ), vec3( 1.1, 1.08, 0.84 ), bevLeafData.y );
 #ifndef BEV_FOLIAGE_LITE
   // Leaf clumps: three gyroid octaves (boughs ~7 m, clumps ~3 m, sprays
   // ~1.2 m) in rest-pose world space, so the pattern rides with the crown.
@@ -3342,13 +3476,16 @@ float bevShade = mix( 0.68, 1.08, bevTop );
   float bevFilterA = 1.0 - smoothstep( 0.35, 1.2, length( fwidth( bevP ) ) );
   float bevFilterB = 1.0 - smoothstep( 0.35, 1.2, length( fwidth( bevQ ) ) );
   float bevFilterC = 1.0 - smoothstep( 0.35, 1.2, length( fwidth( bevR ) ) );
-  // Clumps facing the sky catch more light than those turned down.
   float bevLeaf = 0.15 * bevClumpA * bevFilterA + 0.17 * bevClumpB * bevFilterB + 0.13 * bevClumpC * bevFilterC;
   bevShade *= 1.0 + bevLeaf * ( 0.75 + 0.5 * bevTop ) * bevNear;
+  // Sprays on the sunlit top flicker as the wind turns their leaves.
+  float bevFlick = 0.5 + 0.5 * sin( bevFoliageTime * 4.1 + bevClumpB * 9.0 + bevClumpA * 5.0 );
+  float bevWindHere = min( bevFoliageWind.z + bevFoliageWind.w * bevGust, 1.5 );
+  bevShade *= 1.0 + 0.16 * max( bevClumpC, 0.0 ) * bevFilterC * bevFlick * bevTop * bevWindHere * bevNear;
 #endif
 // Leaves turn their paler undersides up as a gust passes, so the wind is
 // visible as a travelling sheen even from far above.
-bevShade *= 1.0 + 0.1 * bevGust;
+bevShade *= 1.0 + 0.12 * bevGust;
 diffuseColor.rgb *= bevShade;`,
       )
       .replace(
@@ -3366,7 +3503,7 @@ reflectedLight.directDiffuse += diffuseColor.rgb * vec3( 1.15, 1.22, 0.62 ) * be
       );
   };
   // Patched and unpatched standard materials must not share a compiled program.
-  material.customProgramCacheKey = () => `bev-foliage-v1-${material.alphaHash ? 1 : 0}-${foliageLite ? 1 : 0}`;
+  material.customProgramCacheKey = () => `bev-foliage-v2-${material.alphaHash ? 1 : 0}-${foliageLite ? 1 : 0}-${rooted ? 1 : 0}${bark ? 1 : 0}${leafUv ? 1 : 0}${horizon ? 1 : 0}`;
   return material;
 }
 
@@ -3744,15 +3881,18 @@ async function addProceduralDistrictTiles(
   const boxIndex = Array.from(unitBox.getIndex()?.array ?? []);
   unitBox.setIndex([...boxIndex.slice(0, 18), ...boxIndex.slice(24)]);
   unitBox.clearGroups();
-  const foliageGeometry = createFoliageCrownGeometry();
+  const foliageGeometry = createFoliageClusterGeometry();
   const trunkGeometry = new THREE.CylinderGeometry(0.5, 0.72, 1, 6);
   // One white, night-windowed material for every procedural building; the
   // colour comes per instance from the Dhaka masonry palette below.
   const buildingMaterial = applyNightWindows(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, metalness: 0.01 }), 0.5, true);
   const landmarkColliders = (scene.userData.landmarkColliders as BuildingCollider[] | undefined) ?? [];
   const shadeColor = new THREE.Color();
-  const trunkMaterial = new THREE.MeshStandardMaterial({ color: 0x5d4739, roughness: 1 });
-  const foliageMaterial = applyFoliageWind(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86 }));
+  const trunkMaterial = applyFoliageWind(new THREE.MeshStandardMaterial({ color: 0x5d4739, roughness: 1 }), { rooted: true, bark: true });
+  const foliageMaterial = applyFoliageWind(
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86 }),
+    { rooted: true, leafUv: true },
+  );
   // Tropical Dhaka canopy palette: mango/banyan shade, mahogany, kadam, koroi,
   // roadside olive, plus flowering Krishnachura, Radhachura, Jarul, and rooftop plants.
   const foliagePalette = [0x1f4027, 0x254a2b, 0x2d532e, 0x375c33, 0x284830].map((color) => new THREE.Color(color));
@@ -3980,6 +4120,10 @@ async function addProceduralDistrictTiles(
       const trunkTransforms: THREE.Matrix4[] = [];
       const foliageTransforms: THREE.Matrix4[] = [];
       const foliageColors: THREE.Color[] = [];
+      // Per instance: the tree's root x, ground y, z and full height, so the
+      // shader bends trunk and crown lumps of one tree together.
+      const trunkRoots: number[] = [];
+      const foliageRoots: number[] = [];
       const tileColliders: BuildingCollider[] = [];
       const rooftopGardenCandidates: Array<{ x: number; z: number; width: number; depth: number; topY: number; heading: number; stairX: number; stairZ: number }> = [];
       // Buildings and their stair heads share one instanced mesh per tile, written
@@ -4350,12 +4494,17 @@ async function addProceduralDistrictTiles(
             crownBase + (blob === 0 ? blobRadius * 0.48 : blobRadius * (0.2 + vegRandom() * 0.55)),
             z + Math.sin(angle) * spread,
           );
-          quaternion.setFromEuler(new THREE.Euler(vegRandom(), vegRandom(), vegRandom()));
+          // Crowns stay near upright (a tilted, squashed leaf cluster reads as
+          // a leaning slab) and spin freely about the vertical.
+          quaternion.setFromEuler(new THREE.Euler((vegRandom() - 0.5) * 0.32, vegRandom() * Math.PI * 2, (vegRandom() - 0.5) * 0.32));
           scale.set(blobRadius, blobHeight, blobRadius);
           foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
           foliageColors.push(shade.clone().offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.07, (vegRandom() - 0.5) * 0.05));
           crownTop = Math.max(crownTop, position.y + blobHeight * 0.8);
         }
+        const treeHeight = crownTop - 0.92;
+        trunkRoots.push(x, 0.92, z, treeHeight);
+        for (let blob = 0; blob < blobCount; blob++) foliageRoots.push(x, 0.92, z, treeHeight);
         registerTreePerch({
           position: new THREE.Vector3(x, crownTop - 0.3, z),
           label: "Treetop",
@@ -4403,10 +4552,11 @@ async function addProceduralDistrictTiles(
           if (Math.round(px / tileSize) !== tileX || Math.round(pz / tileSize) !== tileZ) continue;
           const radius = 1.0 + pRng() * 1.4;
           if (treeBlockedByMap(px, pz, radius)) continue;
-          quaternion.setFromEuler(new THREE.Euler(pRng(), pRng(), pRng()));
+          quaternion.setFromEuler(new THREE.Euler((pRng() - 0.5) * 0.32, pRng() * Math.PI * 2, (pRng() - 0.5) * 0.32));
           position.set(px, 0.92 + radius * 0.5, pz);
           scale.set(radius, radius * (0.65 + pRng() * 0.32), radius);
           foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
+          foliageRoots.push(px, 0.92, pz, radius * 1.6);
           foliageColors.push(bushPalette[Math.floor(pRng() * bushPalette.length)].clone().offsetHSL(0, (pRng() - 0.5) * 0.05, (pRng() - 0.5) * 0.04));
         }
       }
@@ -4526,10 +4676,11 @@ async function addProceduralDistrictTiles(
           const wz = roof.z + localX * sinH + localZ * cosH;
           const r = 0.85 + vegRandom() * 0.75;
           const h = r * (0.58 + vegRandom() * 0.28);
-          quaternion.setFromEuler(new THREE.Euler(vegRandom(), vegRandom(), vegRandom()));
+          quaternion.setFromEuler(new THREE.Euler((vegRandom() - 0.5) * 0.32, vegRandom() * Math.PI * 2, (vegRandom() - 0.5) * 0.32));
           position.set(wx, roof.topY + h * 0.5, wz);
           scale.set(r, h, r);
           foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
+          foliageRoots.push(wx, roof.topY, wz, h * 1.6);
           const plantShade = vegRandom() < 0.06
             ? bougainvilleaColor
             : rooftopGardenPalette[Math.floor(vegRandom() * rooftopGardenPalette.length)];
@@ -4558,7 +4709,7 @@ async function addProceduralDistrictTiles(
         group.add(buildings);
       }
       if (trunkTransforms.length > 0) {
-        const trunks = new THREE.InstancedMesh(trunkGeometry, trunkMaterial, trunkTransforms.length);
+        const trunks = new THREE.InstancedMesh(withTreeRoots(trunkGeometry, trunkRoots), trunkMaterial, trunkTransforms.length);
         trunkTransforms.forEach((transform, index) => trunks.setMatrixAt(index, transform));
         trunks.instanceMatrix.needsUpdate = true;
         trunks.castShadow = false;
@@ -4567,7 +4718,7 @@ async function addProceduralDistrictTiles(
       if (foliageTransforms.length > 0) {
         // Canopies and bushes share one instanced mesh; per-instance colors give
         // the palette variety without extra materials or draw calls.
-        const foliage = new THREE.InstancedMesh(foliageGeometry, foliageMaterial, foliageTransforms.length);
+        const foliage = new THREE.InstancedMesh(withTreeRoots(foliageGeometry, foliageRoots), foliageMaterial, foliageTransforms.length);
         foliageTransforms.forEach((transform, index) => {
           foliage.setMatrixAt(index, transform);
           foliage.setColorAt(index, foliageColors[index]);
@@ -4644,7 +4795,13 @@ async function addProceduralDistrictTiles(
   };
   const dispose = () => {
     outerDisposed = true;
-    for (const tile of tiles) scene.remove(tile.group);
+    for (const tile of tiles) {
+      scene.remove(tile.group);
+      // Each tile's tree meshes own a small root-attribute geometry.
+      for (const child of tile.group.children) {
+        if (child instanceof THREE.InstancedMesh && child.geometry.getAttribute("bevTreeRoot")) child.geometry.dispose();
+      }
+    }
     unitBox.dispose();
     foliageGeometry.dispose();
     trunkGeometry.dispose();
@@ -5600,16 +5757,21 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
   // triangle edges of the dome's own mesh (Military Museum).
   const geodesicFrame = new THREE.MeshStandardMaterial({ color: 0xeef1f1, roughness: 0.5, metalness: 0.3, wireframe: true });
   const unitBox = new THREE.BoxGeometry(1, 1, 1);
-  const treeCrownGeo = createFoliageCrownGeometry();
-  // Canopy greens are shared with turf stripes, hedges, aircraft and a dome,
-  // so only crowns and palm fronds switch to a swaying twin, when baked.
-  const foliageTwins = new Map<THREE.Material, THREE.Material>();
-  const foliageTwin = (material: THREE.Material) => {
+  const treeCrownGeo = createFoliageClusterGeometry();
+  // Canopy greens and bark are shared with turf stripes, hedges, aircraft, a
+  // dome and timber beams, so only tree crowns, palm fronds and tree trunks
+  // switch to a swaying twin, when baked.
+  type FoliagePart = "crown" | "frond" | "bark";
+  const foliageTwins = new Map<string, THREE.Material>();
+  const foliageTwinIds = new Map<THREE.Material, number>();
+  const foliageTwin = (material: THREE.Material, part: FoliagePart) => {
     if (!(material instanceof THREE.MeshStandardMaterial)) return material;
-    let twin = foliageTwins.get(material);
+    if (!foliageTwinIds.has(material)) foliageTwinIds.set(material, foliageTwinIds.size);
+    const key = `${foliageTwinIds.get(material)}:${part}`;
+    let twin = foliageTwins.get(key);
     if (!twin) {
-      twin = applyFoliageWind(material.clone());
-      foliageTwins.set(material, twin);
+      twin = applyFoliageWind(material.clone(), { bark: part === "bark", leafUv: part === "crown" });
+      foliageTwins.set(key, twin);
     }
     return twin;
   };
@@ -5622,7 +5784,7 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     trunkHeight = 6.2,
     canopyMat: THREE.Material = landmarkCanopy,
   ) => {
-    addCylinder(parent, 0.45, 0.7, trunkHeight, [x, trunkHeight / 2 + 0.4, z], landmarkBark, 6);
+    addCylinder(parent, 0.45, 0.7, trunkHeight, [x, trunkHeight / 2 + 0.4, z], landmarkBark, 6).userData.foliage = "bark";
     const crown = new THREE.Mesh(treeCrownGeo, canopyMat);
     crown.position.set(x, trunkHeight + radius * 0.48 + 0.4, z);
     crown.scale.set(radius, radius * 0.72, radius);
@@ -6130,7 +6292,7 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     palm.position.set(x, 0, z);
     palm.rotation.set(lean, turn, 0, "YXZ");
     parent.add(palm);
-    addCylinder(palm, 0.2, 0.32, height, [0, height / 2, 0], landmarkBark, 5);
+    addCylinder(palm, 0.2, 0.32, height, [0, height / 2, 0], landmarkBark, 5).userData.foliage = "bark";
     for (let frond = 0; frond < 7; frond++) {
       const holder = new THREE.Group();
       holder.position.set(0, height, 0);
@@ -6138,7 +6300,7 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
       palm.add(holder);
       const leaf = addBox(holder, [0.9, 0.1, 3.8], [0, -0.55, 1.75], landmarkLightCanopy);
       leaf.rotation.x = 0.42;
-      leaf.userData.foliage = true;
+      leaf.userData.foliage = "frond";
     }
   };
 
@@ -6152,7 +6314,8 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     const relative = new THREE.Matrix4();
     group.traverse((object) => {
       if (!(object instanceof THREE.Mesh) || object instanceof THREE.InstancedMesh || Array.isArray(object.material)) return;
-      if (object.geometry === treeCrownGeo || object.userData.foliage) object.material = foliageTwin(object.material);
+      if (object.geometry === treeCrownGeo) object.material = foliageTwin(object.material, "crown");
+      else if (object.userData.foliage) object.material = foliageTwin(object.material, object.userData.foliage as FoliagePart);
       const geometry = object.geometry.index ? object.geometry.toNonIndexed() : object.geometry.clone();
       for (const name of Object.keys(geometry.attributes)) {
         if (name !== "position" && name !== "normal" && name !== "uv") geometry.deleteAttribute(name);
@@ -14492,19 +14655,26 @@ function addCity(scene: THREE.Scene) {
   }
 
   const treeTrunk = new THREE.CylinderGeometry(1.1, 1.65, 7.5, 6);
-  const treeTop = createFoliageCrownGeometry();
-  const trunkMaterial = new THREE.MeshStandardMaterial({ color: 0x5d4739, roughness: 1, alphaHash: true });
+  const treeTop = createFoliageClusterGeometry();
+  const trunkMaterial = applyFoliageWind(
+    new THREE.MeshStandardMaterial({ color: 0x5d4739, roughness: 1, alphaHash: true }),
+    { rooted: true, bark: true },
+  );
   const leafMaterials = [0x2d5a36, 0x3b6d3a, 0x4d7c3f, 0xc84628].map(
-    (color) => applyFoliageWind(new THREE.MeshStandardMaterial({ color, roughness: 0.86, alphaHash: true })),
+    (color) => applyFoliageWind(new THREE.MeshStandardMaterial({ color, roughness: 0.86, alphaHash: true }), { rooted: true, leafUv: true }),
   );
   const trunkMatrices: THREE.Matrix4[] = [];
+  const trunkRoots: number[] = [];
   const foliageMatrices: THREE.Matrix4[][] = [[], [], [], []];
+  const foliageRoots: number[][] = [[], [], [], []];
   const treeQuaternion = new THREE.Quaternion();
   const treeScale = new THREE.Vector3();
   const addFallbackTree = (x: number, z: number, mature: boolean, flowering: boolean) => {
     const treeHeight = mature ? 0.85 + random() * 0.45 : 0.7 + random() * 0.35;
     treeScale.set(mature ? 0.9 : 0.78, treeHeight, mature ? 0.9 : 0.78);
     trunkMatrices.push(new THREE.Matrix4().compose(new THREE.Vector3(x, 3.75 * treeHeight, z), treeQuaternion, treeScale.clone()));
+    const fullHeight = 8.6 * treeHeight + 4;
+    trunkRoots.push(x, 0, z, fullHeight);
     for (let cluster = 0; cluster < 2; cluster++) {
       const foliageIndex = flowering ? 3 : Math.floor(random() * 3);
       const foliagePosition = new THREE.Vector3(
@@ -14512,10 +14682,11 @@ function addCity(scene: THREE.Scene) {
         8.6 * treeHeight + (cluster === 1 ? 1.8 : 0),
         z + (random() - 0.5) * 2.6,
       );
-      const foliageQuaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(random(), random(), random()));
+      const foliageQuaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler((random() - 0.5) * 0.32, random() * Math.PI * 2, (random() - 0.5) * 0.32));
       const radius = mature ? 4.2 + random() * 2.2 : 3.2 + random() * 1.7;
       const foliageScale = new THREE.Vector3(radius, radius * (0.68 + random() * 0.22), radius);
       foliageMatrices[foliageIndex].push(new THREE.Matrix4().compose(foliagePosition, foliageQuaternion, foliageScale));
+      foliageRoots[foliageIndex].push(x, 0, z, fullHeight);
     }
   };
   // Line both Hatirjheel embankments so the fallback view opens with lush lakeside greenery.
@@ -14535,12 +14706,12 @@ function addCity(scene: THREE.Scene) {
     if (Math.abs(z - lakeCenter) < 125 || Math.abs(Math.abs(z) - 285) < 28) continue;
     addFallbackTree(x, z, false, false);
   }
-  const trunks = new THREE.InstancedMesh(treeTrunk, trunkMaterial, trunkMatrices.length);
+  const trunks = new THREE.InstancedMesh(withTreeRoots(treeTrunk, trunkRoots), trunkMaterial, trunkMatrices.length);
   trunkMatrices.forEach((transform, index) => trunks.setMatrixAt(index, transform));
   trunks.instanceMatrix.needsUpdate = true;
   fallbackWorld.add(trunks);
   foliageMatrices.forEach((transforms, materialIndex) => {
-    const foliage = new THREE.InstancedMesh(treeTop, leafMaterials[materialIndex], transforms.length);
+    const foliage = new THREE.InstancedMesh(withTreeRoots(treeTop, foliageRoots[materialIndex]), leafMaterials[materialIndex], transforms.length);
     transforms.forEach((transform, index) => foliage.setMatrixAt(index, transform));
     foliage.instanceMatrix.needsUpdate = true;
     foliage.castShadow = true;
@@ -15080,7 +15251,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
       if (landmarkColliders.some((c) => Math.abs(wx - c.x) < c.halfWidth + r + 2 && Math.abs(wz - c.z) < c.halfDepth + r + 2)) continue;
       if (footprintBlockedByGround(wx, wz, 2.5, 2.5)) continue;
       horizonPos.set(wx, 6.2 + horizonRng() * 2.5, wz);
-      horizonQuat.setFromEuler(new THREE.Euler(horizonRng(), horizonRng(), horizonRng()));
+      horizonQuat.setFromEuler(new THREE.Euler((horizonRng() - 0.5) * 0.32, horizonRng() * Math.PI * 2, (horizonRng() - 0.5) * 0.32));
       horizonScale.set(r, r * 0.65, r);
       horizonTransforms.push(horizonMatrix.compose(horizonPos, horizonQuat, horizonScale).clone());
       horizonColors.push(
@@ -15118,7 +15289,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
         if (inAirportClearance(wx, wz, 20) || metroCorridor.blocksCircle(wx, wz, 8)) continue;
         const r = 4.4 + horizonRng() * 2.6;
         horizonPos.set(wx, 5.8 + horizonRng() * 2.0, wz);
-        horizonQuat.setFromEuler(new THREE.Euler(horizonRng(), horizonRng(), horizonRng()));
+        horizonQuat.setFromEuler(new THREE.Euler((horizonRng() - 0.5) * 0.32, horizonRng() * Math.PI * 2, (horizonRng() - 0.5) * 0.32));
         horizonScale.set(r, r * 0.65, r);
         horizonTransforms.push(horizonMatrix.compose(horizonPos, horizonQuat, horizonScale).clone());
         horizonColors.push(
@@ -15133,7 +15304,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
   if (horizonTransforms.length > 0) {
     const horizonMesh = new THREE.InstancedMesh(
       createFoliageCrownGeometry(0),
-      applyFoliageWind(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 })),
+      applyFoliageWind(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 }), { horizon: true }),
       horizonTransforms.length,
     );
     horizonMesh.name = "OSM horizon Dhaka canopy";
