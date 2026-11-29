@@ -3359,6 +3359,214 @@ function withTreeRoots(base: THREE.BufferGeometry, roots: number[]) {
   return geometry;
 }
 
+// Dhaka's trees by silhouette, so a park, avenue or landmark lawn reads as a
+// mix rather than one lollipop repeated: broadleaf domes (mango, jackfruit,
+// mahogany), flat-topped rain trees and krishnachura on forked limbs,
+// columnar debdaru, coconut palms, and banana clumps. One builder serves the
+// streamed city tiles, the baked landmarks and the offline fallback world;
+// each passes a sink that turns parts into instances or meshes.
+type TreeSpecies = "broadleaf" | "rain" | "debdaru" | "palm" | "banana";
+/** Parts drawn with the unit trunk prism (radius 0.5 top, 0.72 base, height 1). */
+type TreeWoodPart = "bark" | "palmTrunk" | "palmFrond" | "bananaStem" | "bananaLeaf";
+/** Parts drawn with the crown cluster geometry. */
+type TreeLeafPart = "leaf" | "debdaru" | "palmHeart";
+type SpeciesTreeSink = {
+  /** The vectors are scratch objects: copy them, do not keep them. */
+  wood: (position: THREE.Vector3, quaternion: THREE.Quaternion, scale: THREE.Vector3, part: TreeWoodPart) => void;
+  /** `secondary` marks side pads and small parts a budget-bound sink may draw cheaper. */
+  leaf: (position: THREE.Vector3, quaternion: THREE.Quaternion, scale: THREE.Vector3, part: TreeLeafPart, secondary: boolean) => void;
+};
+type SpeciesTreeOptions = {
+  /** Crown radius: umbrella radius, frond length, or column width. */
+  canopyRadius: number;
+  /** Broadleaf only. */
+  trunkHeight?: number;
+  trunkThickness?: number;
+  blobCount?: number;
+  /** Broadleaf crown height over radius; random 0.62-0.86 when unset. */
+  blobFlatness?: number;
+  /** Rain-tree limbs and palm fronds; random when unset. */
+  limbs?: number;
+  fronds?: number;
+  /** Palm only; random when unset. */
+  height?: number;
+  lean?: number;
+  leanAzimuth?: number;
+};
+const treePosition = new THREE.Vector3();
+const treeQuaternion = new THREE.Quaternion();
+const treeScale = new THREE.Vector3();
+const treeEuler = new THREE.Euler();
+const treeAxisX = new THREE.Vector3();
+const treeAxisY = new THREE.Vector3();
+const treeAxisZ = new THREE.Vector3();
+const treeBasis = new THREE.Matrix4();
+const TREE_UP = new THREE.Vector3(0, 1, 0);
+
+/** Builds one tree standing at (x, ground, z); returns its top and perch point. */
+function buildSpeciesTree(
+  species: TreeSpecies,
+  x: number,
+  ground: number,
+  z: number,
+  options: SpeciesTreeOptions,
+  rng: () => number,
+  sink: SpeciesTreeSink,
+) {
+  const p = treePosition;
+  const q = treeQuaternion;
+  const sc = treeScale;
+  // A flattened prism as a palm frond or banana leaf: from the air a flat
+  // green blade reads far better than a ball, and it costs one wood part.
+  const blade = (bx: number, by: number, bz: number, azimuth: number, elevation: number, length: number, width: number, part: TreeWoodPart) => {
+    treeAxisY.set(Math.cos(azimuth) * Math.cos(elevation), Math.sin(elevation), Math.sin(azimuth) * Math.cos(elevation));
+    treeAxisX.crossVectors(TREE_UP, treeAxisY).normalize();
+    treeAxisZ.crossVectors(treeAxisX, treeAxisY);
+    q.setFromRotationMatrix(treeBasis.makeBasis(treeAxisX, treeAxisY, treeAxisZ));
+    // The prism is wider at its base, which becomes the stalk end.
+    p.set(bx + treeAxisY.x * length / 2, by + treeAxisY.y * length / 2, bz + treeAxisY.z * length / 2);
+    sc.set(width, length, 0.09);
+    sink.wood(p, q, sc, part);
+  };
+  // A straight wood part from a base point along a direction.
+  const limb = (bx: number, by: number, bz: number, dx: number, dy: number, dz: number, length: number, thickness: number, part: TreeWoodPart) => {
+    treeAxisY.set(dx, dy, dz).normalize();
+    q.setFromUnitVectors(TREE_UP, treeAxisY);
+    p.set(bx + treeAxisY.x * length / 2, by + treeAxisY.y * length / 2, bz + treeAxisY.z * length / 2);
+    sc.set(thickness, length, thickness);
+    sink.wood(p, q, sc, part);
+  };
+  const { canopyRadius } = options;
+  let top = ground;
+  let perchX = x;
+  let perchZ = z;
+
+  if (species === "palm") {
+    // Coconut palm: a slim pale trunk leaning off true, and a crown of
+    // drooping fronds round a small leafy heart.
+    const height = options.height ?? 9 + rng() * 5;
+    const lean = options.lean ?? 0.05 + rng() * 0.16;
+    const azimuth = options.leanAzimuth ?? rng() * Math.PI * 2;
+    const dx = Math.sin(lean) * Math.cos(azimuth);
+    const dz = Math.sin(lean) * Math.sin(azimuth);
+    const dy = Math.cos(lean);
+    limb(x, ground, z, dx, dy, dz, height, 0.42, "palmTrunk");
+    const topX = x + dx * height;
+    const topY = ground + dy * height;
+    const topZ = z + dz * height;
+    const fronds = options.fronds ?? 7 + Math.floor(rng() * 2);
+    const turn = rng() * Math.PI * 2;
+    for (let frond = 0; frond < fronds; frond++) {
+      const frondAzimuth = turn + (frond / fronds) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+      // A few young fronds stand up; most arch out and down.
+      const elevation = frond % 4 === 0 ? 0.35 + rng() * 0.3 : -(0.18 + rng() * 0.42);
+      blade(topX, topY - 0.15, topZ, frondAzimuth, elevation, canopyRadius * (0.85 + rng() * 0.25), 0.62, "palmFrond");
+    }
+    q.setFromEuler(treeEuler.set(0, rng() * Math.PI * 2, 0));
+    p.set(topX, topY + 0.1, topZ);
+    sc.set(0.95, 0.75, 0.95);
+    sink.leaf(p, q, sc, "palmHeart", true);
+    top = topY + 0.8;
+    perchX = topX;
+    perchZ = topZ;
+  } else if (species === "banana") {
+    // A clump of banana plants: short green stems with big paddle leaves
+    // rising and arching out.
+    const plants = 1 + Math.floor(rng() * 3);
+    for (let plant = 0; plant < plants; plant++) {
+      const px = x + (plant === 0 ? 0 : (rng() - 0.5) * 3.2);
+      const pz = z + (plant === 0 ? 0 : (rng() - 0.5) * 3.2);
+      const stem = 1.6 + rng() * 1.1;
+      limb(px, ground, pz, (rng() - 0.5) * 0.12, 1, (rng() - 0.5) * 0.12, stem, 0.34, "bananaStem");
+      const leaves = 5 + Math.floor(rng() * 2);
+      const turn = rng() * Math.PI * 2;
+      for (let leaf = 0; leaf < leaves; leaf++) {
+        const leafAzimuth = turn + (leaf / leaves) * Math.PI * 2 + (rng() - 0.5) * 0.5;
+        blade(px, ground + stem - 0.1, pz, leafAzimuth, 0.3 + rng() * 0.55, 2.1 + rng() * 0.8, 0.85, "bananaLeaf");
+      }
+      top = Math.max(top, ground + stem + 2);
+    }
+  } else if (species === "rain") {
+    // Rain tree / krishnachura: a short stout trunk forking into angled
+    // limbs under a wide, flat umbrella of foliage pads.
+    const trunkHeight = 2.4 + rng() * 1.4;
+    const thickness = 0.8 + rng() * 0.3;
+    limb(x, ground, z, 0, 1, 0, trunkHeight, thickness, "bark");
+    const forkY = ground + trunkHeight - 0.3;
+    const limbs = options.limbs ?? 2 + (rng() < 0.45 ? 1 : 0);
+    const turn = rng() * Math.PI * 2;
+    const limbLength = canopyRadius * (0.5 + rng() * 0.2);
+    const tips: Array<[number, number, number]> = [];
+    for (let index = 0; index < limbs; index++) {
+      const limbAzimuth = turn + (index / limbs) * Math.PI * 2 + (rng() - 0.5) * 0.5;
+      const tilt = 0.55 + rng() * 0.3;
+      const dx = Math.cos(limbAzimuth) * Math.sin(tilt);
+      const dy = Math.cos(tilt);
+      const dz = Math.sin(limbAzimuth) * Math.sin(tilt);
+      limb(x, forkY, z, dx, dy, dz, limbLength, thickness * 0.62, "bark");
+      tips.push([x + dx * limbLength, forkY + dy * limbLength, z + dz * limbLength]);
+    }
+    const crownY = Math.max(...tips.map((tip) => tip[1])) + canopyRadius * 0.12;
+    const pads: Array<[number, number, number, number]> = [[x, crownY, z, canopyRadius]];
+    for (const [tx, ty, tz] of tips) pads.push([tx, ty + canopyRadius * 0.05, tz, canopyRadius * (0.55 + rng() * 0.15)]);
+    for (const [index, [px, py, pz, radius]] of pads.entries()) {
+      q.setFromEuler(treeEuler.set((rng() - 0.5) * 0.12, rng() * Math.PI * 2, (rng() - 0.5) * 0.12));
+      p.set(px, py, pz);
+      sc.set(radius, radius * (0.26 + rng() * 0.08), radius);
+      sink.leaf(p, q, sc, "leaf", index > 0);
+      top = Math.max(top, py + radius * 0.3);
+    }
+  } else if (species === "debdaru") {
+    // Debdaru (mast tree): a tall, narrow, dark-green column, as it lines
+    // Dhaka's campus roads and avenues.
+    const trunkHeight = 2.2 + rng() * 0.8;
+    limb(x, ground, z, 0, 1, 0, trunkHeight, 0.42, "bark");
+    const width = canopyRadius;
+    const column = width * (4.4 + rng() * 1.2);
+    const lowerY = ground + trunkHeight + column * 0.3;
+    for (const [index, [py, w, h]] of ([[lowerY, width, column * 0.34], [lowerY + column * 0.42, width * 0.72, column * 0.3]] as const).entries()) {
+      q.setFromEuler(treeEuler.set(0, rng() * Math.PI * 2, 0));
+      p.set(x + (rng() - 0.5) * 0.3, py, z + (rng() - 0.5) * 0.3);
+      sc.set(w, h, w);
+      sink.leaf(p, q, sc, "debdaru", index > 0);
+      top = Math.max(top, py + h * 0.85);
+    }
+  } else {
+    const trunkHeight = options.trunkHeight ?? 6;
+    const thickness = options.trunkThickness ?? 0.6;
+    q.setFromEuler(treeEuler.set((rng() - 0.5) * 0.08, rng() * Math.PI, (rng() - 0.5) * 0.08));
+    p.set(x, ground + trunkHeight / 2, z);
+    sc.set(thickness, trunkHeight, thickness);
+    sink.wood(p, q, sc, "bark");
+    const crownBase = ground + trunkHeight;
+    const blobs = options.blobCount ?? 1;
+    top = crownBase;
+    for (let blob = 0; blob < blobs; blob++) {
+      const spread = blob === 0 ? 0 : canopyRadius * (0.34 + rng() * 0.42);
+      const angle = rng() * Math.PI * 2;
+      const radius = canopyRadius * (blob === 0 ? 1 : 0.62 + rng() * 0.28);
+      const height = radius * (options.blobFlatness ?? 0.62 + rng() * 0.24);
+      p.set(
+        x + Math.cos(angle) * spread,
+        crownBase + (blob === 0 ? radius * 0.48 : radius * (0.2 + rng() * 0.55)),
+        z + Math.sin(angle) * spread,
+      );
+      // Crowns stay near upright (a tilted, squashed leaf cluster reads as a
+      // leaning slab) and spin freely about the vertical.
+      q.setFromEuler(treeEuler.set((rng() - 0.5) * 0.32, rng() * Math.PI * 2, (rng() - 0.5) * 0.32));
+      sc.set(radius, height, radius);
+      sink.leaf(p, q, sc, "leaf", blob > 0);
+      top = Math.max(top, p.y + height * 0.8);
+    }
+  }
+  return { top, perchX, perchZ };
+}
+
+/** A small string-free hash for picking a stable species from a position. */
+function treeSeed(x: number, z: number) {
+  return Math.abs(Math.floor(Math.sin(x * 12.9898 + z * 78.233) * 43_758.545) % 2_147_483_646) + 1;
+}
+
 type FoliageWindOptions = {
   /** Meshes carry a per-instance `bevTreeRoot` (see withTreeRoots). */
   rooted?: boolean;
@@ -4517,11 +4725,6 @@ async function addProceduralDistrictTiles(
         return foliagePalette[Math.floor(vegRandom() * foliagePalette.length)];
       };
 
-      // Dhaka's street and park trees by silhouette, so a park or avenue reads
-      // as a mix rather than one lollipop repeated: broadleaf domes (mango,
-      // jackfruit, mahogany), flat-topped rain trees and krishnachura on forked
-      // limbs, columnar debdaru, coconut palms, and banana clumps in yards.
-      type TreeSpecies = "broadleaf" | "rain" | "debdaru" | "palm" | "banana";
       const pickSpecies = (tier: TreeTier): TreeSpecies => {
         const roll = vegRandom();
         if (tier === "wood") return roll < 0.12 ? "rain" : "broadleaf";
@@ -4530,32 +4733,27 @@ async function addProceduralDistrictTiles(
         if (tier === "avenue") return roll < 0.22 ? "rain" : roll < 0.42 ? "debdaru" : roll < 0.48 ? "palm" : "broadleaf";
         return roll < 0.22 ? "palm" : roll < 0.4 ? "banana" : roll < 0.46 ? "debdaru" : "broadleaf";
       };
-      const pushTrunk = (color: THREE.Color, root: number[]) => {
-        trunkTransforms.push(matrix.compose(position, quaternion, scale).clone());
-        trunkColors.push(color);
-        trunkRoots.push(...root);
+      // Per-tree colours and root, read by the shared sink below.
+      let treeRoot: number[] = [];
+      let treeShade = foliagePalette[0];
+      let treeFrond = palmFrondPalette[0];
+      let treeDebdaru = debdaruPalette[0];
+      const woodColors: Record<Exclude<TreeWoodPart, "palmFrond">, THREE.Color> = {
+        bark: barkColor, palmTrunk: palmTrunkColor, bananaStem: bananaStemColor, bananaLeaf: bananaLeafColor,
       };
-      // A flattened, tapered prism as a palm frond or banana leaf, drawn with
-      // the trunks: from the air a flat green blade reads far better than a
-      // ball, and it costs one trunk instance (24 triangles).
-      const bladeX = new THREE.Vector3();
-      const bladeY = new THREE.Vector3();
-      const bladeZ = new THREE.Vector3();
-      const bladeBasis = new THREE.Matrix4();
-      const worldUp = new THREE.Vector3(0, 1, 0);
-      const pushBlade = (
-        baseX: number, baseY: number, baseZ: number,
-        azimuth: number, elevation: number, length: number, width: number,
-        color: THREE.Color, root: number[],
-      ) => {
-        bladeY.set(Math.cos(azimuth) * Math.cos(elevation), Math.sin(elevation), Math.sin(azimuth) * Math.cos(elevation));
-        bladeX.crossVectors(worldUp, bladeY).normalize();
-        bladeZ.crossVectors(bladeX, bladeY);
-        quaternion.setFromRotationMatrix(bladeBasis.makeBasis(bladeX, bladeY, bladeZ));
-        // The trunk prism is wider at its base, which becomes the leaf stalk end.
-        position.set(baseX + bladeY.x * length / 2, baseY + bladeY.y * length / 2, baseZ + bladeY.z * length / 2);
-        scale.set(width, length, 0.09);
-        pushTrunk(color, root);
+      const tileSink: SpeciesTreeSink = {
+        wood(p, q, sc, part) {
+          trunkTransforms.push(matrix.compose(p, q, sc).clone());
+          trunkColors.push(part === "palmFrond" ? treeFrond : woodColors[part]);
+          trunkRoots.push(...treeRoot);
+        },
+        leaf(p, q, sc, part) {
+          foliageTransforms.push(matrix.compose(p, q, sc).clone());
+          foliageColors.push(part === "palmHeart"
+            ? treeFrond.clone().offsetHSL(0, 0, -0.06)
+            : (part === "debdaru" ? treeDebdaru : treeShade).clone().offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.07, (vegRandom() - 0.5) * 0.05));
+          foliageRoots.push(...treeRoot);
+        },
       };
 
       const placeTree = (x: number, z: number, tier: TreeTier) => {
@@ -4586,168 +4784,31 @@ async function addProceduralDistrictTiles(
         treeSpots.push({ x, z, minSep });
         const ground = 0.92;
         // Roots are pushed before the tree's height is known, then patched.
-        const root = [x, ground, z, 10];
+        treeRoot = [x, ground, z, 10];
+        treeShade = pickCanopyShade(tier);
+        treeFrond = palmFrondPalette[Math.floor(vegRandom() * palmFrondPalette.length)];
+        treeDebdaru = debdaruPalette[Math.floor(vegRandom() * debdaruPalette.length)];
         const trunkStart = trunkRoots.length;
         const foliageStart = foliageRoots.length;
-        let crownTop = ground;
-        let perchX = x;
-        let perchZ = z;
-
-        if (species === "palm") {
-          // Coconut palm: a slim pale trunk leaning off true, and a crown of
-          // drooping fronds round a small leafy heart.
-          const height = 9 + vegRandom() * 5;
-          const lean = 0.05 + vegRandom() * 0.16;
-          const leanAzimuth = vegRandom() * Math.PI * 2;
-          const leanX = Math.sin(lean) * Math.cos(leanAzimuth);
-          const leanZ = Math.sin(lean) * Math.sin(leanAzimuth);
-          const leanY = Math.cos(lean);
-          bladeY.set(leanX, leanY, leanZ);
-          quaternion.setFromUnitVectors(worldUp, bladeY);
-          position.set(x + leanX * height / 2, ground + leanY * height / 2, z + leanZ * height / 2);
-          scale.set(0.42, height, 0.42);
-          pushTrunk(palmTrunkColor, root);
-          const topX = x + leanX * height;
-          const topY = ground + leanY * height;
-          const topZ = z + leanZ * height;
-          const frondColor = palmFrondPalette[Math.floor(vegRandom() * palmFrondPalette.length)];
-          const frondCount = 7 + Math.floor(vegRandom() * 2);
-          const frondLength = canopyRadius;
-          const turn = vegRandom() * Math.PI * 2;
-          for (let frond = 0; frond < frondCount; frond++) {
-            const azimuth = turn + (frond / frondCount) * Math.PI * 2 + (vegRandom() - 0.5) * 0.35;
-            // A few young fronds stand up; most arch out and down.
-            const elevation = frond % 4 === 0 ? 0.35 + vegRandom() * 0.3 : -(0.18 + vegRandom() * 0.42);
-            pushBlade(topX, topY - 0.15, topZ, azimuth, elevation, frondLength * (0.85 + vegRandom() * 0.25), 0.62, frondColor, root);
-          }
-          quaternion.setFromEuler(new THREE.Euler(0, vegRandom() * Math.PI * 2, 0));
-          position.set(topX, topY + 0.1, topZ);
-          scale.set(0.95, 0.75, 0.95);
-          foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
-          foliageColors.push(frondColor.clone().offsetHSL(0, 0, -0.06));
-          foliageRoots.push(...root);
-          crownTop = topY + 0.8;
-          perchX = topX;
-          perchZ = topZ;
-        } else if (species === "banana") {
-          // A clump of banana plants: short green stems with big paddle leaves
-          // rising and arching out. Low enough that they get no perch.
-          const plants = 1 + Math.floor(vegRandom() * 3);
-          for (let plant = 0; plant < plants; plant++) {
-            const px = x + (plant === 0 ? 0 : (vegRandom() - 0.5) * 3.2);
-            const pz = z + (plant === 0 ? 0 : (vegRandom() - 0.5) * 3.2);
-            const stem = 1.6 + vegRandom() * 1.1;
-            quaternion.setFromEuler(new THREE.Euler((vegRandom() - 0.5) * 0.12, 0, (vegRandom() - 0.5) * 0.12));
-            position.set(px, ground + stem / 2, pz);
-            scale.set(0.34, stem, 0.34);
-            pushTrunk(bananaStemColor, root);
-            const leaves = 5 + Math.floor(vegRandom() * 2);
-            const turn = vegRandom() * Math.PI * 2;
-            for (let leaf = 0; leaf < leaves; leaf++) {
-              const azimuth = turn + (leaf / leaves) * Math.PI * 2 + (vegRandom() - 0.5) * 0.5;
-              pushBlade(px, ground + stem - 0.1, pz, azimuth, 0.3 + vegRandom() * 0.55, 2.1 + vegRandom() * 0.8, 0.85, bananaLeafColor, root);
-            }
-            crownTop = Math.max(crownTop, ground + stem + 2);
-          }
-        } else if (species === "rain") {
-          // Rain tree / krishnachura: a short stout trunk forking into angled
-          // limbs under a wide, flat umbrella of foliage pads.
-          const trunkHeight = 2.4 + vegRandom() * 1.4;
-          const thickness = 0.8 + vegRandom() * 0.3;
-          quaternion.identity();
-          position.set(x, ground + trunkHeight / 2, z);
-          scale.set(thickness, trunkHeight, thickness);
-          pushTrunk(barkColor, root);
-          const forkY = ground + trunkHeight;
-          const limbs = 2 + (vegRandom() < 0.45 ? 1 : 0);
-          const limbTurn = vegRandom() * Math.PI * 2;
-          const limbLength = 3.6 + vegRandom() * 1.6;
-          const tips: Array<[number, number, number]> = [];
-          for (let limb = 0; limb < limbs; limb++) {
-            const azimuth = limbTurn + (limb / limbs) * Math.PI * 2 + (vegRandom() - 0.5) * 0.5;
-            const tilt = 0.55 + vegRandom() * 0.3;
-            bladeY.set(Math.cos(azimuth) * Math.sin(tilt), Math.cos(tilt), Math.sin(azimuth) * Math.sin(tilt));
-            quaternion.setFromUnitVectors(worldUp, bladeY);
-            position.set(x + bladeY.x * limbLength / 2, forkY - 0.3 + bladeY.y * limbLength / 2, z + bladeY.z * limbLength / 2);
-            scale.set(thickness * 0.62, limbLength, thickness * 0.62);
-            pushTrunk(barkColor, root);
-            tips.push([x + bladeY.x * limbLength, forkY - 0.3 + bladeY.y * limbLength, z + bladeY.z * limbLength]);
-          }
-          const shade = pickCanopyShade(tier);
-          const crownY = Math.max(...tips.map((tip) => tip[1])) + canopyRadius * 0.12;
-          const pads: Array<[number, number, number, number]> = [[x, crownY, z, canopyRadius]];
-          for (const [tx, ty, tz] of tips) pads.push([tx, ty + canopyRadius * 0.05, tz, canopyRadius * (0.55 + vegRandom() * 0.15)]);
-          for (const [px, py, pz, radius] of pads) {
-            quaternion.setFromEuler(new THREE.Euler((vegRandom() - 0.5) * 0.12, vegRandom() * Math.PI * 2, (vegRandom() - 0.5) * 0.12));
-            position.set(px, py, pz);
-            scale.set(radius, radius * (0.26 + vegRandom() * 0.08), radius);
-            foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
-            foliageColors.push(shade.clone().offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.07, (vegRandom() - 0.5) * 0.05));
-            foliageRoots.push(...root);
-            crownTop = Math.max(crownTop, py + radius * 0.3);
-          }
-        } else if (species === "debdaru") {
-          // Debdaru (mast tree): a tall, narrow, dark-green column, as it lines
-          // Dhaka's campus roads and avenues.
-          const trunkHeight = 2.2 + vegRandom() * 0.8;
-          quaternion.identity();
-          position.set(x, ground + trunkHeight / 2, z);
-          scale.set(0.42, trunkHeight, 0.42);
-          pushTrunk(barkColor, root);
-          const width = canopyRadius;
-          const columnHeight = width * (4.4 + vegRandom() * 1.2);
-          const shade = debdaruPalette[Math.floor(vegRandom() * debdaruPalette.length)];
-          const lowerY = ground + trunkHeight + columnHeight * 0.3;
-          for (const [py, w, h] of [[lowerY, width, columnHeight * 0.34], [lowerY + columnHeight * 0.42, width * 0.72, columnHeight * 0.3]] as const) {
-            quaternion.setFromEuler(new THREE.Euler(0, vegRandom() * Math.PI * 2, 0));
-            position.set(x + (vegRandom() - 0.5) * 0.3, py, z + (vegRandom() - 0.5) * 0.3);
-            scale.set(w, h, w);
-            foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
-            foliageColors.push(shade.clone().offsetHSL(0, (vegRandom() - 0.5) * 0.06, (vegRandom() - 0.5) * 0.04));
-            foliageRoots.push(...root);
-            crownTop = Math.max(crownTop, py + h * 0.85);
-          }
-        } else {
-          const trunkHeight = tier === "park" || tier === "wood"
+        const built = buildSpeciesTree(species, x, ground, z, {
+          canopyRadius,
+          trunkHeight: tier === "park" || tier === "wood"
             ? 6.2 + vegRandom() * 4.0
             : tier === "lakeside" || tier === "avenue"
               ? 5.4 + vegRandom() * 3.2
-              : 4.8 + vegRandom() * 3.0;
-          const trunkThickness = tier === "park" || tier === "wood" ? 0.62 + vegRandom() * 0.36 : 0.5 + vegRandom() * 0.3;
-          quaternion.setFromEuler(new THREE.Euler((vegRandom() - 0.5) * 0.08, vegRandom() * Math.PI, (vegRandom() - 0.5) * 0.08));
-          position.set(x, trunkHeight / 2 + ground, z);
-          scale.set(trunkThickness, trunkHeight, trunkThickness);
-          pushTrunk(barkColor, root);
-          const crownBase = trunkHeight + ground;
-          const shade = pickCanopyShade(tier);
-          const blobCount = tier === "wood"
+              : 4.8 + vegRandom() * 3.0,
+          trunkThickness: tier === "park" || tier === "wood" ? 0.62 + vegRandom() * 0.36 : 0.5 + vegRandom() * 0.3,
+          blobCount: tier === "wood"
             ? 1
             : tier === "park"
             ? 2 + Math.floor(vegRandom() * 2)
             : tier === "courtyard"
               ? (canopyRadius > 3.5 ? 2 : 1)
-              : 2;
-          crownTop = crownBase;
-          for (let blob = 0; blob < blobCount; blob++) {
-            const spread = blob === 0 ? 0 : canopyRadius * (0.34 + vegRandom() * 0.42);
-            const angle = vegRandom() * Math.PI * 2;
-            const blobRadius = canopyRadius * (blob === 0 ? 1 : 0.62 + vegRandom() * 0.28);
-            const blobHeight = blobRadius * (0.62 + vegRandom() * 0.24);
-            position.set(
-              x + Math.cos(angle) * spread,
-              crownBase + (blob === 0 ? blobRadius * 0.48 : blobRadius * (0.2 + vegRandom() * 0.55)),
-              z + Math.sin(angle) * spread,
-            );
-            // Crowns stay near upright (a tilted, squashed leaf cluster reads as
-            // a leaning slab) and spin freely about the vertical.
-            quaternion.setFromEuler(new THREE.Euler((vegRandom() - 0.5) * 0.32, vegRandom() * Math.PI * 2, (vegRandom() - 0.5) * 0.32));
-            scale.set(blobRadius, blobHeight, blobRadius);
-            foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
-            foliageColors.push(shade.clone().offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.07, (vegRandom() - 0.5) * 0.05));
-            foliageRoots.push(...root);
-            crownTop = Math.max(crownTop, position.y + blobHeight * 0.8);
-          }
-        }
+              : 2,
+        }, vegRandom, tileSink);
+        const crownTop = built.top;
+        const perchX = built.perchX;
+        const perchZ = built.perchZ;
         // Every part of the tree bends from the same root over its full height.
         const treeHeight = Math.max(crownTop - ground, 1);
         for (let index = trunkStart + 3; index < trunkRoots.length; index += 4) trunkRoots[index] = treeHeight;
@@ -6032,6 +6093,46 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     return twin;
   };
 
+  // Landmark trees use the same Dhaka species as the city tiles, built as
+  // meshes that bakeGroup merges. The species is picked from the tree's own
+  // position, so a landmark always grows the same trees.
+  // Landmark modules have triangle budgets, so their trees are drawn a little
+  // cheaper than the city's: open five-sided wood (10 triangles) and low side
+  // pads, keeping each tree near the old trunk-and-ball cost.
+  const treeWoodGeo = new THREE.CylinderGeometry(0.5, 0.72, 1, 5, 1, true);
+  const treePadGeo = createFoliageCrownGeometry(0);
+  const landmarkPalmBark = new THREE.MeshStandardMaterial({ color: 0x8a7a63, roughness: 1 });
+  const landmarkPalmFrond = new THREE.MeshStandardMaterial({ color: 0x6b9a3c, roughness: 0.82 });
+  const landmarkBananaStem = new THREE.MeshStandardMaterial({ color: 0x7d9a4a, roughness: 0.9 });
+  const landmarkBananaLeaf = new THREE.MeshStandardMaterial({ color: 0x8db84c, roughness: 0.8 });
+  const landmarkDebdaru = new THREE.MeshStandardMaterial({ color: 0x2f5a2f, roughness: 0.86 });
+  const landmarkWood: Record<TreeWoodPart, THREE.Material> = {
+    bark: landmarkBark, palmTrunk: landmarkPalmBark, palmFrond: landmarkPalmFrond,
+    bananaStem: landmarkBananaStem, bananaLeaf: landmarkBananaLeaf,
+  };
+  const landmarkTreeSink = (parent: THREE.Object3D, canopyMat: THREE.Material): SpeciesTreeSink => ({
+    wood(p, q, sc, part) {
+      const mesh = new THREE.Mesh(treeWoodGeo, landmarkWood[part]);
+      mesh.position.copy(p);
+      mesh.quaternion.copy(q);
+      mesh.scale.copy(sc);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.userData.foliage = part === "palmFrond" || part === "bananaLeaf" ? "frond" : "bark";
+      parent.add(mesh);
+    },
+    leaf(p, q, sc, part, secondary) {
+      const mesh = new THREE.Mesh(secondary ? treePadGeo : treeCrownGeo, part === "debdaru" ? landmarkDebdaru : part === "palmHeart" ? landmarkPalmFrond : canopyMat);
+      if (secondary) mesh.userData.foliage = "frond";
+      mesh.position.copy(p);
+      mesh.quaternion.copy(q);
+      mesh.scale.copy(sc);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      parent.add(mesh);
+    },
+  });
+
   const addLandmarkTree = (
     parent: THREE.Object3D,
     x: number,
@@ -6040,13 +6141,27 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     trunkHeight = 6.2,
     canopyMat: THREE.Material = landmarkCanopy,
   ) => {
-    addCylinder(parent, 0.45, 0.7, trunkHeight, [x, trunkHeight / 2 + 0.4, z], landmarkBark, 6).userData.foliage = "bark";
-    const crown = new THREE.Mesh(treeCrownGeo, canopyMat);
-    crown.position.set(x, trunkHeight + radius * 0.48 + 0.4, z);
-    crown.scale.set(radius, radius * 0.72, radius);
-    crown.castShadow = true;
-    crown.receiveShadow = true;
-    parent.add(crown);
+    const rng = seededRandom(treeSeed(x, z));
+    const roll = rng();
+    // Flowering krishnachura is an umbrella tree; otherwise a lawn mix.
+    // Small accent trees stay broadleaf or palm, never a wide umbrella.
+    const species: TreeSpecies = canopyMat === landmarkKrishnachura
+      ? "rain"
+      : roll < (radius >= 4 ? 0.3 : 0) ? "rain"
+      : roll < 0.4 ? "debdaru"
+      : roll < 0.48 ? "palm"
+      : "broadleaf";
+    buildSpeciesTree(species, x, 0.4, z, {
+      // Umbrellas and columns keep to about the footprint the caller cleared.
+      canopyRadius: species === "rain" ? radius * 0.85 : species === "debdaru" ? radius * 0.5 : species === "palm" ? 3.8 : radius,
+      trunkHeight,
+      trunkThickness: 1.2,
+      blobCount: 1,
+      blobFlatness: 0.72,
+      height: trunkHeight * 1.5,
+      limbs: 2,
+      fronds: 7,
+    }, rng, landmarkTreeSink(parent, canopyMat));
   };
 
   const addFerrisWheel = (
@@ -6544,20 +6659,8 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
   // A coconut or palmyra palm: a slim leaning trunk and a crown of drooping
   // fronds, far more legible from the air than a round crown on a stick.
   const addPalm = (parent: THREE.Object3D, x: number, z: number, height = 10, lean = 0.08, turn = 0) => {
-    const palm = new THREE.Group();
-    palm.position.set(x, 0, z);
-    palm.rotation.set(lean, turn, 0, "YXZ");
-    parent.add(palm);
-    addCylinder(palm, 0.2, 0.32, height, [0, height / 2, 0], landmarkBark, 5).userData.foliage = "bark";
-    for (let frond = 0; frond < 7; frond++) {
-      const holder = new THREE.Group();
-      holder.position.set(0, height, 0);
-      holder.rotation.set(0, (frond / 7) * Math.PI * 2, 0);
-      palm.add(holder);
-      const leaf = addBox(holder, [0.9, 0.1, 3.8], [0, -0.55, 1.75], landmarkLightCanopy);
-      leaf.rotation.x = 0.42;
-      leaf.userData.foliage = "frond";
-    }
+    // The same coconut palm the city tiles grow, leaning the requested way.
+    buildSpeciesTree("palm", x, 0, z, { canopyRadius: 3.8, height, lean, leanAzimuth: Math.PI / 2 - turn, fronds: 7 }, seededRandom(treeSeed(x, z)), landmarkTreeSink(parent, landmarkLightCanopy));
   };
 
   // Collapse a finished detail group to one mesh per material. Landmark detail
@@ -6584,7 +6687,7 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     });
     for (const source of sources) {
       source.removeFromParent();
-      if (source.geometry !== unitBox && source.geometry !== treeCrownGeo) source.geometry.dispose();
+      if (source.geometry !== unitBox && source.geometry !== treeCrownGeo && source.geometry !== treeWoodGeo && source.geometry !== treePadGeo) source.geometry.dispose();
     }
     for (const [material, geometries] of buckets) {
       const merged = mergeGeometries(geometries, false);
@@ -13813,6 +13916,8 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     addLabel(perch.position.clone().add(new THREE.Vector3(0, 24, 0)), landmark.label);
   }
   treeCrownGeo.dispose();
+  treeWoodGeo.dispose();
+  treePadGeo.dispose();
 
   const METRO_DECK_Y = 18;
   type MetroStationSpec = { label: string; x: number; z: number };
@@ -14910,40 +15015,67 @@ function addCity(scene: THREE.Scene) {
     proceduralBuildings.add(parapetMesh);
   }
 
-  const treeTrunk = new THREE.CylinderGeometry(1.1, 1.65, 7.5, 6);
+  // The offline fallback grows the same Dhaka species as the live city.
+  const treeTrunk = new THREE.CylinderGeometry(0.5, 0.72, 1, 6);
   const treeTop = createFoliageClusterGeometry();
   const trunkMaterial = applyFoliageWind(
-    new THREE.MeshStandardMaterial({ color: 0x5d4739, roughness: 1, alphaHash: true }),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, alphaHash: true }),
     { rooted: true, bark: true },
   );
   const leafMaterials = [0x40703a, 0x4e7e40, 0x5c8a46, 0xc84628].map(
     (color) => applyFoliageWind(new THREE.MeshStandardMaterial({ color, roughness: 0.86, alphaHash: true }), { rooted: true, leafUv: true }),
   );
+  const fallbackWoodColors: Record<TreeWoodPart, THREE.Color> = {
+    bark: new THREE.Color(0x5d4739),
+    palmTrunk: new THREE.Color(0x8a7a63),
+    palmFrond: new THREE.Color(0x6b9a3c),
+    bananaStem: new THREE.Color(0x7d9a4a),
+    bananaLeaf: new THREE.Color(0x8db84c),
+  };
   const trunkMatrices: THREE.Matrix4[] = [];
+  const trunkColors: THREE.Color[] = [];
   const trunkRoots: number[] = [];
   const foliageMatrices: THREE.Matrix4[][] = [[], [], [], []];
   const foliageRoots: number[][] = [[], [], [], []];
-  const treeQuaternion = new THREE.Quaternion();
-  const treeScale = new THREE.Vector3();
+  let fallbackRoot: number[] = [];
+  let fallbackLeafIndex = 0;
+  const fallbackSink: SpeciesTreeSink = {
+    wood(p, q, sc, part) {
+      trunkMatrices.push(new THREE.Matrix4().compose(p, q, sc));
+      trunkColors.push(fallbackWoodColors[part]);
+      trunkRoots.push(...fallbackRoot);
+    },
+    leaf(p, q, sc, part) {
+      // Debdaru takes the darkest green, a palm heart the lightest.
+      const index = part === "debdaru" ? 0 : part === "palmHeart" ? 2 : fallbackLeafIndex === -1 ? Math.floor(random() * 3) : fallbackLeafIndex;
+      foliageMatrices[index].push(new THREE.Matrix4().compose(p, q, sc));
+      foliageRoots[index].push(...fallbackRoot);
+    },
+  };
   const addFallbackTree = (x: number, z: number, mature: boolean, flowering: boolean) => {
+    const roll = random();
+    const species: TreeSpecies = flowering
+      ? "rain"
+      : mature
+        ? (roll < 0.3 ? "palm" : roll < 0.52 ? "rain" : "broadleaf")
+        : (roll < 0.2 ? "palm" : roll < 0.35 ? "banana" : roll < 0.45 ? "debdaru" : "broadleaf");
     const treeHeight = mature ? 0.85 + random() * 0.45 : 0.7 + random() * 0.35;
-    treeScale.set(mature ? 0.9 : 0.78, treeHeight, mature ? 0.9 : 0.78);
-    trunkMatrices.push(new THREE.Matrix4().compose(new THREE.Vector3(x, 3.75 * treeHeight, z), treeQuaternion, treeScale.clone()));
-    const fullHeight = 8.6 * treeHeight + 4;
-    trunkRoots.push(x, 0, z, fullHeight);
-    for (let cluster = 0; cluster < 2; cluster++) {
-      const foliageIndex = flowering ? 3 : Math.floor(random() * 3);
-      const foliagePosition = new THREE.Vector3(
-        x + (cluster - 0.5) * (2.4 + random() * 1.8),
-        8.6 * treeHeight + (cluster === 1 ? 1.8 : 0),
-        z + (random() - 0.5) * 2.6,
-      );
-      const foliageQuaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler((random() - 0.5) * 0.32, random() * Math.PI * 2, (random() - 0.5) * 0.32));
-      const radius = mature ? 4.2 + random() * 2.2 : 3.2 + random() * 1.7;
-      const foliageScale = new THREE.Vector3(radius, radius * (0.68 + random() * 0.22), radius);
-      foliageMatrices[foliageIndex].push(new THREE.Matrix4().compose(foliagePosition, foliageQuaternion, foliageScale));
-      foliageRoots[foliageIndex].push(x, 0, z, fullHeight);
-    }
+    const radius = mature ? 4.2 + random() * 2.2 : 3.2 + random() * 1.7;
+    fallbackRoot = [x, 0, z, 10];
+    fallbackLeafIndex = flowering ? 3 : -1;
+    const trunkStart = trunkRoots.length;
+    const foliageStarts = foliageRoots.map((roots) => roots.length);
+    const built = buildSpeciesTree(species, x, 0, z, {
+      canopyRadius: species === "rain" ? radius * 1.35 : species === "palm" ? 4.2 : species === "banana" ? 2.6 : species === "debdaru" ? radius * 0.55 : radius,
+      trunkHeight: 7.5 * treeHeight,
+      trunkThickness: mature ? 1.85 : 1.6,
+      blobCount: 2,
+    }, random, fallbackSink);
+    const fullHeight = Math.max(built.top, 1);
+    for (let index = trunkStart + 3; index < trunkRoots.length; index += 4) trunkRoots[index] = fullHeight;
+    foliageRoots.forEach((roots, bucket) => {
+      for (let index = foliageStarts[bucket] + 3; index < roots.length; index += 4) roots[index] = fullHeight;
+    });
   };
   // Line both Hatirjheel embankments so the fallback view opens with lush lakeside greenery.
   for (let i = 0; i < 72; i++) {
@@ -14963,8 +15095,13 @@ function addCity(scene: THREE.Scene) {
     addFallbackTree(x, z, false, false);
   }
   const trunks = new THREE.InstancedMesh(withTreeRoots(treeTrunk, trunkRoots), trunkMaterial, trunkMatrices.length);
-  trunkMatrices.forEach((transform, index) => trunks.setMatrixAt(index, transform));
+  trunkMatrices.forEach((transform, index) => {
+    trunks.setMatrixAt(index, transform);
+    trunks.setColorAt(index, trunkColors[index]);
+  });
   trunks.instanceMatrix.needsUpdate = true;
+  if (trunks.instanceColor) trunks.instanceColor.needsUpdate = true;
+  trunks.castShadow = true;
   fallbackWorld.add(trunks);
   foliageMatrices.forEach((transforms, materialIndex) => {
     const foliage = new THREE.InstancedMesh(withTreeRoots(treeTop, foliageRoots[materialIndex]), leafMaterials[materialIndex], transforms.length);

@@ -40,7 +40,9 @@ const landmark: LandmarkModule = {
   heading: headingFromBearing(112.6),
   clearingRadius: 45,
   extents: [9, 18],
-  triangleBudget: 4000,
+  // 4,000 plus room for the forked rain trees and palms the shared tree
+  // builder grows on its lawns.
+  triangleBudget: 4400,
   plotGap: 6,
   build(kit) {
     const { group, addBox, addCylinder, addMesh, materials } = kit;

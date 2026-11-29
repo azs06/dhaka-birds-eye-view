@@ -72,7 +72,9 @@ const landmark: LandmarkModule = {
   clearingRadius: 70,
   extents: [25, 38],
   replacesOsmBuildingIds: [1000322455600],
-  triangleBudget: 4000,
+  // 4,000 plus room for the forked rain trees and palms the shared tree
+  // builder grows on its lawns.
+  triangleBudget: 4400,
   plotGap: 8,
   build(kit) {
     const { group, addBox, addCylinder, addCone, addLathe, addMesh, addQuads, materials } = kit;
