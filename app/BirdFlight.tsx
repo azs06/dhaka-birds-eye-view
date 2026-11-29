@@ -6,7 +6,7 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import { Sky } from "three/examples/jsm/objects/Sky.js";
-import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { mergeGeometries, mergeVertices } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { resolveBuildingCollision } from "./flight-collision.mjs";
 import {
   ELEVATED_ROAD_GROUND,
@@ -2476,6 +2476,14 @@ function createWeatherVfx(
     windX = Math.sin(windToward) * 7.5 * windScale;
     windZ = Math.cos(windToward) * 7.5 * windScale;
     dropletMaterial.uniforms.uSlant.value = clamp((windX + windZ) / 44, -0.34, 0.34);
+    // Trees lean the same way the rain slants. A calm day still breathes; a
+    // gusty one rolls visible gust fronts across the parks.
+    FOLIAGE_WIND_TARGET.set(
+      Math.sin(windToward),
+      Math.cos(windToward),
+      0.25 + clamp(weather.windSpeed / 28, 0, 1) * 0.6,
+      0.2 + clamp(weather.windGusts / 38, 0, 1) * 0.7 + (mode === "storm" ? 0.4 : 0),
+    );
     if (mode !== previousMode && (mode === "rain" || mode === "storm")) {
       lightningClock = mode === "storm" ? 20 + random() * 22 : 42 + random() * 36;
     }
@@ -2599,6 +2607,25 @@ function createWeatherVfx(
     // Windows come on through dusk and fade out at dawn. Overcast and rain
     // scatter the glow, so the city reads slightly brighter through cloud.
     NIGHT_WINDOW_GLOW.value = (1 - daylightStrength) * (1.15 + cloudAmount * 0.35);
+    // Street and path lights come on through dusk; fog spreads them a little.
+    FOLIAGE_NIGHT.value = smoothRange(1 - daylightStrength, 0.25, 0.85) * (mode === "fog" ? 1.15 : 1);
+    // Cloud shadows: a few fair-weather patches even on a clear day, more as
+    // cover builds, fading out under full overcast (no sun left to block),
+    // in fog, and after dark.
+    const cloudCoverFraction = clamp(0.3 + cloudAmount * 0.45, 0.3, 0.75);
+    CLOUD_SHADOW.z = 1 - cloudCoverFraction * 2;
+    CLOUD_SHADOW.w = mode === "fog"
+      ? 0
+      : 0.68 * daylightStrength * (1 - 0.7 * smoothRange(cloudAmount, 0.78, 1)) * (raining ? 0.6 : 1);
+    cloudShadowDriftSpeed = 4 + clamp(weather.windSpeed, 0, 40) * 0.32;
+    renderer.domElement.dataset.cloudShadow = `${CLOUD_SHADOW.z.toFixed(2)}/${CLOUD_SHADOW.w.toFixed(2)}`;
+    // Leaf translucency needs a direct sun; cloud and rain flatten it.
+    FOLIAGE_SUN.value.set(
+      sunDirection.x,
+      sunDirection.y,
+      sunDirection.z,
+      daylightStrength * (1 - cloudAmount * 0.6) * (raining ? 0.5 : 1),
+    );
     NIGHT_WINDOW_TINT.value.setHex(mode === "fog" ? 0xffd2a4 : 0xffc074);
 
     const clouds = scene.userData.clouds as THREE.Group[] | undefined ?? [];
@@ -3163,6 +3190,824 @@ if ( bevNightGlow > 0.001 ) {
   return material;
 }
 
+// Living foliage. Every tree crown, trunk, bush and palm in the world is drawn
+// with a handful of shared materials, so wind and leaf shading are added in
+// their shaders: no extra triangles, textures or per-frame matrix uploads,
+// and no extra draw calls in the streamed city. (Baked landmarks do gain a
+// few meshes each, one per swaying material.) Instanced trees carry their root (ground point and height) per
+// instance, so a crown's lumps and its trunk bend together from the ground
+// up as one tree. The sway is applied after the world position is taken, so
+// cached shadows and shadow reception keep the rest pose.
+//
+// FOLIAGE_WIND: xy is the unit downwind direction on the ground plane, z the
+// steady sway and w the extra gust sway, both in metres at the top of a
+// 10 m tree (taller trees move more, shrubs barely at all).
+const FOLIAGE_WIND = { value: new THREE.Vector4(0, 1, 0, 0) };
+// What the live weather asks for; the frame loop eases FOLIAGE_WIND toward it.
+const FOLIAGE_WIND_TARGET = new THREE.Vector4(0, 1, 0.5, 0.4);
+const FOLIAGE_TIME = { value: 0 };
+// Sway and leaf detail fade out with distance from the bird so far canopy
+// does not shimmer in the isometric and high bird's-eye views.
+const FOLIAGE_FOCUS = { value: new THREE.Vector2(0, 0) };
+// xyz: unit direction toward the sun; w: direct-sun strength for leaf glow.
+const FOLIAGE_SUN = { value: new THREE.Vector4(0, 1, 0, 0) };
+// Phones drop the leaf-clump breakup and the leaf rustle.
+let foliageLite = false;
+
+// Drifting cloud shadows. Soft patches of shade roll across the whole city
+// with the wind, so parks, roofs, roads and water brighten and dim in slow
+// waves that read from any height. They are a fake, worked out per pixel from
+// world position in the shared lighting code: no geometry, no draw calls and
+// no shadow-map passes, and every lit material gets them without being
+// touched. x/y: the pattern's drift offset in metres; z: the noise threshold
+// (lower = more cloud); w: how much direct sun a cloud takes away (0 = off).
+// It is a plain object on purpose: three deep-copies vectors when it clones
+// a material's uniforms, but shares plain objects, so one write per frame
+// reaches every material.
+const CLOUD_SHADOW = { x: 0, y: 0, z: 0.6, w: 0 };
+let cloudShadowDriftSpeed = 6;
+function installCloudShadows() {
+  // Always re-pointed, so a hot reload of this module does not leave the
+  // shaders reading the previous copy's object.
+  for (const lib of [THREE.ShaderLib.standard, THREE.ShaderLib.physical, THREE.ShaderLib.toon]) {
+    lib.uniforms.bevCloudShadow = { value: CLOUD_SHADOW };
+  }
+  if (THREE.ShaderChunk.lights_pars_begin.includes("bevCloudShadow")) return;
+  // Lambert, Phong and shadow materials also include these chunks but carry
+  // no such uniform; it reads as zero there, which switches the effect off.
+  THREE.ShaderChunk.lights_pars_begin += /* glsl */ `
+uniform vec4 bevCloudShadow;
+float bevCloudLightAt( vec3 viewPosition ) {
+  if ( bevCloudShadow.w <= 0.0 ) return 1.0;
+  // The view matrix is a rigid transform, so its transpose undoes it.
+  vec3 world = ( viewPosition - viewMatrix[ 3 ].xyz ) * mat3( viewMatrix );
+  vec2 q = ( world.xz + bevCloudShadow.xy ) * 0.0052;
+  // Domain-warped sines: cheap, smooth and irregular enough at city scale.
+  float n = sin( q.x + 1.7 * sin( q.y * 0.63 + 0.4 ) ) * sin( q.y * 0.87 + 1.3 * sin( q.x * 0.51 + 1.1 ) );
+  n += 0.45 * sin( q.x * 2.3 - q.y * 1.4 + 2.0 * sin( q.y * 1.2 ) ) * sin( q.y * 2.1 + q.x * 0.8 + 0.7 );
+  float cover = smoothstep( bevCloudShadow.z - 0.3, bevCloudShadow.z + 0.3, n );
+  // The cloud layer itself sits above 700 m and is never shaded.
+  cover *= 1.0 - smoothstep( 420.0, 640.0, world.y );
+  return 1.0 - bevCloudShadow.w * cover;
+}
+`;
+  THREE.ShaderChunk.lights_fragment_begin = THREE.ShaderChunk.lights_fragment_begin
+    .replace(
+      "vec3 geometryPosition = - vViewPosition;",
+      "vec3 geometryPosition = - vViewPosition;\nfloat bevCloudLight = bevCloudLightAt( geometryPosition );",
+    )
+    .replace(
+      "getDirectionalLightInfo( directionalLight, directLight );",
+      // Index 0 is the sun: shadow-casting lights sort first, and the
+      // lightning flash casts none.
+      "getDirectionalLightInfo( directionalLight, directLight );\n\t\t#if ( UNROLLED_LOOP_INDEX == 0 )\n\t\tdirectLight.color *= bevCloudLight;\n\t\t#endif",
+    );
+  // The patch is by string match; say so if a three.js upgrade moves the text.
+  if (!THREE.ShaderChunk.lights_fragment_begin.includes("directLight.color *= bevCloudLight;")
+    || !THREE.ShaderChunk.lights_fragment_begin.includes("float bevCloudLight =")) {
+    console.warn("Cloud shadows are off: three.js lights_fragment_begin no longer matches the patch.");
+  }
+}
+installCloudShadows();
+
+/**
+ * A low far-canopy blob: a welded icosahedron (smooth instead of faceted)
+ * with a fixed lumpy radial warp, for the distant and load-time canopies.
+ */
+function createFoliageCrownGeometry(detail: 0 | 1 = 1) {
+  const source = new THREE.IcosahedronGeometry(1, detail);
+  source.deleteAttribute("normal");
+  source.deleteAttribute("uv");
+  const geometry = mergeVertices(source);
+  source.dispose();
+  const position = geometry.getAttribute("position") as THREE.BufferAttribute;
+  const vertex = new THREE.Vector3();
+  for (let index = 0; index < position.count; index++) {
+    vertex.fromBufferAttribute(position, index).normalize();
+    // A deterministic function of direction, so welded vertices stay welded.
+    const lobes = Math.sin(vertex.x * 3.1 + 1.7) * Math.sin(vertex.y * 2.7 + 0.4) * Math.sin(vertex.z * 3.4 + 2.2);
+    const ripple = Math.sin(vertex.x * 7.3 + vertex.z * 5.9 + vertex.y * 4.1);
+    vertex.multiplyScalar(1 + lobes * 0.2 + ripple * 0.045);
+    position.setXYZ(index, vertex.x, vertex.y, vertex.z);
+  }
+  geometry.computeVertexNormals();
+  // Neutral leaf data (fully open, mid tint), so a material that reads leaf
+  // data from `uv` draws these the same as one that does not.
+  const uv = new Float32Array(position.count * 2);
+  for (let index = 0; index < uv.length; index += 2) {
+    uv[index] = 1;
+    uv[index + 1] = 0.5;
+  }
+  geometry.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * The near crown: four smooth leaf lumps clustered into one roughly unit
+ * sphere, 80 triangles like the single blob it replaces. Normals are bent
+ * toward the cluster centre, so the crown shades as one soft mass with
+ * bumps rather than as four balls. `uv` carries leaf data for the shader:
+ * x is openness (0 deep in the gaps between lumps, 1 on the outside) and y
+ * a per-lump tint, so each lump reads as its own clump of leaves.
+ */
+function createFoliageClusterGeometry() {
+  const lumps: [number, number, number, number, number][] = [
+    // x, y, z, radius, tint
+    [0.02, 0.3, -0.03, 0.64, 0.7],
+    [0.5, -0.06, 0.14, 0.58, 0.35],
+    [-0.36, -0.04, 0.4, 0.56, 0.55],
+    [-0.2, -0.12, -0.5, 0.6, 0.2],
+  ];
+  const centre = new THREE.Vector3(0, 0.04, 0);
+  const vertex = new THREE.Vector3();
+  const lumpNormal = new THREE.Vector3();
+  const outward = new THREE.Vector3();
+  const parts = lumps.map(([x, y, z, radius, tint], lumpIndex) => {
+    const source = new THREE.IcosahedronGeometry(1, 0);
+    source.deleteAttribute("normal");
+    source.deleteAttribute("uv");
+    const lump = mergeVertices(source);
+    source.dispose();
+    // Turn each lump differently so their facets never line up.
+    lump.rotateX(lumpIndex * 1.13 + 0.3);
+    lump.rotateY(lumpIndex * 2.29 + 0.7);
+    const position = lump.getAttribute("position") as THREE.BufferAttribute;
+    for (let index = 0; index < position.count; index++) {
+      vertex.fromBufferAttribute(position, index);
+      vertex.multiplyScalar(radius * (1 + Math.sin(vertex.x * 5.1 + vertex.y * 3.7 + lumpIndex) * 0.07));
+      position.setXYZ(index, vertex.x + x, vertex.y + y, vertex.z + z);
+    }
+    lump.computeVertexNormals();
+    const normal = lump.getAttribute("normal") as THREE.BufferAttribute;
+    const uv = new Float32Array(position.count * 2);
+    for (let index = 0; index < position.count; index++) {
+      vertex.fromBufferAttribute(position, index);
+      lumpNormal.fromBufferAttribute(normal, index);
+      outward.subVectors(vertex, centre);
+      const reach = outward.length();
+      outward.divideScalar(Math.max(reach, 1e-4));
+      lumpNormal.lerp(outward, 0.55).normalize();
+      normal.setXYZ(index, lumpNormal.x, lumpNormal.y, lumpNormal.z);
+      uv[index * 2] = THREE.MathUtils.smoothstep(reach, 0.5, 1.0);
+      uv[index * 2 + 1] = tint;
+    }
+    lump.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+    return lump;
+  });
+  const geometry = mergeGeometries(parts, false)!;
+  parts.forEach((part) => part.dispose());
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * A leaf-spray atlas drawn once on a canvas, so no image is fetched. The left
+ * half is a cut-out rosette of leaves for crown cards; the right half is
+ * opaque, mottled fill for the solid core. Grey, so instance colours tint it.
+ */
+let leafCardTexture: THREE.CanvasTexture | null = null;
+function getLeafCardTexture() {
+  if (leafCardTexture) return leafCardTexture;
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 128;
+  const context = canvas.getContext("2d")!;
+  const rng = seededRandom(90_211);
+  context.clearRect(0, 0, 256, 128);
+  // Right half: opaque mottled fill for the crown core.
+  context.fillStyle = "rgb(236, 236, 236)";
+  context.fillRect(128, 0, 128, 128);
+  for (let dot = 0; dot < 220; dot++) {
+    const shade = 190 + Math.floor(rng() * 66);
+    context.fillStyle = `rgb(${shade}, ${shade}, ${shade})`;
+    context.beginPath();
+    context.arc(128 + rng() * 128, rng() * 128, 2 + rng() * 5, 0, Math.PI * 2);
+    context.fill();
+  }
+  // Left half: a rosette of pointed leaves round a dense centre.
+  context.fillStyle = "rgb(218, 218, 218)";
+  context.beginPath();
+  context.arc(64, 64, 17, 0, Math.PI * 2);
+  context.fill();
+  for (let leaf = 0; leaf < 15; leaf++) {
+    const angle = (leaf / 15) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+    const reach = 24 + rng() * 14;
+    const length = 22 + rng() * 9;
+    const width = 7 + rng() * 3;
+    const shade = 200 + Math.floor(rng() * 55);
+    context.save();
+    context.translate(64 + Math.cos(angle) * reach, 64 + Math.sin(angle) * reach);
+    context.rotate(angle);
+    context.fillStyle = `rgb(${shade}, ${shade}, ${shade})`;
+    context.beginPath();
+    context.moveTo(-length, 0);
+    context.quadraticCurveTo(0, -width * 1.6, length, 0);
+    context.quadraticCurveTo(0, width * 1.6, -length, 0);
+    context.fill();
+    context.strokeStyle = `rgba(120, 120, 120, 0.55)`;
+    context.lineWidth = 1.2;
+    context.beginPath();
+    context.moveTo(-length * 0.9, 0);
+    context.lineTo(length * 0.85, 0);
+    context.stroke();
+    context.restore();
+  }
+  leafCardTexture = new THREE.CanvasTexture(canvas);
+  leafCardTexture.colorSpace = THREE.SRGBColorSpace;
+  leafCardTexture.anisotropy = 4;
+  return leafCardTexture;
+}
+
+/**
+ * The near-tile crown: the leaf cluster, pulled in a little, with cut-out
+ * leaf-spray cards set round its surface so the silhouette breaks into ragged
+ * sprays with sky showing through, and each spray flutters on its own. 112
+ * triangles. Leaf data moves to `bevLeaf`, as `uv` now addresses the atlas.
+ */
+function createFoliageCardGeometry() {
+  const core = createFoliageClusterGeometry();
+  core.scale(0.86, 0.86, 0.86);
+  core.setAttribute("bevLeaf", core.getAttribute("uv"));
+  const coreUv = new Float32Array(core.getAttribute("position").count * 2);
+  for (let index = 0; index < coreUv.length; index += 2) {
+    coreUv[index] = 0.75;
+    coreUv[index + 1] = 0.5;
+  }
+  core.setAttribute("uv", new THREE.BufferAttribute(coreUv, 2));
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const leaf: number[] = [];
+  const indices: number[] = [];
+  const rng = seededRandom(51_877);
+  const centre = new THREE.Vector3(0, 0.04, 0);
+  const direction = new THREE.Vector3();
+  const facing = new THREE.Vector3();
+  const tangent = new THREE.Vector3();
+  const bitangent = new THREE.Vector3();
+  const across = new THREE.Vector3();
+  const along = new THREE.Vector3();
+  const corner = new THREE.Vector3();
+  const cornerNormal = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0);
+  const total = 22;
+  let cards = 0;
+  for (let index = 0; index < total && cards < 16; index++) {
+    // A golden-angle spiral spreads the cards evenly; the underside, which
+    // nobody sees from the air, gets none.
+    const y = 1 - (index + 0.5) / total * 2;
+    if (y < -0.45) continue;
+    const ring = Math.sqrt(1 - y * y);
+    const theta = index * 2.399963;
+    direction.set(Math.cos(theta) * ring, y, Math.sin(theta) * ring);
+    facing.copy(direction).addScaledVector(up, 0.3).add(new THREE.Vector3((rng() - 0.5) * 0.4, 0, (rng() - 0.5) * 0.4)).normalize();
+    tangent.crossVectors(facing, Math.abs(facing.y) > 0.9 ? new THREE.Vector3(1, 0, 0) : up).normalize();
+    bitangent.crossVectors(facing, tangent);
+    const twist = rng() * Math.PI * 2;
+    const size = 0.42 + rng() * 0.14;
+    across.copy(tangent).multiplyScalar(Math.cos(twist)).addScaledVector(bitangent, Math.sin(twist)).multiplyScalar(size);
+    along.copy(tangent).multiplyScalar(-Math.sin(twist)).addScaledVector(bitangent, Math.cos(twist)).multiplyScalar(size);
+    const mid = centre.clone().addScaledVector(direction, 0.78 + rng() * 0.1);
+    const base = positions.length / 3;
+    const tint = rng();
+    for (const [u, v] of [[-1, -1], [1, -1], [1, 1], [-1, 1]] as const) {
+      corner.copy(mid).addScaledVector(across, u).addScaledVector(along, v);
+      positions.push(corner.x, corner.y, corner.z);
+      cornerNormal.subVectors(corner, centre).normalize().lerp(direction, 0.4).normalize();
+      normals.push(cornerNormal.x, cornerNormal.y, cornerNormal.z);
+      uvs.push(u < 0 ? 0.02 : 0.48, v < 0 ? 0.02 : 0.98);
+      leaf.push(1, tint);
+    }
+    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    cards++;
+  }
+  const shell = new THREE.BufferGeometry();
+  shell.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  shell.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  shell.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+  shell.setAttribute("bevLeaf", new THREE.Float32BufferAttribute(leaf, 2));
+  shell.setIndex(indices);
+  const geometry = mergeGeometries([core, shell], false)!;
+  core.dispose();
+  shell.dispose();
+  geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/**
+ * A per-mesh view of a shared instanced geometry with per-instance tree data
+ * added, such as `bevTreeRoot` (root x, ground y, z and the tree's full
+ * height) and `bevLamp`. The shared vertex attributes are the same objects,
+ * so their GPU buffers upload once.
+ */
+function withTreeRoots(base: THREE.BufferGeometry, perInstance: Record<string, THREE.InstancedBufferAttribute>) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setIndex(base.index);
+  for (const [name, attribute] of Object.entries(base.attributes)) geometry.setAttribute(name, attribute);
+  for (const [name, attribute] of Object.entries(perInstance)) geometry.setAttribute(name, attribute);
+  geometry.boundingSphere = base.boundingSphere?.clone() ?? null;
+  geometry.boundingBox = base.boundingBox?.clone() ?? null;
+  return geometry;
+}
+
+// Dhaka's trees by silhouette, so a park, avenue or landmark lawn reads as a
+// mix rather than one lollipop repeated: broadleaf domes (mango, jackfruit,
+// mahogany), flat-topped rain trees and krishnachura on forked limbs,
+// columnar debdaru, coconut palms, and banana clumps. One builder serves the
+// streamed city tiles, the baked landmarks and the offline fallback world;
+// each passes a sink that turns parts into instances or meshes.
+type TreeSpecies = "broadleaf" | "rain" | "debdaru" | "palm" | "banana";
+/** Parts drawn with the unit trunk prism (radius 0.5 top, 0.72 base, height 1). */
+type TreeWoodPart = "bark" | "palmTrunk" | "palmFrond" | "bananaStem" | "bananaLeaf";
+/** Parts drawn with the crown cluster geometry. */
+type TreeLeafPart = "leaf" | "debdaru" | "palmHeart";
+type SpeciesTreeSink = {
+  /** The vectors are scratch objects: copy them, do not keep them. */
+  wood: (position: THREE.Vector3, quaternion: THREE.Quaternion, scale: THREE.Vector3, part: TreeWoodPart) => void;
+  /** `secondary` marks side pads and small parts a budget-bound sink may draw cheaper. */
+  leaf: (position: THREE.Vector3, quaternion: THREE.Quaternion, scale: THREE.Vector3, part: TreeLeafPart, secondary: boolean) => void;
+};
+type SpeciesTreeOptions = {
+  /** Crown radius: umbrella radius, frond length, or column width. */
+  canopyRadius: number;
+  /** Broadleaf only. */
+  trunkHeight?: number;
+  trunkThickness?: number;
+  blobCount?: number;
+  /** Broadleaf crown height over radius; random 0.62-0.86 when unset. */
+  blobFlatness?: number;
+  /** Rain-tree limbs and palm fronds; random when unset. */
+  limbs?: number;
+  fronds?: number;
+  /** Palm only; random when unset. */
+  height?: number;
+  lean?: number;
+  leanAzimuth?: number;
+};
+const treePosition = new THREE.Vector3();
+const treeQuaternion = new THREE.Quaternion();
+const treeScale = new THREE.Vector3();
+const treeEuler = new THREE.Euler();
+const treeAxisX = new THREE.Vector3();
+const treeAxisY = new THREE.Vector3();
+const treeAxisZ = new THREE.Vector3();
+const treeBasis = new THREE.Matrix4();
+const TREE_UP = new THREE.Vector3(0, 1, 0);
+
+/** Builds one tree standing at (x, ground, z); returns its top and perch point. */
+function buildSpeciesTree(
+  species: TreeSpecies,
+  x: number,
+  ground: number,
+  z: number,
+  options: SpeciesTreeOptions,
+  rng: () => number,
+  sink: SpeciesTreeSink,
+) {
+  const p = treePosition;
+  const q = treeQuaternion;
+  const sc = treeScale;
+  // A flattened prism as a palm frond or banana leaf: from the air a flat
+  // green blade reads far better than a ball, and it costs one wood part.
+  const blade = (bx: number, by: number, bz: number, azimuth: number, elevation: number, length: number, width: number, part: TreeWoodPart) => {
+    treeAxisY.set(Math.cos(azimuth) * Math.cos(elevation), Math.sin(elevation), Math.sin(azimuth) * Math.cos(elevation));
+    treeAxisX.crossVectors(TREE_UP, treeAxisY).normalize();
+    treeAxisZ.crossVectors(treeAxisX, treeAxisY);
+    q.setFromRotationMatrix(treeBasis.makeBasis(treeAxisX, treeAxisY, treeAxisZ));
+    // The prism is wider at its base, which becomes the stalk end.
+    p.set(bx + treeAxisY.x * length / 2, by + treeAxisY.y * length / 2, bz + treeAxisY.z * length / 2);
+    sc.set(width, length, 0.09);
+    sink.wood(p, q, sc, part);
+  };
+  // A straight wood part from a base point along a direction.
+  const limb = (bx: number, by: number, bz: number, dx: number, dy: number, dz: number, length: number, thickness: number, part: TreeWoodPart) => {
+    treeAxisY.set(dx, dy, dz).normalize();
+    q.setFromUnitVectors(TREE_UP, treeAxisY);
+    p.set(bx + treeAxisY.x * length / 2, by + treeAxisY.y * length / 2, bz + treeAxisY.z * length / 2);
+    sc.set(thickness, length, thickness);
+    sink.wood(p, q, sc, part);
+  };
+  const { canopyRadius } = options;
+  let top = ground;
+  let perchX = x;
+  let perchZ = z;
+
+  if (species === "palm") {
+    // Coconut palm: a slim pale trunk leaning off true, and a crown of
+    // drooping fronds round a small leafy heart.
+    const height = options.height ?? 9 + rng() * 5;
+    const lean = options.lean ?? 0.05 + rng() * 0.16;
+    const azimuth = options.leanAzimuth ?? rng() * Math.PI * 2;
+    const dx = Math.sin(lean) * Math.cos(azimuth);
+    const dz = Math.sin(lean) * Math.sin(azimuth);
+    const dy = Math.cos(lean);
+    limb(x, ground, z, dx, dy, dz, height, 0.42, "palmTrunk");
+    const topX = x + dx * height;
+    const topY = ground + dy * height;
+    const topZ = z + dz * height;
+    const fronds = options.fronds ?? 7 + Math.floor(rng() * 2);
+    const turn = rng() * Math.PI * 2;
+    for (let frond = 0; frond < fronds; frond++) {
+      const frondAzimuth = turn + (frond / fronds) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+      // A few young fronds stand up; most arch out and down.
+      const elevation = frond % 4 === 0 ? 0.35 + rng() * 0.3 : -(0.18 + rng() * 0.42);
+      blade(topX, topY - 0.15, topZ, frondAzimuth, elevation, canopyRadius * (0.85 + rng() * 0.25), 0.62, "palmFrond");
+    }
+    q.setFromEuler(treeEuler.set(0, rng() * Math.PI * 2, 0));
+    p.set(topX, topY + 0.1, topZ);
+    sc.set(0.95, 0.75, 0.95);
+    sink.leaf(p, q, sc, "palmHeart", true);
+    top = topY + 0.8;
+    perchX = topX;
+    perchZ = topZ;
+  } else if (species === "banana") {
+    // A clump of banana plants: short green stems with big paddle leaves
+    // rising and arching out.
+    const plants = 1 + Math.floor(rng() * 3);
+    for (let plant = 0; plant < plants; plant++) {
+      const px = x + (plant === 0 ? 0 : (rng() - 0.5) * 3.2);
+      const pz = z + (plant === 0 ? 0 : (rng() - 0.5) * 3.2);
+      const stem = 1.6 + rng() * 1.1;
+      limb(px, ground, pz, (rng() - 0.5) * 0.12, 1, (rng() - 0.5) * 0.12, stem, 0.34, "bananaStem");
+      const leaves = 5 + Math.floor(rng() * 2);
+      const turn = rng() * Math.PI * 2;
+      for (let leaf = 0; leaf < leaves; leaf++) {
+        const leafAzimuth = turn + (leaf / leaves) * Math.PI * 2 + (rng() - 0.5) * 0.5;
+        blade(px, ground + stem - 0.1, pz, leafAzimuth, 0.3 + rng() * 0.55, 2.1 + rng() * 0.8, 0.85, "bananaLeaf");
+      }
+      top = Math.max(top, ground + stem + 2);
+    }
+  } else if (species === "rain") {
+    // Rain tree / krishnachura: a short stout trunk forking into angled
+    // limbs under a wide, flat umbrella of foliage pads.
+    const trunkHeight = 2.4 + rng() * 1.4;
+    const thickness = 0.8 + rng() * 0.3;
+    limb(x, ground, z, 0, 1, 0, trunkHeight, thickness, "bark");
+    const forkY = ground + trunkHeight - 0.3;
+    const limbs = options.limbs ?? 2 + (rng() < 0.45 ? 1 : 0);
+    const turn = rng() * Math.PI * 2;
+    const limbLength = canopyRadius * (0.5 + rng() * 0.2);
+    const tips: Array<[number, number, number]> = [];
+    for (let index = 0; index < limbs; index++) {
+      const limbAzimuth = turn + (index / limbs) * Math.PI * 2 + (rng() - 0.5) * 0.5;
+      const tilt = 0.55 + rng() * 0.3;
+      const dx = Math.cos(limbAzimuth) * Math.sin(tilt);
+      const dy = Math.cos(tilt);
+      const dz = Math.sin(limbAzimuth) * Math.sin(tilt);
+      limb(x, forkY, z, dx, dy, dz, limbLength, thickness * 0.62, "bark");
+      tips.push([x + dx * limbLength, forkY + dy * limbLength, z + dz * limbLength]);
+    }
+    const crownY = Math.max(...tips.map((tip) => tip[1])) + canopyRadius * 0.12;
+    const pads: Array<[number, number, number, number]> = [[x, crownY, z, canopyRadius]];
+    for (const [tx, ty, tz] of tips) pads.push([tx, ty + canopyRadius * 0.05, tz, canopyRadius * (0.55 + rng() * 0.15)]);
+    for (const [index, [px, py, pz, radius]] of pads.entries()) {
+      q.setFromEuler(treeEuler.set((rng() - 0.5) * 0.12, rng() * Math.PI * 2, (rng() - 0.5) * 0.12));
+      p.set(px, py, pz);
+      sc.set(radius, radius * (0.26 + rng() * 0.08), radius);
+      sink.leaf(p, q, sc, "leaf", index > 0);
+      top = Math.max(top, py + radius * 0.3);
+    }
+  } else if (species === "debdaru") {
+    // Debdaru (mast tree): a tall, narrow, dark-green column, as it lines
+    // Dhaka's campus roads and avenues.
+    const trunkHeight = 2.2 + rng() * 0.8;
+    limb(x, ground, z, 0, 1, 0, trunkHeight, 0.42, "bark");
+    const width = canopyRadius;
+    const column = width * (4.4 + rng() * 1.2);
+    const lowerY = ground + trunkHeight + column * 0.3;
+    for (const [index, [py, w, h]] of ([[lowerY, width, column * 0.34], [lowerY + column * 0.42, width * 0.72, column * 0.3]] as const).entries()) {
+      q.setFromEuler(treeEuler.set(0, rng() * Math.PI * 2, 0));
+      p.set(x + (rng() - 0.5) * 0.3, py, z + (rng() - 0.5) * 0.3);
+      sc.set(w, h, w);
+      sink.leaf(p, q, sc, "debdaru", index > 0);
+      top = Math.max(top, py + h * 0.85);
+    }
+  } else {
+    const trunkHeight = options.trunkHeight ?? 6;
+    const thickness = options.trunkThickness ?? 0.6;
+    q.setFromEuler(treeEuler.set((rng() - 0.5) * 0.08, rng() * Math.PI, (rng() - 0.5) * 0.08));
+    p.set(x, ground + trunkHeight / 2, z);
+    sc.set(thickness, trunkHeight, thickness);
+    sink.wood(p, q, sc, "bark");
+    const crownBase = ground + trunkHeight;
+    const blobs = options.blobCount ?? 1;
+    top = crownBase;
+    for (let blob = 0; blob < blobs; blob++) {
+      const spread = blob === 0 ? 0 : canopyRadius * (0.34 + rng() * 0.42);
+      const angle = rng() * Math.PI * 2;
+      const radius = canopyRadius * (blob === 0 ? 1 : 0.62 + rng() * 0.28);
+      const height = radius * (options.blobFlatness ?? 0.62 + rng() * 0.24);
+      p.set(
+        x + Math.cos(angle) * spread,
+        crownBase + (blob === 0 ? radius * 0.48 : radius * (0.2 + rng() * 0.55)),
+        z + Math.sin(angle) * spread,
+      );
+      // Crowns stay near upright (a tilted, squashed leaf cluster reads as a
+      // leaning slab) and spin freely about the vertical.
+      q.setFromEuler(treeEuler.set((rng() - 0.5) * 0.32, rng() * Math.PI * 2, (rng() - 0.5) * 0.32));
+      sc.set(radius, height, radius);
+      sink.leaf(p, q, sc, "leaf", blob > 0);
+      top = Math.max(top, p.y + height * 0.8);
+    }
+  }
+  return { top, perchX, perchZ };
+}
+
+/** A small string-free hash for picking a stable species from a position. */
+function treeSeed(x: number, z: number) {
+  return Math.abs(Math.floor(Math.sin(x * 12.9898 + z * 78.233) * 43_758.545) % 2_147_483_646) + 1;
+}
+
+/**
+ * A stable 0-1 value per spot, so lamp strengths vary without drawing from a
+ * world's seeded random stream and moving everything placed afterwards.
+ */
+function spotHash(x: number, z: number) {
+  const value = Math.sin(x * 12.9898 + z * 78.233) * 43_758.545;
+  return value - Math.floor(value);
+}
+
+type FoliageWindOptions = {
+  /** Meshes carry a per-instance `bevTreeRoot` (see withTreeRoots). */
+  rooted?: boolean;
+  /** Bark: bends with the tree but keeps its own shading and no rustle. */
+  bark?: boolean;
+  /** Geometry `uv` holds cluster leaf data (createFoliageClusterGeometry). */
+  leafUv?: boolean;
+  /**
+   * The far horizon canopy: once district tiles with real trees are shown
+   * round the bird, its trunkless crowns shrink away inside their radius.
+   */
+  horizon?: boolean;
+  /**
+   * Leaf-card crowns (createFoliageCardGeometry): leaf data comes from
+   * `bevLeaf`, and double-sided cards keep their outward normals.
+   */
+  cards?: boolean;
+  /**
+   * Meshes carry a per-instance `bevLamp` (direction toward the nearest
+   * street or path light on the ground plane, then strength): after dark the
+   * side of the tree facing it glows warm sodium amber.
+   */
+  lamp?: boolean;
+};
+
+// How dark it is, 0 by day to 1 at night; the lamp glow fades in with it.
+const FOLIAGE_NIGHT = { value: 0 };
+
+/**
+ * Wind sway and leaf shading for a foliage material. Rooted instanced trees
+ * bend from their root as one; baked landmark crowns, fronds and trunks,
+ * which have no root, bend with height above the ground instead.
+ */
+function applyFoliageWind<T extends THREE.MeshStandardMaterial>(material: T, options: FoliageWindOptions = {}): T {
+  const { rooted = false, bark = false, leafUv = false, horizon = false, cards = false, lamp = false } = options;
+  material.onBeforeCompile = (shader) => {
+    if (horizon) {
+      shader.uniforms.bevInnerClear = HORIZON_MASS_INNER_RADIUS;
+      shader.uniforms.bevInnerAnchor = HORIZON_MASS_ANCHOR;
+    }
+    shader.uniforms.bevFoliageWind = FOLIAGE_WIND;
+    shader.uniforms.bevFoliageTime = FOLIAGE_TIME;
+    shader.uniforms.bevFoliageFocus = FOLIAGE_FOCUS;
+    shader.uniforms.bevFoliageSun = FOLIAGE_SUN;
+    shader.uniforms.bevFoliageNight = FOLIAGE_NIGHT;
+    const defines = [
+      cards ? "#define BEV_CARDS" : "",
+      lamp ? "#define BEV_LAMP" : "",
+      foliageLite ? "#define BEV_FOLIAGE_LITE" : "",
+      rooted ? "#define BEV_ROOTED" : "",
+      bark ? "#define BEV_BARK" : "",
+      leafUv ? "#define BEV_LEAF_UV" : "",
+      horizon ? "#define BEV_HORIZON" : "",
+    ].filter(Boolean).join("\n");
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+${defines}
+uniform vec4 bevFoliageWind;
+uniform float bevFoliageTime;
+uniform vec2 bevFoliageFocus;
+uniform float bevFoliageNight;
+#ifdef BEV_ROOTED
+attribute vec4 bevTreeRoot;
+#endif
+#ifdef BEV_CARDS
+attribute vec2 bevLeaf;
+#endif
+#ifdef BEV_LAMP
+attribute vec4 bevLamp;
+varying vec3 bevLampLight;
+#endif
+#ifdef BEV_HORIZON
+uniform float bevInnerClear;
+uniform vec2 bevInnerAnchor;
+#endif
+varying vec3 bevLeafPos;
+varying float bevCrownY;
+varying float bevGust;
+varying float bevNear;
+varying vec2 bevLeafData;`,
+      )
+      .replace(
+        "#include <project_vertex>",
+        `vec4 mvPosition = vec4( transformed, 1.0 );
+#if defined( BEV_HORIZON ) && defined( USE_INSTANCING )
+  // District tiles plant real trees out to 2,250 m; inside that, shrink
+  // this backdrop's crowns to nothing, growing back in across the edge.
+  if ( bevInnerClear > 0.0 ) {
+    vec2 bevCentreXZ = ( modelMatrix * vec4( instanceMatrix[3].xyz, 1.0 ) ).xz;
+    mvPosition.xyz *= smoothstep( 2050.0, 2350.0, length( bevCentreXZ - bevInnerAnchor ) );
+  }
+#endif
+#ifdef USE_INSTANCING
+  mvPosition = instanceMatrix * mvPosition;
+#endif
+vec3 bevWorld = ( modelMatrix * mvPosition ).xyz;
+#ifdef USE_INSTANCING
+  // Crown shading runs from the instance centre's underside to its top.
+  vec3 bevPivot = ( modelMatrix * vec4( instanceMatrix[3].xyz, 1.0 ) ).xyz;
+  mat3 bevBasis = mat3( modelMatrix ) * mat3( instanceMatrix );
+  float bevHalfH = max( length( vec3( bevBasis[0].y, bevBasis[1].y, bevBasis[2].y ) ), 0.3 );
+  bevCrownY = clamp( ( bevWorld.y - bevPivot.y ) / bevHalfH, -1.0, 1.0 );
+  vec3 bevNormalW = normalize( bevBasis * objectNormal );
+#else
+  vec3 bevNormalW = normalize( mat3( modelMatrix ) * objectNormal );
+  bevCrownY = bevNormalW.y;
+#endif
+#ifdef BEV_ROOTED
+  // Every part of one tree shares its root, so trunk and crown lumps bend
+  // together, quadratically from the ground: the trunk curves, the top moves.
+  vec3 bevRoot = ( modelMatrix * vec4( bevTreeRoot.xyz, 1.0 ) ).xyz;
+  float bevTreeH = max( bevTreeRoot.w, 0.4 );
+  float bevRise = clamp( ( bevWorld.y - bevRoot.y ) / bevTreeH, 0.0, 1.15 );
+  float bevFlex = bevRise * bevRise * clamp( bevTreeH / 10.0, 0.1, 1.4 );
+  vec2 bevAnchor = bevRoot.xz;
+  float bevSeed = fract( sin( dot( bevAnchor, vec2( 0.1271, 0.3117 ) ) ) * 4375.85 ) * 6.2832;
+#else
+  // Baked meshes have no root: bend grows with height above the ground and
+  // the phase stays continuous in world space (never quantised, which would
+  // tear a crown), so a landmark's trees move together, gently sheared.
+  float bevRise = clamp( bevWorld.y / 12.0, 0.0, 1.0 );
+  float bevFlex = bevRise * bevRise;
+  vec2 bevAnchor = bevWorld.xz;
+  float bevSeed = sin( dot( bevAnchor, vec2( 0.041, 0.057 ) ) ) * 3.14;
+#endif
+bevLeafPos = bevWorld;
+#ifdef BEV_LAMP
+  // Street and path lights stand beside and a little below most crowns, so
+  // the side and underside facing the light catch it. Worked out per vertex:
+  // the glow is broad and soft, and this keeps it off the fragment cost.
+  vec3 bevLampDir = normalize( vec3( bevLamp.x, -0.3, bevLamp.y ) );
+  float bevFacing = clamp( dot( bevNormalW, bevLampDir ) * 0.6 + 0.4, 0.0, 1.0 );
+  float bevLow = mix( 1.0, 0.18, smoothstep( -0.7, 0.8, bevCrownY ) );
+  bevLampLight = vec3( 1.0, 0.6, 0.26 ) * ( bevLamp.z * bevFoliageNight * bevFacing * bevFacing * bevLow );
+#endif
+#ifdef BEV_CARDS
+  bevLeafData = bevLeaf;
+#elif defined( BEV_LEAF_UV )
+  bevLeafData = uv;
+#else
+  bevLeafData = vec2( 1.0, 0.5 );
+#endif
+bevNear = 1.0 - smoothstep( 520.0, 1000.0, length( bevWorld.xz - bevFoliageFocus ) );
+vec2 bevDir = bevFoliageWind.xy;
+vec2 bevSide = vec2( -bevDir.y, bevDir.x );
+float bevAlong = dot( bevAnchor, bevDir );
+float bevAcross = dot( bevAnchor, bevSide );
+// Gust fronts about 105 m apart roll downwind at ~9 m/s, broken into
+// patches by a slow cross-wind swell so they never read as parallel bands.
+float bevFront = 0.5 + 0.5 * sin( bevAlong * 0.06 - bevFoliageTime * 0.55 );
+float bevPatch = 0.5 + 0.5 * sin( bevAcross * 0.019 + bevAlong * 0.008 - bevFoliageTime * 0.16 );
+float bevGustRaw = bevFront * bevFront * ( 0.35 + 0.65 * bevPatch );
+float bevMotion = step( 0.001, bevFoliageWind.z + bevFoliageWind.w );
+bevGust = bevGustRaw * bevNear * bevMotion;
+// Each tree sways at its own natural rate (0.22-0.38 Hz) and phase, so a
+// park never rocks in lockstep; a passing gust pushes it over and lets go.
+float bevRate = 1.9 + 0.5 * sin( bevSeed * 1.7 );
+float bevWindAmt = bevFoliageWind.z + bevFoliageWind.w * bevGustRaw;
+float bevSwayA = sin( bevFoliageTime * bevRate + bevSeed );
+float bevSwayB = sin( bevFoliageTime * bevRate * 1.37 + bevSeed * 2.3 );
+vec2 bevLean = bevDir * ( bevFoliageWind.z * 0.3 + bevFoliageWind.w * bevGustRaw * 0.85 + bevWindAmt * 0.55 * bevSwayA )
+  + bevSide * ( bevWindAmt * 0.3 * bevSwayB );
+vec3 bevOffset = vec3( bevLean.x, -length( bevLean ) * 0.12, bevLean.y ) * bevFlex;
+#if !defined( BEV_BARK ) && !defined( BEV_FOLIAGE_LITE )
+  // Leaf rustle: the crown surface ripples outward and back, phased by
+  // position so neighbouring clumps move against each other.
+  float bevRustle = sin( bevFoliageTime * 6.3 + bevSeed + dot( bevWorld, vec3( 1.31, 1.73, 1.17 ) ) );
+  bevOffset += bevNormalW * ( bevRustle * ( 0.04 + 0.11 * bevWindAmt ) * min( bevRise * 1.4 + 0.25, 1.0 ) );
+#endif
+bevOffset *= bevNear * bevMotion;
+mvPosition = modelViewMatrix * mvPosition;
+mvPosition.xyz += mat3( viewMatrix ) * bevOffset;
+gl_Position = projectionMatrix * mvPosition;`,
+      );
+    if (bark) {
+      // Bark keeps its own shading; palm fronds and banana leaves in the
+      // same mesh still catch the lamp glow.
+      if (lamp) {
+        shader.fragmentShader = shader.fragmentShader
+          .replace("#include <common>", `#include <common>\n${defines}\n#ifdef BEV_LAMP
+varying vec3 bevLampLight;
+#endif`)
+          .replace("#include <lights_fragment_end>", `#include <lights_fragment_end>\n#ifdef BEV_LAMP
+// Warm sodium light on the lamp-facing side, added after the scene lights so
+// it shows however dark the night is.
+reflectedLight.indirectDiffuse += ( diffuseColor.rgb * 2.4 + vec3( 0.26, 0.13, 0.035 ) ) * bevLampLight;
+#endif`);
+      }
+      return;
+    }
+    if (cards) {
+      // Cards are double-sided but shade with the crown's outward normal on
+      // both faces, so a card seen from behind does not turn dark.
+      shader.fragmentShader = shader.fragmentShader.replace(
+        "#include <normal_fragment_begin>",
+        THREE.ShaderChunk.normal_fragment_begin.replace("normal *= faceDirection;", ""),
+      );
+      if (!THREE.ShaderChunk.normal_fragment_begin.includes("normal *= faceDirection;")) {
+        console.warn("Leaf cards shade dark from behind: three.js normal_fragment_begin no longer matches the patch.");
+      }
+    }
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+${defines}
+uniform vec4 bevFoliageSun;
+uniform vec4 bevFoliageWind;
+uniform float bevFoliageTime;
+varying vec3 bevLeafPos;
+varying float bevCrownY;
+varying float bevGust;
+varying float bevNear;
+varying vec2 bevLeafData;
+#ifdef BEV_LAMP
+varying vec3 bevLampLight;
+#endif`,
+      )
+      .replace(
+        "#include <color_fragment>",
+        `#include <color_fragment>
+// Shaded underside, sunlit top, dark gaps between the cluster's lumps.
+float bevTop = smoothstep( -0.85, 0.75, bevCrownY );
+float bevShade = mix( 0.6, 1.12, bevTop ) * mix( 0.6, 1.0, bevLeafData.x );
+// Sunlit tops warm toward yellow-green, shaded undersides cool toward teal,
+// the split that makes tropical canopy read as lush rather than olive.
+diffuseColor.rgb *= mix( vec3( 0.84, 0.96, 1.06 ), vec3( 1.14, 1.1, 0.72 ), bevTop );
+// Lumps run from cool deep green to warm sunlit olive.
+diffuseColor.rgb *= mix( vec3( 0.9, 0.95, 1.03 ), vec3( 1.1, 1.08, 0.84 ), bevLeafData.y );
+#ifndef BEV_FOLIAGE_LITE
+  // Leaf clumps: three gyroid octaves (boughs ~7 m, clumps ~3 m, sprays
+  // ~1.2 m) in rest-pose world space, so the pattern rides with the crown.
+  // Each octave fades by its screen footprint, so none of them sparkles.
+  vec3 bevP = bevLeafPos * 0.85;
+  vec3 bevQ = bevLeafPos * 2.1 + 1.7;
+  vec3 bevR = bevLeafPos * 5.2 + 3.1;
+  float bevClumpA = dot( sin( bevP ), cos( bevP.yzx ) ) * 0.4;
+  float bevClumpB = dot( sin( bevQ ), cos( bevQ.yzx ) ) * 0.4;
+  float bevClumpC = dot( sin( bevR ), cos( bevR.yzx ) ) * 0.4;
+  float bevFilterA = 1.0 - smoothstep( 0.35, 1.2, length( fwidth( bevP ) ) );
+  float bevFilterB = 1.0 - smoothstep( 0.35, 1.2, length( fwidth( bevQ ) ) );
+  float bevFilterC = 1.0 - smoothstep( 0.35, 1.2, length( fwidth( bevR ) ) );
+  float bevLeaf = 0.15 * bevClumpA * bevFilterA + 0.17 * bevClumpB * bevFilterB + 0.13 * bevClumpC * bevFilterC;
+  bevShade *= 1.0 + bevLeaf * ( 0.75 + 0.5 * bevTop ) * bevNear;
+  // Sprays on the sunlit top flicker as the wind turns their leaves.
+  float bevFlick = 0.5 + 0.5 * sin( bevFoliageTime * 4.1 + bevClumpB * 9.0 + bevClumpA * 5.0 );
+  float bevWindHere = min( bevFoliageWind.z + bevFoliageWind.w * bevGust, 1.5 );
+  bevShade *= 1.0 + 0.16 * max( bevClumpC, 0.0 ) * bevFilterC * bevFlick * bevTop * bevWindHere * bevNear;
+#endif
+// Leaves turn their paler undersides up as a gust passes, so the wind is
+// visible as a travelling sheen even from far above.
+bevShade *= 1.0 + 0.12 * bevGust;
+diffuseColor.rgb *= bevShade;`,
+      )
+      .replace(
+        "#include <lights_fragment_end>",
+        `#include <lights_fragment_end>
+// Cheap leaf translucency: a warm glow where you look toward the sun through
+// the canopy, plus a soft wrap on sun-facing tops. Off at night.
+vec3 bevNormalW = inverseTransformDirection( normal, viewMatrix );
+vec3 bevViewDir = normalize( bevLeafPos - cameraPosition );
+float bevSunDot = dot( bevNormalW, bevFoliageSun.xyz );
+float bevBack = pow( saturate( dot( bevViewDir, bevFoliageSun.xyz ) ), 4.0 ) * saturate( 0.6 - bevSunDot );
+float bevWrap = saturate( bevSunDot * 0.5 + 0.5 );
+float bevGlow = ( 0.24 * bevBack + 0.07 * bevWrap * bevWrap * bevTop ) * bevFoliageSun.w;
+reflectedLight.directDiffuse += diffuseColor.rgb * vec3( 1.15, 1.22, 0.62 ) * bevGlow;
+#ifdef BEV_LAMP
+// Warm sodium light on the lamp-facing side, added after the scene lights so
+// it shows however dark the night is.
+reflectedLight.indirectDiffuse += ( diffuseColor.rgb * 2.4 + vec3( 0.26, 0.13, 0.035 ) ) * bevLampLight;
+#endif`,
+      );
+  };
+  // Patched and unpatched standard materials must not share a compiled program.
+  material.customProgramCacheKey = () => `bev-foliage-v3-${material.alphaHash ? 1 : 0}-${foliageLite ? 1 : 0}-${rooted ? 1 : 0}${bark ? 1 : 0}${leafUv ? 1 : 0}${horizon ? 1 : 0}${cards ? 1 : 0}${lamp ? 1 : 0}`;
+  return material;
+}
+
 // The elevated-road table projected into world metres, and the clearance index
 // over it. Both depend only on the table, so they are worked out once.
 let elevatedRoadLayoutCache: ElevatedRoadLayout[] | null = null;
@@ -3403,9 +4248,9 @@ function addImmediateCityMass(scene: THREE.Scene, roads: OsmMapData["roads"]) {
 
   // Immediate-load tree canopy layer (1 draw call, hidden on live reveal) so
   // Dhaka's parks and leafy avenues read green on frame 1 while OSM builds.
-  const canopyGeometry = new THREE.IcosahedronGeometry(1, 0);
-  const canopyMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 });
-  const canopyPalette = [0x1f4027, 0x254a2b, 0x2d532e, 0x375c33].map((color) => new THREE.Color(color));
+  const canopyGeometry = createFoliageCrownGeometry(0);
+  const canopyMaterial = applyFoliageWind(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 }));
+  const canopyPalette = [0x3a6633, 0x44713a, 0x4f7d3f, 0x5a8845].map((color) => new THREE.Color(color));
   const krishnachura = new THREE.Color(0xc84628);
   const canopyTransforms: THREE.Matrix4[] = [];
   const canopyColors: THREE.Color[] = [];
@@ -3505,6 +4350,35 @@ function proceduralTileDetailAt(
   return 0;
 }
 
+type TileLeafCards = {
+  plain: THREE.BufferGeometry;
+  cards: THREE.BufferGeometry;
+  plainMaterial: THREE.Material;
+  cardMaterial: THREE.Material;
+  on: boolean;
+};
+// Tiles whose centre is this close to the bird draw leaf-card crowns; the
+// gap between the two radii stops a tile flicking back and forth.
+const LEAF_CARD_ON_RADIUS = 700;
+const LEAF_CARD_OFF_RADIUS = 820;
+
+/** Swaps a tile's crowns between leaf cards and plain clusters; true if it changed. */
+function updateTileLeafCards(tile: ProceduralDistrictTile, x: number, z: number) {
+  let changed = false;
+  const distance = Math.hypot(tile.centerX - x, tile.centerZ - z);
+  for (const child of tile.group.children) {
+    const leafCards = child.userData.leafCards as TileLeafCards | null | undefined;
+    if (!leafCards || !(child instanceof THREE.InstancedMesh)) continue;
+    const on = tile.detail === 2 && distance < (leafCards.on ? LEAF_CARD_OFF_RADIUS : LEAF_CARD_ON_RADIUS);
+    if (on === leafCards.on) continue;
+    leafCards.on = on;
+    child.geometry = on ? leafCards.cards : leafCards.plain;
+    child.material = on ? leafCards.cardMaterial : leafCards.plainMaterial;
+    changed = true;
+  }
+  return changed;
+}
+
 function setProceduralTileDetail(scene: THREE.Scene, tile: ProceduralDistrictTile, detail: 0 | 1 | 2) {
   tile.detail = detail;
   tile.group.visible = detail > 0;
@@ -3537,24 +4411,51 @@ async function addProceduralDistrictTiles(
   const boxIndex = Array.from(unitBox.getIndex()?.array ?? []);
   unitBox.setIndex([...boxIndex.slice(0, 18), ...boxIndex.slice(24)]);
   unitBox.clearGroups();
-  const foliageGeometry = new THREE.IcosahedronGeometry(1, 1);
+  const foliageGeometry = createFoliageClusterGeometry();
   const trunkGeometry = new THREE.CylinderGeometry(0.5, 0.72, 1, 6);
   // One white, night-windowed material for every procedural building; the
   // colour comes per instance from the Dhaka masonry palette below.
   const buildingMaterial = applyNightWindows(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, metalness: 0.01 }), 0.5, true);
   const landmarkColliders = (scene.userData.landmarkColliders as BuildingCollider[] | undefined) ?? [];
   const shadeColor = new THREE.Color();
-  const trunkMaterial = new THREE.MeshStandardMaterial({ color: 0x5d4739, roughness: 1 });
-  const foliageMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86 });
+  // Trunks, limbs, palm fronds and banana leaves share one instanced mesh;
+  // the colour comes per instance.
+  const trunkMaterial = applyFoliageWind(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1 }), { rooted: true, bark: true, lamp: true });
+  const barkColor = new THREE.Color(0x5d4739);
+  const palmTrunkColor = new THREE.Color(0x8a7a63);
+  const palmFrondPalette = [0x6b9a3c, 0x5f8f36, 0x78a443].map((color) => new THREE.Color(color));
+  const bananaStemColor = new THREE.Color(0x7d9a4a);
+  const bananaLeafColor = new THREE.Color(0x8db84c);
+  const debdaruPalette = [0x2f5a2f, 0x355f33, 0x2b5530].map((color) => new THREE.Color(color));
+  const foliageMaterial = applyFoliageWind(
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86 }),
+    { rooted: true, leafUv: true, lamp: true },
+  );
+  // Leaf-card crowns for tiles near the bird. Phones skip them: cut-out
+  // cards cost fill rate and turn off early depth rejection.
+  const foliageCardGeometry = foliageLite ? null : createFoliageCardGeometry();
+  const foliageCardMaterial = foliageCardGeometry
+    ? applyFoliageWind(new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.86,
+      map: getLeafCardTexture(),
+      alphaTest: 0.5,
+      // With MSAA on, card edges resolve smooth instead of stair-stepped.
+      alphaToCoverage: true,
+      side: THREE.DoubleSide,
+    }), { rooted: true, cards: true, lamp: true })
+    : null;
   // Tropical Dhaka canopy palette: mango/banyan shade, mahogany, kadam, koroi,
-  // roadside olive, plus flowering Krishnachura, Radhachura, Jarul, and rooftop plants.
-  const foliagePalette = [0x1f4027, 0x254a2b, 0x2d532e, 0x375c33, 0x284830].map((color) => new THREE.Color(color));
+  // roadside olive, plus flowering Krishnachura, Radhachura, Jarul, and rooftop
+  // plants. Mid greens, so the leaf shading has room to make sunlit tops and
+  // shaded undersides instead of a near-black mass.
+  const foliagePalette = [0x3a6633, 0x44713a, 0x4f7d3f, 0x5a8845, 0x41693a].map((color) => new THREE.Color(color));
   const krishnachuraColor = new THREE.Color(0xc84628);
   const radhachuraColor = new THREE.Color(0xd49b2a);
   const jarulColor = new THREE.Color(0x865494);
-  const rooftopGardenPalette = [0x4a7840, 0x5d8a48, 0x3d683b].map((color) => new THREE.Color(color));
+  const rooftopGardenPalette = [0x5a8a48, 0x6c9a52, 0x4c7a44].map((color) => new THREE.Color(color));
   const bougainvilleaColor = new THREE.Color(0xa83e6c);
-  const bushPalette = [0x3d633b, 0x4e7542, 0x335536].map((color) => new THREE.Color(color));
+  const bushPalette = [0x4f7a42, 0x5f8a4a, 0x46703e].map((color) => new THREE.Color(color));
   const treePerchGrid = new Map<string, Perch[]>();
   const registerTreePerch = (perch: Perch) => {
     const key = `${Math.floor(perch.position.x / TREE_PERCH_CELL_SIZE)}:${Math.floor(perch.position.z / TREE_PERCH_CELL_SIZE)}`;
@@ -3773,6 +4674,15 @@ async function addProceduralDistrictTiles(
       const trunkTransforms: THREE.Matrix4[] = [];
       const foliageTransforms: THREE.Matrix4[] = [];
       const foliageColors: THREE.Color[] = [];
+      // Per instance: the tree's root x, ground y, z and full height, so the
+      // shader bends trunk and crown lumps of one tree together.
+      const trunkRoots: number[] = [];
+      const trunkColors: THREE.Color[] = [];
+      const foliageRoots: number[] = [];
+      // Per instance: ground-plane direction toward the nearest street or
+      // path light, its strength, and a spare slot (see FoliageWindOptions).
+      const trunkLamps: number[] = [];
+      const foliageLamps: number[] = [];
       const tileColliders: BuildingCollider[] = [];
       const rooftopGardenCandidates: Array<{ x: number; z: number; width: number; depth: number; topY: number; heading: number; stairX: number; stairZ: number }> = [];
       // Buildings and their stair heads share one instanced mesh per tile, written
@@ -4093,14 +5003,57 @@ async function addProceduralDistrictTiles(
         return foliagePalette[Math.floor(vegRandom() * foliagePalette.length)];
       };
 
-      const placeTree = (x: number, z: number, tier: TreeTier) => {
-        const canopyRadius = tier === "wood"
+      const pickSpecies = (tier: TreeTier): TreeSpecies => {
+        const roll = vegRandom();
+        if (tier === "wood") return roll < 0.12 ? "rain" : "broadleaf";
+        if (tier === "park") return roll < 0.26 ? "rain" : roll < 0.36 ? "palm" : roll < 0.45 ? "debdaru" : "broadleaf";
+        if (tier === "lakeside") return roll < 0.3 ? "palm" : roll < 0.5 ? "rain" : "broadleaf";
+        if (tier === "avenue") return roll < 0.22 ? "rain" : roll < 0.42 ? "debdaru" : roll < 0.48 ? "palm" : "broadleaf";
+        return roll < 0.22 ? "palm" : roll < 0.4 ? "banana" : roll < 0.46 ? "debdaru" : "broadleaf";
+      };
+      // Per-tree colours and root, read by the shared sink below.
+      let treeRoot: number[] = [];
+      let treeLamp: number[] = [0, 0, 0, 0];
+      let treeShade = foliagePalette[0];
+      let treeFrond = palmFrondPalette[0];
+      let treeDebdaru = debdaruPalette[0];
+      const woodColors: Record<Exclude<TreeWoodPart, "palmFrond">, THREE.Color> = {
+        bark: barkColor, palmTrunk: palmTrunkColor, bananaStem: bananaStemColor, bananaLeaf: bananaLeafColor,
+      };
+      const tileSink: SpeciesTreeSink = {
+        wood(p, q, sc, part) {
+          trunkTransforms.push(matrix.compose(p, q, sc).clone());
+          trunkColors.push(part === "palmFrond" ? treeFrond : woodColors[part]);
+          trunkRoots.push(...treeRoot);
+          trunkLamps.push(...treeLamp);
+        },
+        leaf(p, q, sc, part) {
+          foliageTransforms.push(matrix.compose(p, q, sc).clone());
+          foliageColors.push(part === "palmHeart"
+            ? treeFrond.clone().offsetHSL(0, 0, -0.06)
+            : (part === "debdaru" ? treeDebdaru : treeShade).clone().offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.07, (vegRandom() - 0.5) * 0.05));
+          foliageRoots.push(...treeRoot);
+          foliageLamps.push(...treeLamp);
+        },
+      };
+      const NO_LAMP: [number, number, number] = [0, 0, 0];
+
+      /** `lamp`: ground-plane direction toward the nearest light, and its strength. */
+      const placeTree = (x: number, z: number, tier: TreeTier, lamp: readonly [number, number, number] = NO_LAMP) => {
+        const species = pickSpecies(tier);
+        const baseRadius = tier === "wood"
           ? 5.2 + vegRandom() * 3.4
           : tier === "park"
           ? 4.0 + vegRandom() * 3.0
           : tier === "lakeside" || tier === "avenue"
             ? 3.2 + vegRandom() * 2.2
             : 2.7 + vegRandom() * 1.9;
+        const canopyRadius = species === "rain"
+          ? baseRadius * 1.4
+          : species === "palm" ? 4.0 + vegRandom() * 1.2
+          : species === "banana" ? 2.6
+          : species === "debdaru" ? baseRadius * 0.55
+          : baseRadius;
         // Park and bank crowns overlap into one mass; street trees stand apart.
         const minSep = tier === "wood"
           ? canopyRadius * 0.95
@@ -4111,50 +5064,47 @@ async function addProceduralDistrictTiles(
         })) return false;
         if (treeBlockedByMap(x, z, canopyRadius)) return false;
         if (nearFootprint(x, z, Math.max(1.4, canopyRadius * 0.42))) return false;
-
         treeSpots.push({ x, z, minSep });
-        const trunkHeight = tier === "park" || tier === "wood"
-          ? 6.2 + vegRandom() * 4.0
-          : tier === "lakeside" || tier === "avenue"
-            ? 5.4 + vegRandom() * 3.2
-            : 4.8 + vegRandom() * 3.0;
-        const trunkThickness = tier === "park" || tier === "wood" ? 0.62 + vegRandom() * 0.36 : 0.5 + vegRandom() * 0.3;
-        quaternion.setFromEuler(new THREE.Euler((vegRandom() - 0.5) * 0.08, vegRandom() * Math.PI, (vegRandom() - 0.5) * 0.08));
-        position.set(x, trunkHeight / 2 + 0.92, z);
-        scale.set(trunkThickness, trunkHeight, trunkThickness);
-        trunkTransforms.push(matrix.compose(position, quaternion, scale).clone());
-        const crownBase = trunkHeight + 0.92;
-        const shade = pickCanopyShade(tier);
-        const blobCount = tier === "wood"
-          ? 1
-          : tier === "park"
-          ? 2 + Math.floor(vegRandom() * 2)
-          : tier === "courtyard"
-            ? (canopyRadius > 3.5 ? 2 : 1)
-            : 2;
-        let crownTop = crownBase;
-        for (let blob = 0; blob < blobCount; blob++) {
-          const spread = blob === 0 ? 0 : canopyRadius * (0.34 + vegRandom() * 0.42);
-          const angle = vegRandom() * Math.PI * 2;
-          const blobRadius = canopyRadius * (blob === 0 ? 1 : 0.62 + vegRandom() * 0.28);
-          const blobHeight = blobRadius * (0.62 + vegRandom() * 0.24);
-          position.set(
-            x + Math.cos(angle) * spread,
-            crownBase + (blob === 0 ? blobRadius * 0.48 : blobRadius * (0.2 + vegRandom() * 0.55)),
-            z + Math.sin(angle) * spread,
-          );
-          quaternion.setFromEuler(new THREE.Euler(vegRandom(), vegRandom(), vegRandom()));
-          scale.set(blobRadius, blobHeight, blobRadius);
-          foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
-          foliageColors.push(shade.clone().offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.07, (vegRandom() - 0.5) * 0.05));
-          crownTop = Math.max(crownTop, position.y + blobHeight * 0.8);
+        const ground = 0.92;
+        // Roots are pushed before the tree's height is known, then patched.
+        treeRoot = [x, ground, z, 10];
+        treeLamp = [lamp[0], lamp[1], lamp[2], 0];
+        treeShade = pickCanopyShade(tier);
+        treeFrond = palmFrondPalette[Math.floor(vegRandom() * palmFrondPalette.length)];
+        treeDebdaru = debdaruPalette[Math.floor(vegRandom() * debdaruPalette.length)];
+        const trunkStart = trunkRoots.length;
+        const foliageStart = foliageRoots.length;
+        const built = buildSpeciesTree(species, x, ground, z, {
+          canopyRadius,
+          trunkHeight: tier === "park" || tier === "wood"
+            ? 6.2 + vegRandom() * 4.0
+            : tier === "lakeside" || tier === "avenue"
+              ? 5.4 + vegRandom() * 3.2
+              : 4.8 + vegRandom() * 3.0,
+          trunkThickness: tier === "park" || tier === "wood" ? 0.62 + vegRandom() * 0.36 : 0.5 + vegRandom() * 0.3,
+          blobCount: tier === "wood"
+            ? 1
+            : tier === "park"
+            ? 2 + Math.floor(vegRandom() * 2)
+            : tier === "courtyard"
+              ? (canopyRadius > 3.5 ? 2 : 1)
+              : 2,
+        }, vegRandom, tileSink);
+        const crownTop = built.top;
+        const perchX = built.perchX;
+        const perchZ = built.perchZ;
+        // Every part of the tree bends from the same root over its full height.
+        const treeHeight = Math.max(crownTop - ground, 1);
+        for (let index = trunkStart + 3; index < trunkRoots.length; index += 4) trunkRoots[index] = treeHeight;
+        for (let index = foliageStart + 3; index < foliageRoots.length; index += 4) foliageRoots[index] = treeHeight;
+        if (species !== "banana") {
+          registerTreePerch({
+            position: new THREE.Vector3(perchX, crownTop - 0.3, perchZ),
+            label: "Treetop",
+            heading: 0,
+            kind: "tree",
+          });
         }
-        registerTreePerch({
-          position: new THREE.Vector3(x, crownTop - 0.3, z),
-          label: "Treetop",
-          heading: 0,
-          kind: "tree",
-        });
         return true;
       };
 
@@ -4182,7 +5132,25 @@ async function addProceduralDistrictTiles(
           const px = park.x + lx * park.fwdCos - lz * park.fwdSin;
           const pz = park.z + lx * park.fwdSin + lz * park.fwdCos;
           if (Math.round(px / tileSize) !== tileX || Math.round(pz / tileSize) !== tileZ) continue;
-          placeTree(px, pz, park.wooded ? "wood" : "park");
+          // Trees either side of a lit footpath loop face its lamps. Parks with
+          // no loop are lit from the street outside their edge, and here and
+          // there inside by path lights.
+          let parkLamp = NO_LAMP;
+          const outX = Math.cos(angle) * park.fwdCos - Math.sin(angle) * park.fwdSin;
+          const outZ = Math.cos(angle) * park.fwdSin + Math.sin(angle) * park.fwdCos;
+          if (hasLoop && Math.abs(radial - 0.685) < 0.16) {
+            const toward = radial < 0.685 ? 1 : -1;
+            parkLamp = [outX * toward, outZ * toward, 0.75 * (1 - Math.abs(radial - 0.685) / 0.16) * (0.6 + 0.4 * spotHash(px, pz))];
+          } else if (!hasLoop && radial > 0.8) {
+            parkLamp = [outX, outZ, 0.8 * smoothRange(radial, 0.8, 0.92) * (0.6 + 0.4 * spotHash(px, pz))];
+          } else if (!hasLoop) {
+            const roll = spotHash(px * 0.7, pz * 1.3);
+            if (roll < (park.wooded ? 0.1 : 0.3)) {
+              const towards = roll * 61.7;
+              parkLamp = [Math.cos(towards), Math.sin(towards), 0.45 + roll];
+            }
+          }
+          placeTree(px, pz, park.wooded ? "wood" : "park", parkLamp);
         }
         const parkBushTotal = park.wooded ? 0 : Math.round(parkTreeTotal * 0.35);
         for (let i = 0; i < parkBushTotal; i++) {
@@ -4196,10 +5164,12 @@ async function addProceduralDistrictTiles(
           if (Math.round(px / tileSize) !== tileX || Math.round(pz / tileSize) !== tileZ) continue;
           const radius = 1.0 + pRng() * 1.4;
           if (treeBlockedByMap(px, pz, radius)) continue;
-          quaternion.setFromEuler(new THREE.Euler(pRng(), pRng(), pRng()));
+          quaternion.setFromEuler(new THREE.Euler((pRng() - 0.5) * 0.32, pRng() * Math.PI * 2, (pRng() - 0.5) * 0.32));
           position.set(px, 0.92 + radius * 0.5, pz);
           scale.set(radius, radius * (0.65 + pRng() * 0.32), radius);
           foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
+          foliageRoots.push(px, 0.92, pz, radius * 1.6);
+          foliageLamps.push(0, 0, 0, 0);
           foliageColors.push(bushPalette[Math.floor(pRng() * bushPalette.length)].clone().offsetHSL(0, (pRng() - 0.5) * 0.05, (pRng() - 0.5) * 0.04));
         }
       }
@@ -4233,7 +5203,10 @@ async function addProceduralDistrictTiles(
             const tx = mx + nx * side * bankOffset;
             const tz = mz + nz * side * bankOffset;
             if (Math.round(tx / tileSize) !== tileX || Math.round(tz / tileSize) !== tileZ) continue;
-            if (placeTree(tx, tz, "lakeside")) {
+            // Lakeside walkways are lit; leafy banks (Hatirjheel, Gulshan,
+            // Dhanmondi) most of all.
+            const bankLamp = [-nx * side, -nz * side, (leafyBank ? 0.85 : 0.5) * (0.55 + 0.45 * spotHash(tx, tz))] as const;
+            if (placeTree(tx, tz, "lakeside", bankLamp)) {
               shoreTreesPlaced++;
             }
           }
@@ -4259,7 +5232,11 @@ async function addProceduralDistrictTiles(
             const offset = seg.asphaltHalf + 2.3 + vegRandom() * 2.2;
             const tx = seg.x1 + (seg.x2 - seg.x1) * t + nx * side * offset;
             const tz = seg.z1 + (seg.z2 - seg.z1) * t + nz * side * offset;
-            if (Math.round(tx / tileSize) === tileX && Math.round(tz / tileSize) === tileZ && placeTree(tx, tz, "avenue")) {
+            // Street lights stand about every 30 m along the kerb, so a tree
+            // between two of them gets less light than one beside a pole.
+            const between = 0.5 + 0.5 * Math.cos((dist / 30) * Math.PI * 2 + spotHash(seg.x1, seg.z1) * 6.28);
+            const roadLamp = [-nx * side, -nz * side, (seg.major ? 1 : 0.7) * (0.4 + 0.6 * between * between)] as const;
+            if (Math.round(tx / tileSize) === tileX && Math.round(tz / tileSize) === tileZ && placeTree(tx, tz, "avenue", roadLamp)) {
               avenueTreesPlaced++;
             }
             clusterRemaining--;
@@ -4279,19 +5256,26 @@ async function addProceduralDistrictTiles(
       // Old Dhaka and Motijheel while keeping treetop perches available citywide.
       // Open plots left by the lot layout come first, since the packed blocks
       // leave few random gaps wide enough for a canopy.
+      // About one compound tree in four stands by a gate or porch light.
+      const compoundLamp = (x: number, z: number): readonly [number, number, number] => {
+        const roll = spotHash(x * 1.7, z * 0.9);
+        if (roll > 0.25) return NO_LAMP;
+        const angle = roll * 44.9;
+        return [Math.cos(angle), Math.sin(angle), 0.45 + roll];
+      };
       const targetCourtyardTrees = Math.max(2, Math.round((9 + vegRandom() * 5) * greenWeight * (greenWeight > 1.05 ? 1.5 : 1) * outerTaper));
       let courtyardTrees = 0;
       for (let lot = 0; lot < vacantLots.length && courtyardTrees < targetCourtyardTrees; lot += 2) {
         if (vegRandom() > 0.5) continue;
         const x = vacantLots[lot] + (vegRandom() - 0.5) * 6;
         const z = vacantLots[lot + 1] + (vegRandom() - 0.5) * 6;
-        if (placeTree(x, z, inDhakaPark(x, z) ? "park" : "courtyard")) courtyardTrees++;
+        if (placeTree(x, z, inDhakaPark(x, z) ? "park" : "courtyard", compoundLamp(x, z))) courtyardTrees++;
       }
       for (let index = courtyardTrees; index < targetCourtyardTrees; index++) {
         for (let attempt = 0; attempt < 6; attempt++) {
           const x = centerX + (vegRandom() - 0.5) * (tileSize - 32);
           const z = centerZ + (vegRandom() - 0.5) * (tileSize - 32);
-          if (placeTree(x, z, inDhakaPark(x, z) ? "park" : "courtyard")) break;
+          if (placeTree(x, z, inDhakaPark(x, z) ? "park" : "courtyard", compoundLamp(x, z))) break;
         }
       }
 
@@ -4319,10 +5303,12 @@ async function addProceduralDistrictTiles(
           const wz = roof.z + localX * sinH + localZ * cosH;
           const r = 0.85 + vegRandom() * 0.75;
           const h = r * (0.58 + vegRandom() * 0.28);
-          quaternion.setFromEuler(new THREE.Euler(vegRandom(), vegRandom(), vegRandom()));
+          quaternion.setFromEuler(new THREE.Euler((vegRandom() - 0.5) * 0.32, vegRandom() * Math.PI * 2, (vegRandom() - 0.5) * 0.32));
           position.set(wx, roof.topY + h * 0.5, wz);
           scale.set(r, h, r);
           foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
+          foliageRoots.push(wx, roof.topY, wz, h * 1.6);
+          foliageLamps.push(0, 0, 0, 0);
           const plantShade = vegRandom() < 0.06
             ? bougainvilleaColor
             : rooftopGardenPalette[Math.floor(vegRandom() * rooftopGardenPalette.length)];
@@ -4350,17 +5336,36 @@ async function addProceduralDistrictTiles(
         buildings.receiveShadow = true;
         group.add(buildings);
       }
+      const instanceData = (roots: number[], lamps: number[]) => ({
+        bevTreeRoot: new THREE.InstancedBufferAttribute(new Float32Array(roots), 4),
+        bevLamp: new THREE.InstancedBufferAttribute(new Float32Array(lamps), 4),
+      });
       if (trunkTransforms.length > 0) {
-        const trunks = new THREE.InstancedMesh(trunkGeometry, trunkMaterial, trunkTransforms.length);
-        trunkTransforms.forEach((transform, index) => trunks.setMatrixAt(index, transform));
+        const trunks = new THREE.InstancedMesh(withTreeRoots(trunkGeometry, instanceData(trunkRoots, trunkLamps)), trunkMaterial, trunkTransforms.length);
+        trunkTransforms.forEach((transform, index) => {
+          trunks.setMatrixAt(index, transform);
+          trunks.setColorAt(index, trunkColors[index]);
+        });
         trunks.instanceMatrix.needsUpdate = true;
-        trunks.castShadow = false;
+        if (trunks.instanceColor) trunks.instanceColor.needsUpdate = true;
+        // Palm fronds and banana leaves live here, so this casts shadows now.
+        trunks.castShadow = true;
         group.add(trunks);
       }
       if (foliageTransforms.length > 0) {
         // Canopies and bushes share one instanced mesh; per-instance colors give
         // the palette variety without extra materials or draw calls.
-        const foliage = new THREE.InstancedMesh(foliageGeometry, foliageMaterial, foliageTransforms.length);
+        // Two views of the same instances: plain crowns, and leaf-card crowns
+        // swapped in while the tile is near the bird (see updateTileLeafCards).
+        const foliageData = instanceData(foliageRoots, foliageLamps);
+        const plainGeometry = withTreeRoots(foliageGeometry, foliageData);
+        const cardGeometry = foliageCardGeometry ? withTreeRoots(foliageCardGeometry, foliageData) : null;
+        // Size culling for the larger card crowns either way.
+        if (cardGeometry?.boundingSphere) plainGeometry.boundingSphere = cardGeometry.boundingSphere.clone();
+        const foliage = new THREE.InstancedMesh(plainGeometry, foliageMaterial, foliageTransforms.length);
+        foliage.userData.leafCards = cardGeometry && foliageCardMaterial
+          ? { plain: plainGeometry, cards: cardGeometry, plainMaterial: foliageMaterial, cardMaterial: foliageCardMaterial, on: false } satisfies TileLeafCards
+          : null;
         foliageTransforms.forEach((transform, index) => {
           foliage.setMatrixAt(index, transform);
           foliage.setColorAt(index, foliageColors[index]);
@@ -4430,6 +5435,7 @@ async function addProceduralDistrictTiles(
   const reveal = (anchor: THREE.Vector3) => {
     for (const tile of tiles) {
       setProceduralTileDetail(scene, tile, proceduralTileDetailAt(tile, anchor.x, anchor.z, visibilityRadius));
+      updateTileLeafCards(tile, anchor.x, anchor.z);
     }
     scene.userData.proceduralDistrictTiles = tiles;
     scene.userData.proceduralTileVisibilityRadius = visibilityRadius;
@@ -4437,9 +5443,24 @@ async function addProceduralDistrictTiles(
   };
   const dispose = () => {
     outerDisposed = true;
-    for (const tile of tiles) scene.remove(tile.group);
+    for (const tile of tiles) {
+      scene.remove(tile.group);
+      // Each tile's tree meshes own a small root-attribute geometry.
+      for (const child of tile.group.children) {
+        if (!(child instanceof THREE.InstancedMesh) || !child.geometry.getAttribute("bevTreeRoot")) continue;
+        const leafCards = child.userData.leafCards as { plain: THREE.BufferGeometry; cards: THREE.BufferGeometry } | null | undefined;
+        if (leafCards) {
+          leafCards.plain.dispose();
+          leafCards.cards.dispose();
+        } else {
+          child.geometry.dispose();
+        }
+      }
+    }
     unitBox.dispose();
     foliageGeometry.dispose();
+    foliageCardGeometry?.dispose();
+    foliageCardMaterial?.dispose();
     trunkGeometry.dispose();
     buildingMaterial.dispose();
     trunkMaterial.dispose();
@@ -5393,7 +6414,68 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
   // triangle edges of the dome's own mesh (Military Museum).
   const geodesicFrame = new THREE.MeshStandardMaterial({ color: 0xeef1f1, roughness: 0.5, metalness: 0.3, wireframe: true });
   const unitBox = new THREE.BoxGeometry(1, 1, 1);
-  const treeCrownGeo = new THREE.IcosahedronGeometry(1, 1);
+  const treeCrownGeo = createFoliageClusterGeometry();
+  // Canopy greens and bark are shared with turf stripes, hedges, aircraft, a
+  // dome and timber beams, so only tree crowns, palm fronds and tree trunks
+  // switch to a swaying twin, when baked.
+  type FoliagePart = "crown" | "frond" | "bark";
+  const foliageTwins = new Map<string, THREE.Material>();
+  const foliageTwinIds = new Map<THREE.Material, number>();
+  const foliageTwin = (material: THREE.Material, part: FoliagePart) => {
+    if (!(material instanceof THREE.MeshStandardMaterial)) return material;
+    if (!foliageTwinIds.has(material)) foliageTwinIds.set(material, foliageTwinIds.size);
+    const key = `${foliageTwinIds.get(material)}:${part}`;
+    let twin = foliageTwins.get(key);
+    if (!twin) {
+      twin = applyFoliageWind(material.clone(), { bark: part === "bark", leafUv: part === "crown" });
+      // Landmark crowns get the same lift as the city palette.
+      if (part !== "bark") (twin as THREE.MeshStandardMaterial).color.offsetHSL(0, 0, 0.05);
+      foliageTwins.set(key, twin);
+    }
+    return twin;
+  };
+
+  // Landmark trees use the same Dhaka species as the city tiles, built as
+  // meshes that bakeGroup merges. The species is picked from the tree's own
+  // position, so a landmark always grows the same trees.
+  // Landmark modules have triangle budgets, so their trees are drawn a little
+  // cheaper than the city's: open five-sided wood (10 triangles) and low side
+  // pads, keeping each tree near the old trunk-and-ball cost.
+  const treeWoodGeo = new THREE.CylinderGeometry(0.5, 0.72, 1, 5, 1, true);
+  const treePadGeo = createFoliageCrownGeometry(0);
+  const landmarkPalmBark = new THREE.MeshStandardMaterial({ color: 0x8a7a63, roughness: 1 });
+  const landmarkPalmFrond = new THREE.MeshStandardMaterial({ color: 0x6b9a3c, roughness: 0.82 });
+  const landmarkBananaStem = new THREE.MeshStandardMaterial({ color: 0x7d9a4a, roughness: 0.9 });
+  const landmarkBananaLeaf = new THREE.MeshStandardMaterial({ color: 0x8db84c, roughness: 0.8 });
+  const landmarkDebdaru = new THREE.MeshStandardMaterial({ color: 0x2f5a2f, roughness: 0.86 });
+  const landmarkWood: Record<TreeWoodPart, THREE.Material> = {
+    bark: landmarkBark, palmTrunk: landmarkPalmBark, palmFrond: landmarkPalmFrond,
+    bananaStem: landmarkBananaStem, bananaLeaf: landmarkBananaLeaf,
+  };
+  const landmarkTreeSink = (parent: THREE.Object3D, canopyMat: THREE.Material): SpeciesTreeSink => ({
+    wood(p, q, sc, part) {
+      const mesh = new THREE.Mesh(treeWoodGeo, landmarkWood[part]);
+      mesh.position.copy(p);
+      mesh.quaternion.copy(q);
+      mesh.scale.copy(sc);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.userData.foliage = part === "palmFrond" || part === "bananaLeaf" ? "frond" : "bark";
+      parent.add(mesh);
+    },
+    leaf(p, q, sc, part, secondary) {
+      const mesh = new THREE.Mesh(secondary ? treePadGeo : treeCrownGeo, part === "debdaru" ? landmarkDebdaru : part === "palmHeart" ? landmarkPalmFrond : canopyMat);
+      // Side pads bake into the same mesh as the main crowns; a palm heart
+      // joins its fronds.
+      if (secondary) mesh.userData.foliage = part === "palmHeart" ? "frond" : "crown";
+      mesh.position.copy(p);
+      mesh.quaternion.copy(q);
+      mesh.scale.copy(sc);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      parent.add(mesh);
+    },
+  });
 
   const addLandmarkTree = (
     parent: THREE.Object3D,
@@ -5403,13 +6485,27 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     trunkHeight = 6.2,
     canopyMat: THREE.Material = landmarkCanopy,
   ) => {
-    addCylinder(parent, 0.45, 0.7, trunkHeight, [x, trunkHeight / 2 + 0.4, z], landmarkBark, 6);
-    const crown = new THREE.Mesh(treeCrownGeo, canopyMat);
-    crown.position.set(x, trunkHeight + radius * 0.48 + 0.4, z);
-    crown.scale.set(radius, radius * 0.72, radius);
-    crown.castShadow = true;
-    crown.receiveShadow = true;
-    parent.add(crown);
+    const rng = seededRandom(treeSeed(x, z));
+    const roll = rng();
+    // Flowering krishnachura is an umbrella tree; otherwise a lawn mix.
+    // Small accent trees are never a wide umbrella.
+    const species: TreeSpecies = canopyMat === landmarkKrishnachura
+      ? "rain"
+      : roll < (radius >= 4 ? 0.3 : 0) ? "rain"
+      : roll < 0.4 ? "debdaru"
+      : roll < 0.48 ? "palm"
+      : "broadleaf";
+    buildSpeciesTree(species, x, 0.4, z, {
+      // Umbrellas and columns keep to about the footprint the caller cleared.
+      canopyRadius: species === "rain" ? radius * 0.85 : species === "debdaru" ? radius * 0.5 : species === "palm" ? 3.8 : radius,
+      trunkHeight,
+      trunkThickness: 1.2,
+      blobCount: 1,
+      blobFlatness: 0.72,
+      height: trunkHeight * 1.5,
+      limbs: 2,
+      fronds: 7,
+    }, rng, landmarkTreeSink(parent, canopyMat));
   };
 
   const addFerrisWheel = (
@@ -5907,19 +7003,8 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
   // A coconut or palmyra palm: a slim leaning trunk and a crown of drooping
   // fronds, far more legible from the air than a round crown on a stick.
   const addPalm = (parent: THREE.Object3D, x: number, z: number, height = 10, lean = 0.08, turn = 0) => {
-    const palm = new THREE.Group();
-    palm.position.set(x, 0, z);
-    palm.rotation.set(lean, turn, 0, "YXZ");
-    parent.add(palm);
-    addCylinder(palm, 0.2, 0.32, height, [0, height / 2, 0], landmarkBark, 5);
-    for (let frond = 0; frond < 7; frond++) {
-      const holder = new THREE.Group();
-      holder.position.set(0, height, 0);
-      holder.rotation.set(0, (frond / 7) * Math.PI * 2, 0);
-      palm.add(holder);
-      const leaf = addBox(holder, [0.9, 0.1, 3.8], [0, -0.55, 1.75], landmarkLightCanopy);
-      leaf.rotation.x = 0.42;
-    }
+    // The same coconut palm the city tiles grow, leaning the requested way.
+    buildSpeciesTree("palm", x, 0, z, { canopyRadius: 3.8, height, lean, leanAzimuth: Math.PI / 2 - turn, fronds: 7 }, seededRandom(treeSeed(x, z)), landmarkTreeSink(parent, landmarkLightCanopy));
   };
 
   // Collapse a finished detail group to one mesh per material. Landmark detail
@@ -5932,6 +7017,8 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     const relative = new THREE.Matrix4();
     group.traverse((object) => {
       if (!(object instanceof THREE.Mesh) || object instanceof THREE.InstancedMesh || Array.isArray(object.material)) return;
+      if (object.geometry === treeCrownGeo) object.material = foliageTwin(object.material, "crown");
+      else if (object.userData.foliage) object.material = foliageTwin(object.material, object.userData.foliage as FoliagePart);
       const geometry = object.geometry.index ? object.geometry.toNonIndexed() : object.geometry.clone();
       for (const name of Object.keys(geometry.attributes)) {
         if (name !== "position" && name !== "normal" && name !== "uv") geometry.deleteAttribute(name);
@@ -5944,7 +7031,7 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     });
     for (const source of sources) {
       source.removeFromParent();
-      if (source.geometry !== unitBox && source.geometry !== treeCrownGeo) source.geometry.dispose();
+      if (source.geometry !== unitBox && source.geometry !== treeCrownGeo && source.geometry !== treeWoodGeo && source.geometry !== treePadGeo) source.geometry.dispose();
     }
     for (const [material, geometries] of buckets) {
       const merged = mergeGeometries(geometries, false);
@@ -13173,6 +14260,8 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     addLabel(perch.position.clone().add(new THREE.Vector3(0, 24, 0)), landmark.label);
   }
   treeCrownGeo.dispose();
+  treeWoodGeo.dispose();
+  treePadGeo.dispose();
 
   const METRO_DECK_Y = 18;
   type MetroStationSpec = { label: string; x: number; z: number };
@@ -14270,32 +15359,99 @@ function addCity(scene: THREE.Scene) {
     proceduralBuildings.add(parapetMesh);
   }
 
-  const treeTrunk = new THREE.CylinderGeometry(1.1, 1.65, 7.5, 6);
-  const treeTop = new THREE.IcosahedronGeometry(1, 1);
-  const trunkMaterial = new THREE.MeshStandardMaterial({ color: 0x5d4739, roughness: 1, alphaHash: true });
-  const leafMaterials = [0x2d5a36, 0x3b6d3a, 0x4d7c3f, 0xc84628].map(
-    (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.86, alphaHash: true }),
+  // The offline fallback grows the same Dhaka species as the live city.
+  const treeTrunk = new THREE.CylinderGeometry(0.5, 0.72, 1, 6);
+  const treeTop = createFoliageClusterGeometry();
+  const trunkMaterial = applyFoliageWind(
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, alphaHash: true }),
+    { rooted: true, bark: true, lamp: true },
   );
+  const leafMaterials = [0x40703a, 0x4e7e40, 0x5c8a46, 0xc84628].map(
+    (color) => applyFoliageWind(new THREE.MeshStandardMaterial({ color, roughness: 0.86, alphaHash: true }), { rooted: true, leafUv: true, lamp: true }),
+  );
+  const fallbackWoodColors: Record<TreeWoodPart, THREE.Color> = {
+    bark: new THREE.Color(0x5d4739),
+    palmTrunk: new THREE.Color(0x8a7a63),
+    palmFrond: new THREE.Color(0x6b9a3c),
+    bananaStem: new THREE.Color(0x7d9a4a),
+    bananaLeaf: new THREE.Color(0x8db84c),
+  };
   const trunkMatrices: THREE.Matrix4[] = [];
+  const trunkColors: THREE.Color[] = [];
+  const trunkRoots: number[] = [];
+  const trunkLamps: number[] = [];
   const foliageMatrices: THREE.Matrix4[][] = [[], [], [], []];
-  const treeQuaternion = new THREE.Quaternion();
-  const treeScale = new THREE.Vector3();
-  const addFallbackTree = (x: number, z: number, mature: boolean, flowering: boolean) => {
-    const treeHeight = mature ? 0.85 + random() * 0.45 : 0.7 + random() * 0.35;
-    treeScale.set(mature ? 0.9 : 0.78, treeHeight, mature ? 0.9 : 0.78);
-    trunkMatrices.push(new THREE.Matrix4().compose(new THREE.Vector3(x, 3.75 * treeHeight, z), treeQuaternion, treeScale.clone()));
-    for (let cluster = 0; cluster < 2; cluster++) {
-      const foliageIndex = flowering ? 3 : Math.floor(random() * 3);
-      const foliagePosition = new THREE.Vector3(
-        x + (cluster - 0.5) * (2.4 + random() * 1.8),
-        8.6 * treeHeight + (cluster === 1 ? 1.8 : 0),
-        z + (random() - 0.5) * 2.6,
-      );
-      const foliageQuaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(random(), random(), random()));
-      const radius = mature ? 4.2 + random() * 2.2 : 3.2 + random() * 1.7;
-      const foliageScale = new THREE.Vector3(radius, radius * (0.68 + random() * 0.22), radius);
-      foliageMatrices[foliageIndex].push(new THREE.Matrix4().compose(foliagePosition, foliageQuaternion, foliageScale));
+  const foliageRoots: number[][] = [[], [], [], []];
+  const foliageLamps: number[][] = [[], [], [], []];
+  let fallbackRoot: number[] = [];
+  let fallbackLamp: number[] = [0, 0, 0, 0];
+  let fallbackLeafIndex = 0;
+  const fallbackSink: SpeciesTreeSink = {
+    wood(p, q, sc, part) {
+      trunkMatrices.push(new THREE.Matrix4().compose(p, q, sc));
+      trunkColors.push(fallbackWoodColors[part]);
+      trunkRoots.push(...fallbackRoot);
+      trunkLamps.push(...fallbackLamp);
+    },
+    leaf(p, q, sc, part) {
+      // Debdaru takes the darkest green, a palm heart the lightest.
+      const index = part === "debdaru" ? 0 : part === "palmHeart" ? 2 : fallbackLeafIndex === -1 ? Math.floor(random() * 3) : fallbackLeafIndex;
+      foliageMatrices[index].push(new THREE.Matrix4().compose(p, q, sc));
+      foliageRoots[index].push(...fallbackRoot);
+      foliageLamps[index].push(...fallbackLamp);
+    },
+  };
+  /**
+   * Ground-plane direction toward the light a tree stands by, then strength:
+   * the nearest real street lamp when one is close, otherwise the lake
+   * walkway lights for bank trees, or a gate light for about one courtyard
+   * tree in four, as in the live city.
+   */
+  const fallbackTreeLamp = (x: number, z: number, lakeward: number): number[] => {
+    let nearest = Infinity;
+    let towardX = 0;
+    let towardZ = 0;
+    for (const bulb of lampBulbTransforms) {
+      const dx = bulb.elements[12] - x;
+      const dz = bulb.elements[14] - z;
+      const distance = Math.hypot(dx, dz);
+      if (distance < nearest) {
+        nearest = distance;
+        towardX = dx / Math.max(distance, 0.001);
+        towardZ = dz / Math.max(distance, 0.001);
+      }
     }
+    if (nearest < 42) return [towardX, towardZ, 1 - smoothRange(nearest, 12, 42) * 0.65, 0];
+    if (lakeward !== 0) return [0, lakeward, 0.85 * (0.55 + 0.45 * spotHash(x, z)), 0];
+    const roll = spotHash(x * 1.7, z * 0.9);
+    if (roll > 0.25) return [0, 0, 0, 0];
+    return [Math.cos(roll * 44.9), Math.sin(roll * 44.9), 0.45 + roll, 0];
+  };
+  const addFallbackTree = (x: number, z: number, mature: boolean, flowering: boolean, lakeward = 0) => {
+    const roll = random();
+    const species: TreeSpecies = flowering
+      ? "rain"
+      : mature
+        ? (roll < 0.3 ? "palm" : roll < 0.52 ? "rain" : "broadleaf")
+        : (roll < 0.2 ? "palm" : roll < 0.35 ? "banana" : roll < 0.45 ? "debdaru" : "broadleaf");
+    const treeHeight = mature ? 0.85 + random() * 0.45 : 0.7 + random() * 0.35;
+    const radius = mature ? 4.2 + random() * 2.2 : 3.2 + random() * 1.7;
+    fallbackRoot = [x, 0, z, 10];
+    fallbackLamp = fallbackTreeLamp(x, z, lakeward);
+    fallbackLeafIndex = flowering ? 3 : -1;
+    const trunkStart = trunkRoots.length;
+    const foliageStarts = foliageRoots.map((roots) => roots.length);
+    const built = buildSpeciesTree(species, x, 0, z, {
+      canopyRadius: species === "rain" ? radius * 1.35 : species === "palm" ? 4.2 : species === "banana" ? 2.6 : species === "debdaru" ? radius * 0.55 : radius,
+      trunkHeight: 7.5 * treeHeight,
+      trunkThickness: mature ? 1.85 : 1.6,
+      blobCount: 2,
+    }, random, fallbackSink);
+    const fullHeight = Math.max(built.top, 1);
+    for (let index = trunkStart + 3; index < trunkRoots.length; index += 4) trunkRoots[index] = fullHeight;
+    foliageRoots.forEach((roots, bucket) => {
+      for (let index = foliageStarts[bucket] + 3; index < roots.length; index += 4) roots[index] = fullHeight;
+    });
   };
   // Line both Hatirjheel embankments so the fallback view opens with lush lakeside greenery.
   for (let i = 0; i < 72; i++) {
@@ -14304,7 +15460,8 @@ function addCity(scene: THREE.Scene) {
     const side = i % 2 === 0 ? 1 : -1;
     const z = lakeCenter + side * (122 + random() * 44);
     if (Math.abs(Math.abs(z) - 285) < 28) continue;
-    addFallbackTree(x, z, true, i % 11 === 0);
+    // Bank trees face the lit walkway along the water's edge.
+    addFallbackTree(x, z, true, i % 11 === 0, -side);
   }
   // Scatter additional courtyard trees between fallback blocks.
   for (let i = 0; i < 44; i++) {
@@ -14314,12 +15471,23 @@ function addCity(scene: THREE.Scene) {
     if (Math.abs(z - lakeCenter) < 125 || Math.abs(Math.abs(z) - 285) < 28) continue;
     addFallbackTree(x, z, false, false);
   }
-  const trunks = new THREE.InstancedMesh(treeTrunk, trunkMaterial, trunkMatrices.length);
-  trunkMatrices.forEach((transform, index) => trunks.setMatrixAt(index, transform));
+  const trunks = new THREE.InstancedMesh(withTreeRoots(treeTrunk, {
+    bevTreeRoot: new THREE.InstancedBufferAttribute(new Float32Array(trunkRoots), 4),
+    bevLamp: new THREE.InstancedBufferAttribute(new Float32Array(trunkLamps), 4),
+  }), trunkMaterial, trunkMatrices.length);
+  trunkMatrices.forEach((transform, index) => {
+    trunks.setMatrixAt(index, transform);
+    trunks.setColorAt(index, trunkColors[index]);
+  });
   trunks.instanceMatrix.needsUpdate = true;
+  if (trunks.instanceColor) trunks.instanceColor.needsUpdate = true;
+  trunks.castShadow = true;
   fallbackWorld.add(trunks);
   foliageMatrices.forEach((transforms, materialIndex) => {
-    const foliage = new THREE.InstancedMesh(treeTop, leafMaterials[materialIndex], transforms.length);
+    const foliage = new THREE.InstancedMesh(withTreeRoots(treeTop, {
+      bevTreeRoot: new THREE.InstancedBufferAttribute(new Float32Array(foliageRoots[materialIndex]), 4),
+      bevLamp: new THREE.InstancedBufferAttribute(new Float32Array(foliageLamps[materialIndex]), 4),
+    }), leafMaterials[materialIndex], transforms.length);
     transforms.forEach((transform, index) => foliage.setMatrixAt(index, transform));
     foliage.instanceMatrix.needsUpdate = true;
     foliage.castShadow = true;
@@ -14841,7 +16009,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
   const horizonPos = new THREE.Vector3();
   const horizonQuat = new THREE.Quaternion();
   const horizonScale = new THREE.Vector3();
-  const horizonPalette = [0x1f4027, 0x254a2b, 0x2d532e, 0x375c33].map((color) => new THREE.Color(color));
+  const horizonPalette = [0x3a6633, 0x44713a, 0x4f7d3f, 0x5a8845].map((color) => new THREE.Color(color));
   const horizonKrishnachura = new THREE.Color(0xc84628);
   const horizonTransforms: THREE.Matrix4[] = [];
   const horizonColors: THREE.Color[] = [];
@@ -14859,7 +16027,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
       if (landmarkColliders.some((c) => Math.abs(wx - c.x) < c.halfWidth + r + 2 && Math.abs(wz - c.z) < c.halfDepth + r + 2)) continue;
       if (footprintBlockedByGround(wx, wz, 2.5, 2.5)) continue;
       horizonPos.set(wx, 6.2 + horizonRng() * 2.5, wz);
-      horizonQuat.setFromEuler(new THREE.Euler(horizonRng(), horizonRng(), horizonRng()));
+      horizonQuat.setFromEuler(new THREE.Euler((horizonRng() - 0.5) * 0.32, horizonRng() * Math.PI * 2, (horizonRng() - 0.5) * 0.32));
       horizonScale.set(r, r * 0.65, r);
       horizonTransforms.push(horizonMatrix.compose(horizonPos, horizonQuat, horizonScale).clone());
       horizonColors.push(
@@ -14897,7 +16065,7 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
         if (inAirportClearance(wx, wz, 20) || metroCorridor.blocksCircle(wx, wz, 8)) continue;
         const r = 4.4 + horizonRng() * 2.6;
         horizonPos.set(wx, 5.8 + horizonRng() * 2.0, wz);
-        horizonQuat.setFromEuler(new THREE.Euler(horizonRng(), horizonRng(), horizonRng()));
+        horizonQuat.setFromEuler(new THREE.Euler((horizonRng() - 0.5) * 0.32, horizonRng() * Math.PI * 2, (horizonRng() - 0.5) * 0.32));
         horizonScale.set(r, r * 0.65, r);
         horizonTransforms.push(horizonMatrix.compose(horizonPos, horizonQuat, horizonScale).clone());
         horizonColors.push(
@@ -14911,8 +16079,8 @@ async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData, isCan
   }
   if (horizonTransforms.length > 0) {
     const horizonMesh = new THREE.InstancedMesh(
-      new THREE.IcosahedronGeometry(1, 0),
-      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 }),
+      createFoliageCrownGeometry(0),
+      applyFoliageWind(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 }), { horizon: true }),
       horizonTransforms.length,
     );
     horizonMesh.name = "OSM horizon Dhaka canopy";
@@ -15501,6 +16669,7 @@ export function BirdFlight() {
     reducedMotionQuery.addEventListener("change", onReducedMotionChange);
     const lowPowerDevice = window.matchMedia("(pointer: coarse)").matches
       && Math.min(window.innerWidth, window.innerHeight) < 820;
+    foliageLite = lowPowerDevice;
 
     const scene = new THREE.Scene();
     HORIZON_MASS_INNER_RADIUS.value = 0;
@@ -16163,6 +17332,12 @@ void main() {`,
     const updraftSamplesX = new Float64Array(5);
     const updraftSamplesZ = new Float64Array(5);
     let sceneTime = 0;
+    // Foliage sway eases toward the live weather. A change of wind bearing
+    // fades the sway out, turns it, and fades it back, because re-aiming the
+    // travelling gust fronts in place would whip every crown at once.
+    let foliageSwayFade = 0;
+    let foliageSteady = 0;
+    let foliageGust = 0;
     let speed = CRUISE_SPEED;
     let verticalSpeed = 0;
     let previousVerticalSpeed = 0;
@@ -16543,6 +17718,28 @@ void main() {`,
       }
       elapsedTime += dt;
       if (!pausedRef.current) sceneTime += dt;
+      {
+        const wind = FOLIAGE_WIND.value;
+        const turning = wind.x * FOLIAGE_WIND_TARGET.x + wind.y * FOLIAGE_WIND_TARGET.y < 0.995;
+        if (turning && foliageSwayFade < 0.02) wind.setX(FOLIAGE_WIND_TARGET.x).setY(FOLIAGE_WIND_TARGET.y);
+        const fadeGoal = reducedMotion || turning ? 0 : 1;
+        foliageSwayFade += clamp(fadeGoal - foliageSwayFade, -dt / 1.6, dt / 1.6);
+        const ease = 1 - Math.exp(-dt / 2.5);
+        foliageSteady += (FOLIAGE_WIND_TARGET.z - foliageSteady) * ease;
+        foliageGust += (FOLIAGE_WIND_TARGET.w - foliageGust) * ease;
+        wind.z = foliageSteady * foliageSwayFade;
+        wind.w = foliageGust * foliageSwayFade;
+        FOLIAGE_TIME.value = sceneTime;
+        // The same anchor as tile detail and leaf cards, so an inspected
+        // landmark far from the bird still sways.
+        const foliageAnchor = inspectionTarget ?? crow.position;
+        FOLIAGE_FOCUS.value.set(foliageAnchor.x, foliageAnchor.z);
+        // Cloud shadows ride downwind, slightly faster than the trees bend.
+        if (!pausedRef.current && !reducedMotion) {
+          CLOUD_SHADOW.x -= FOLIAGE_WIND_TARGET.x * cloudShadowDriftSpeed * dt;
+          CLOUD_SHADOW.y -= FOLIAGE_WIND_TARGET.y * cloudShadowDriftSpeed * dt;
+        }
+      }
       const active = flyingRef.current && !pausedRef.current && !restingRef.current;
       if (!flyingRef.current || pausedRef.current) clearFlightControls();
       const keyTurn = (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0) - (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0);
@@ -17506,6 +18703,7 @@ void main() {`,
               setProceduralTileDetail(scene, tile, detail);
               visibilityChanged = true;
             }
+            if (updateTileLeafCards(tile, visibilityAnchor.x, visibilityAnchor.z)) visibilityChanged = true;
           }
           // A tile appearing or disappearing adds or removes shadow casters.
           if (visibilityChanged) requestShadowUpdate();
