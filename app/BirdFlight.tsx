@@ -3192,8 +3192,9 @@ if ( bevNightGlow > 0.001 ) {
 
 // Living foliage. Every tree crown, trunk, bush and palm in the world is drawn
 // with a handful of shared materials, so wind and leaf shading are added in
-// their shaders: no extra draw calls, triangles, textures or per-frame matrix
-// uploads. Instanced trees carry their root (ground point and height) per
+// their shaders: no extra triangles, textures or per-frame matrix uploads,
+// and no extra draw calls in the streamed city. (Baked landmarks do gain a
+// few meshes each, one per swaying material.) Instanced trees carry their root (ground point and height) per
 // instance, so a crown's lumps and its trunk bend together from the ground
 // up as one tree. The sway is applied after the world position is taken, so
 // cached shadows and shadow reception keep the rest pose.
@@ -3226,10 +3227,12 @@ let foliageLite = false;
 const CLOUD_SHADOW = { x: 0, y: 0, z: 0.6, w: 0 };
 let cloudShadowDriftSpeed = 6;
 function installCloudShadows() {
-  if (THREE.ShaderChunk.lights_pars_begin.includes("bevCloudShadow")) return;
+  // Always re-pointed, so a hot reload of this module does not leave the
+  // shaders reading the previous copy's object.
   for (const lib of [THREE.ShaderLib.standard, THREE.ShaderLib.physical, THREE.ShaderLib.toon]) {
     lib.uniforms.bevCloudShadow = { value: CLOUD_SHADOW };
   }
+  if (THREE.ShaderChunk.lights_pars_begin.includes("bevCloudShadow")) return;
   // Lambert, Phong and shadow materials also include these chunks but carry
   // no such uniform; it reads as zero there, which switches the effect off.
   THREE.ShaderChunk.lights_pars_begin += /* glsl */ `
@@ -3259,6 +3262,11 @@ float bevCloudLightAt( vec3 viewPosition ) {
       // lightning flash casts none.
       "getDirectionalLightInfo( directionalLight, directLight );\n\t\t#if ( UNROLLED_LOOP_INDEX == 0 )\n\t\tdirectLight.color *= bevCloudLight;\n\t\t#endif",
     );
+  // The patch is by string match; say so if a three.js upgrade moves the text.
+  if (!THREE.ShaderChunk.lights_fragment_begin.includes("directLight.color *= bevCloudLight;")
+    || !THREE.ShaderChunk.lights_fragment_begin.includes("float bevCloudLight =")) {
+    console.warn("Cloud shadows are off: three.js lights_fragment_begin no longer matches the patch.");
+  }
 }
 installCloudShadows();
 
@@ -3283,7 +3291,14 @@ function createFoliageCrownGeometry(detail: 0 | 1 = 1) {
     position.setXYZ(index, vertex.x, vertex.y, vertex.z);
   }
   geometry.computeVertexNormals();
-  geometry.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(position.count * 2), 2));
+  // Neutral leaf data (fully open, mid tint), so a material that reads leaf
+  // data from `uv` draws these the same as one that does not.
+  const uv = new Float32Array(position.count * 2);
+  for (let index = 0; index < uv.length; index += 2) {
+    uv[index] = 1;
+    uv[index + 1] = 0.5;
+  }
+  geometry.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
   geometry.computeBoundingSphere();
   return geometry;
 }
@@ -3486,14 +3501,11 @@ function createFoliageCardGeometry() {
  * height) and `bevLamp`. The shared vertex attributes are the same objects,
  * so their GPU buffers upload once.
  */
-function withTreeRoots(base: THREE.BufferGeometry, perInstance: Record<string, THREE.InstancedBufferAttribute> | number[]) {
+function withTreeRoots(base: THREE.BufferGeometry, perInstance: Record<string, THREE.InstancedBufferAttribute>) {
   const geometry = new THREE.BufferGeometry();
   geometry.setIndex(base.index);
   for (const [name, attribute] of Object.entries(base.attributes)) geometry.setAttribute(name, attribute);
-  const extra = Array.isArray(perInstance)
-    ? { bevTreeRoot: new THREE.InstancedBufferAttribute(new Float32Array(perInstance), 4) }
-    : perInstance;
-  for (const [name, attribute] of Object.entries(extra)) geometry.setAttribute(name, attribute);
+  for (const [name, attribute] of Object.entries(perInstance)) geometry.setAttribute(name, attribute);
   geometry.boundingSphere = base.boundingSphere?.clone() ?? null;
   geometry.boundingBox = base.boundingBox?.clone() ?? null;
   return geometry;
@@ -3707,6 +3719,15 @@ function treeSeed(x: number, z: number) {
   return Math.abs(Math.floor(Math.sin(x * 12.9898 + z * 78.233) * 43_758.545) % 2_147_483_646) + 1;
 }
 
+/**
+ * A stable 0-1 value per spot, so lamp strengths vary without drawing from a
+ * world's seeded random stream and moving everything placed afterwards.
+ */
+function spotHash(x: number, z: number) {
+  const value = Math.sin(x * 12.9898 + z * 78.233) * 43_758.545;
+  return value - Math.floor(value);
+}
+
 type FoliageWindOptions = {
   /** Meshes carry a per-instance `bevTreeRoot` (see withTreeRoots). */
   rooted?: boolean;
@@ -3906,6 +3927,9 @@ reflectedLight.indirectDiffuse += ( diffuseColor.rgb * 2.4 + vec3( 0.26, 0.13, 0
         "#include <normal_fragment_begin>",
         THREE.ShaderChunk.normal_fragment_begin.replace("normal *= faceDirection;", ""),
       );
+      if (!THREE.ShaderChunk.normal_fragment_begin.includes("normal *= faceDirection;")) {
+        console.warn("Leaf cards shade dark from behind: three.js normal_fragment_begin no longer matches the patch.");
+      }
     }
     shader.fragmentShader = shader.fragmentShader
       .replace(
@@ -5013,12 +5037,6 @@ async function addProceduralDistrictTiles(
         },
       };
       const NO_LAMP: [number, number, number] = [0, 0, 0];
-      // A stable 0-1 value per spot, so lamp strengths vary without drawing
-      // from vegRandom and moving every tree placed after them.
-      const spotHash = (x: number, z: number) => {
-        const value = Math.sin(x * 12.9898 + z * 78.233) * 43_758.545;
-        return value - Math.floor(value);
-      };
 
       /** `lamp`: ground-plane direction toward the nearest light, and its strength. */
       const placeTree = (x: number, z: number, tier: TreeTier, lamp: readonly [number, number, number] = NO_LAMP) => {
@@ -5338,7 +5356,7 @@ async function addProceduralDistrictTiles(
         // Canopies and bushes share one instanced mesh; per-instance colors give
         // the palette variety without extra materials or draw calls.
         // Two views of the same instances: plain crowns, and leaf-card crowns
-        // swapped in while the tile is near the bird (see setTileLeafCards).
+        // swapped in while the tile is near the bird (see updateTileLeafCards).
         const foliageData = instanceData(foliageRoots, foliageLamps);
         const plainGeometry = withTreeRoots(foliageGeometry, foliageData);
         const cardGeometry = foliageCardGeometry ? withTreeRoots(foliageCardGeometry, foliageData) : null;
@@ -6447,7 +6465,9 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     },
     leaf(p, q, sc, part, secondary) {
       const mesh = new THREE.Mesh(secondary ? treePadGeo : treeCrownGeo, part === "debdaru" ? landmarkDebdaru : part === "palmHeart" ? landmarkPalmFrond : canopyMat);
-      if (secondary) mesh.userData.foliage = "frond";
+      // Side pads bake into the same mesh as the main crowns; a palm heart
+      // joins its fronds.
+      if (secondary) mesh.userData.foliage = part === "palmHeart" ? "frond" : "crown";
       mesh.position.copy(p);
       mesh.quaternion.copy(q);
       mesh.scale.copy(sc);
@@ -6468,7 +6488,7 @@ function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     const rng = seededRandom(treeSeed(x, z));
     const roll = rng();
     // Flowering krishnachura is an umbrella tree; otherwise a lawn mix.
-    // Small accent trees stay broadleaf or palm, never a wide umbrella.
+    // Small accent trees are never a wide umbrella.
     const species: TreeSpecies = canopyMat === landmarkKrishnachura
       ? "rain"
       : roll < (radius >= 4 ? 0.3 : 0) ? "rain"
@@ -15381,12 +15401,6 @@ function addCity(scene: THREE.Scene) {
       foliageLamps[index].push(...fallbackLamp);
     },
   };
-  // A stable 0-1 value per spot, so lamps vary without drawing from `random`
-  // and shifting everything placed after the trees.
-  const fallbackSpotHash = (x: number, z: number) => {
-    const value = Math.sin(x * 12.9898 + z * 78.233) * 43_758.545;
-    return value - Math.floor(value);
-  };
   /**
    * Ground-plane direction toward the light a tree stands by, then strength:
    * the nearest real street lamp when one is close, otherwise the lake
@@ -15408,8 +15422,8 @@ function addCity(scene: THREE.Scene) {
       }
     }
     if (nearest < 42) return [towardX, towardZ, 1 - smoothRange(nearest, 12, 42) * 0.65, 0];
-    if (lakeward !== 0) return [0, lakeward, 0.85 * (0.55 + 0.45 * fallbackSpotHash(x, z)), 0];
-    const roll = fallbackSpotHash(x * 1.7, z * 0.9);
+    if (lakeward !== 0) return [0, lakeward, 0.85 * (0.55 + 0.45 * spotHash(x, z)), 0];
+    const roll = spotHash(x * 1.7, z * 0.9);
     if (roll > 0.25) return [0, 0, 0, 0];
     return [Math.cos(roll * 44.9), Math.sin(roll * 44.9), 0.45 + roll, 0];
   };
@@ -17716,7 +17730,10 @@ void main() {`,
         wind.z = foliageSteady * foliageSwayFade;
         wind.w = foliageGust * foliageSwayFade;
         FOLIAGE_TIME.value = sceneTime;
-        FOLIAGE_FOCUS.value.set(crow.position.x, crow.position.z);
+        // The same anchor as tile detail and leaf cards, so an inspected
+        // landmark far from the bird still sways.
+        const foliageAnchor = inspectionTarget ?? crow.position;
+        FOLIAGE_FOCUS.value.set(foliageAnchor.x, foliageAnchor.z);
         // Cloud shadows ride downwind, slightly faster than the trees bend.
         if (!pausedRef.current && !reducedMotion) {
           CLOUD_SHADOW.x -= FOLIAGE_WIND_TARGET.x * cloudShadowDriftSpeed * dt;
