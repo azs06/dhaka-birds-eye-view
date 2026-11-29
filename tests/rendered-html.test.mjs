@@ -716,3 +716,31 @@ test("keeps flight pacing, audio, world markers and scenic drift calm and relaxi
   assert.equal(STRINGS.en.cameraIsometric, "Isometric");
   assert.equal(STRINGS.bn.cameraIsometric, "আইসোমেট্রিক");
 });
+
+test("welcome boot loader and take-off menu keyboard accessibility are wired cleanly", async () => {
+  const [component, css] = await Promise.all([
+    readFile(new URL("../app/BirdFlight.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  // Game-style boot loader replaces the blank sky wait with real progress milestones.
+  assert.match(component, /async function readJsonWithProgress/);
+  assert.match(component, /className=\{`boot-loader/);
+  assert.match(component, /role="progressbar"/);
+  assert.match(component, /aria-valuenow=\{bootProgress\}/);
+  assert.match(css, /\.boot-loader\s*\{/);
+  assert.match(css, /\.boot-progress-track\s*\{/);
+  assert.match(css, /\.boot-progress-fill\s*\{/);
+
+  // Beat 2 take-off menu bar and all three setup listboxes are fully keyboard accessible.
+  assert.match(component, /role="toolbar" aria-label=\{t\.menuBarLabel\}/);
+  assert.match(component, /aria-haspopup="listbox"/);
+  assert.match(component, /role="listbox"/);
+  assert.match(component, /role="option"/);
+  assert.match(component, /inert=\{menuOpen !== id\}/);
+  assert.match(component, /const onMenuTileKeyDown =/);
+  assert.match(component, /const closeMenuAndFocusTile =/);
+  assert.match(component, /takeOffTileRef\.current\?\.focus\(\)/);
+  assert.match(css, /\.menu-tile:focus-visible\s*\{/);
+  assert.match(css, /\.bird-card:focus-visible\s*\{/);
+});

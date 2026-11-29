@@ -16364,10 +16364,45 @@ function TouchHoldButton({
   );
 }
 
+/** Read a JSON response while reporting byte download progress when Content-Length is available. */
+async function readJsonWithProgress<T>(response: Response, onProgress: (fraction: number) => void): Promise<T> {
+  const total = Number(response.headers.get("content-length") ?? 0);
+  if (!total || !response.body) {
+    const parsed = await response.json() as T;
+    onProgress(1);
+    return parsed;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  let lastReported = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      loaded += value.byteLength;
+      const fraction = clamp(loaded / total, 0, 1);
+      if (fraction - lastReported >= 0.05 || fraction >= 1) {
+        lastReported = fraction;
+        onProgress(fraction);
+      }
+    }
+  }
+  const combined = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  onProgress(1);
+  return JSON.parse(new TextDecoder().decode(combined)) as T;
+}
+
 /** One choice in a take-off menu list: name, a line about it, and a tick when chosen. */
 function MenuOption({ selected, name, note, swatch, onChoose }: { selected: boolean; name: string; note: string; swatch?: string; onChoose: () => void }) {
   return (
-    <button type="button" className={`menu-opt${selected ? " selected" : ""}${swatch ? "" : " no-swatch"}`} aria-pressed={selected} onClick={onChoose}>
+    <button type="button" role="option" className={`menu-opt${selected ? " selected" : ""}${swatch ? "" : " no-swatch"}`} aria-selected={selected} onClick={onChoose}>
       <i aria-hidden="true" style={swatch ? { background: swatch } : undefined} />
       <b>{name}</b>
       <small>{note}</small>
@@ -16379,7 +16414,7 @@ function MenuOption({ selected, name, note, swatch, onChoose }: { selected: bool
 /** One bird card in the horizontal picker: painted portrait, name and field note. */
 function BirdOption({ bird, selected, name, note, onChoose }: { bird: Bird; selected: boolean; name: string; note: string; onChoose: () => void }) {
   return (
-    <button type="button" className={`bird-card${selected ? " selected" : ""}`} aria-pressed={selected} onClick={onChoose}>
+    <button type="button" role="option" className={`bird-card${selected ? " selected" : ""}`} aria-selected={selected} onClick={onChoose}>
       <span className="bird-card-media" aria-hidden="true">
         <i className="bird-card-art" style={{ backgroundImage: `url("/title/card-${bird.id}.jpg")` }} />
         {selected && <span className="bird-card-check"><HudIcon name="check" className="opt-check" /></span>}
@@ -16421,6 +16456,13 @@ export function BirdFlight() {
   const flightActionsRef = useRef<FlightActions | null>(null);
   const setSkyHourRef = useRef<(hour: number | null) => void>(() => {});
   const resumeButtonRef = useRef<HTMLButtonElement>(null);
+  const takeOffTileRef = useRef<HTMLButtonElement>(null);
+  const birdTileRef = useRef<HTMLButtonElement>(null);
+  const siteTileRef = useRef<HTMLButtonElement>(null);
+  const skyTileRef = useRef<HTMLButtonElement>(null);
+  const menuListRefs = useRef<Record<"bird" | "site" | "sky", HTMLDivElement | null>>({ bird: null, site: null, sky: null });
+  const menuFocusIntentRef = useRef<"selected" | "first" | "last" | null>(null);
+  const beatMenuFocusedRef = useRef(false);
   // Escape has to know what is currently on screen, but the world effect never
   // re-runs. A ref kept fresh by a tiny effect bridges that gap.
   const dismissOverlayRef = useRef<() => boolean>(() => false);
@@ -16474,6 +16516,12 @@ export function BirdFlight() {
   const welcomeLiveIsDay = useSyncExternalStore(noopSubscribe, readWelcomeLiveIsDay, () => true);
   const hydrated = useSyncExternalStore(noopSubscribe, () => true, () => false);
   const [mapStatus, setMapStatus] = useState<MapStatus>("loading");
+  const [birdModelReady, setBirdModelReady] = useState(false);
+  const [mapDownloadProgress, setMapDownloadProgress] = useState(0);
+  const [mapBuildStage, setMapBuildStage] = useState<"downloading" | "osm" | "tiles" | "done">("downloading");
+  const [bootTimedOut, setBootTimedOut] = useState(false);
+  const [bootLeaving, setBootLeaving] = useState(false);
+  const [bootDismissed, setBootDismissed] = useState(false);
   const [launchSiteId, setLaunchSiteId] = useState<string | null>(null);
   const [weatherStatus, setWeatherStatus] = useState<WeatherStatus>("loading");
   const [weather, setWeather] = useState<WeatherSnapshot>(DEFAULT_WEATHER);
@@ -16580,6 +16628,22 @@ export function BirdFlight() {
     if (paused) resumeButtonRef.current?.focus();
   }, [paused]);
 
+  const focusMenuTile = useCallback((tile: "go" | "bird" | "site" | "sky") => {
+    const node = tile === "go"
+      ? takeOffTileRef.current
+      : tile === "bird"
+        ? birdTileRef.current
+        : tile === "site"
+          ? siteTileRef.current
+          : skyTileRef.current;
+    node?.focus();
+  }, []);
+
+  const closeMenuAndFocusTile = useCallback((tile: "bird" | "site" | "sky") => {
+    setMenuOpen("");
+    window.requestAnimationFrame(() => focusMenuTile(tile));
+  }, [focusMenuTile]);
+
   // Topmost-first dismissal order, so Escape always removes exactly one layer.
   useEffect(() => {
     dismissOverlayRef.current = () => {
@@ -16588,12 +16652,13 @@ export function BirdFlight() {
         return true;
       }
       if (menuOpen) {
-        setMenuOpen("");
+        const activeMenu = menuOpen;
+        closeMenuAndFocusTile(activeMenu);
         return true;
       }
       return false;
     };
-  }, [hudOpen, menuOpen]);
+  }, [closeMenuAndFocusTile, hudOpen, menuOpen]);
 
   // Keep the engine at the chosen volume, including one restored from a past visit.
   useEffect(() => {
@@ -16791,11 +16856,15 @@ void main() {`,
       try {
         const snapshot = await fetch("/dhaka-map.json", { signal: AbortSignal.timeout(20_000) });
         if (!snapshot.ok) throw new Error(`Map snapshot failed with ${snapshot.status}`);
-        return await snapshot.json() as OsmMapData;
+        return await readJsonWithProgress<OsmMapData>(snapshot, (fraction) => {
+          if (!disposed) setMapDownloadProgress((prev) => Math.max(prev, fraction));
+        });
       } catch (snapshotError) {
         const response = await fetch("/api/osm", { signal: AbortSignal.timeout(35_000) });
         if (!response.ok) throw snapshotError;
-        return await response.json() as OsmMapData;
+        return await readJsonWithProgress<OsmMapData>(response, (fraction) => {
+          if (!disposed) setMapDownloadProgress((prev) => Math.max(prev, fraction));
+        });
       }
     };
     let pendingOsmWorld: Awaited<ReturnType<typeof addOpenStreetMapWorld>> = null;
@@ -16886,10 +16955,13 @@ void main() {`,
     void fetchMapData()
       .then(async (data) => {
         if (disposed) return;
+        setMapDownloadProgress(1);
+        setMapBuildStage("osm");
         const mapBuildStartedAt = performance.now();
         const osmWorld = await addOpenStreetMapWorld(scene, data, () => disposed);
         if (!osmWorld) throw new Error("OpenStreetMap response contained no usable buildings");
         pendingOsmWorld = osmWorld;
+        if (!disposed) setMapBuildStage("tiles");
         const landmarkColliders = scene.userData.landmarkColliders as BuildingCollider[] | undefined ?? [];
         const proceduralTiles = await addProceduralDistrictTiles(
           scene,
@@ -16955,6 +17027,7 @@ void main() {`,
         renderer.domElement.dataset.mapRequestMs = (performance.now() - mapRequestStartedAt).toFixed(1);
         renderer.domElement.dataset.mapBuildMs = (performance.now() - mapBuildStartedAt).toFixed(1);
         requestShadowUpdate();
+        setMapBuildStage("done");
         setMapStatus("live");
         void proceduralTiles.buildOuterTiles(
           registerStreamedOuterTile,
@@ -17009,6 +17082,7 @@ void main() {`,
           ).catch(() => {});
         }
         requestShadowUpdate();
+        setMapBuildStage("done");
         setMapStatus("fallback");
       })
       .catch(() => {
@@ -17016,7 +17090,10 @@ void main() {`,
         pendingProceduralTiles = null;
         pendingOsmWorld?.dispose();
         pendingOsmWorld = null;
-        if (!disposed) setMapStatus("fallback");
+        if (!disposed) {
+          setMapBuildStage("done");
+          setMapStatus("fallback");
+        }
       });
 
     const crow = new THREE.Group();
@@ -17247,6 +17324,7 @@ void main() {`,
         if (flyingRef.current || titleLeavingRef.current) requestShadowUpdate();
         const waiters = birdReadyWaitersRef.current.splice(0);
         for (const notify of waiters) notify();
+        if (!disposed) setBirdModelReady(true);
         if (import.meta.env.DEV) {
           // Dev-only: lets a pose be held and inspected outside the flight loop.
           (window as BirdFlightWindow & { __crowRig?: unknown }).__crowRig = { model, mixer, flap: flapAction, glide: glideAction, rest: restAction };
@@ -17258,6 +17336,7 @@ void main() {`,
           requestedBirdIdRef.current = mountedBirdIdRef.current;
           const waiters = birdReadyWaitersRef.current.splice(0);
           for (const notify of waiters) notify();
+          if (!disposed) setBirdModelReady(true);
         }
       });
     };
@@ -18889,12 +18968,16 @@ void main() {`,
     flightActionsRef.current?.spawnAt(site.lat, site.lon, site.alt);
   }, []);
 
+  const bootVisible = !bootDismissed && !flying;
+  const bootBlocking = bootVisible && !bootLeaving;
+
   // Press-start, the way a flight-sim title screen answers. On the title any key
   // brings up the menu; on the menu Enter or Space takes off without reaching
-  // for the mouse. The focus guard leaves keys to a focused control, so Enter
-  // on a tile opens that tile instead of taking off.
+  // for the mouse, and arrow keys jump straight into the tile bar. The focus
+  // guard leaves keys to a focused control, so Enter on a tile opens that tile
+  // instead of taking off.
   useEffect(() => {
-    if (flying) return;
+    if (flying || bootBlocking) return;
     const onTitleKey = (event: KeyboardEvent) => {
       if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
       if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
@@ -18904,6 +18987,11 @@ void main() {`,
         setTitleBeat("menu");
         return;
       }
+      if (!menuOpen && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.code)) {
+        event.preventDefault();
+        focusMenuTile(event.code === "End" || event.code === "ArrowLeft" ? "sky" : "go");
+        return;
+      }
       if (event.code !== "Enter" && event.code !== "Space") return;
       if (menuOpen) return;
       event.preventDefault();
@@ -18911,7 +18999,45 @@ void main() {`,
     };
     window.addEventListener("keydown", onTitleKey);
     return () => window.removeEventListener("keydown", onTitleKey);
-  }, [flying, beginFlight, menuOpen, titleBeat]);
+  }, [flying, bootBlocking, beginFlight, focusMenuTile, menuOpen, titleBeat]);
+
+  // Move keyboard focus onto the Take off tile whenever Beat 2 opens (or returns
+  // from flight) so the bottom menu bar is immediately keyboard-navigable.
+  useEffect(() => {
+    if (flying || titleBeat !== "menu" || bootBlocking) {
+      beatMenuFocusedRef.current = false;
+      return;
+    }
+    if (beatMenuFocusedRef.current) return;
+    beatMenuFocusedRef.current = true;
+    const frame = window.requestAnimationFrame(() => {
+      takeOffTileRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [flying, titleBeat, bootBlocking]);
+
+  // Opening any setup dropdown hands focus into its listbox (selected option
+  // first, or first/last when opened with ArrowDown/ArrowUp).
+  useEffect(() => {
+    if (!menuOpen) return;
+    const targetId = menuOpen;
+    const intent = menuFocusIntentRef.current ?? "selected";
+    menuFocusIntentRef.current = null;
+    const frame = window.requestAnimationFrame(() => {
+      const listEl = menuListRefs.current[targetId];
+      if (!listEl) return;
+      const buttons = Array.from(listEl.querySelectorAll<HTMLButtonElement>("button"));
+      if (buttons.length === 0) return;
+      const target = intent === "first"
+        ? buttons[0]
+        : intent === "last"
+          ? buttons[buttons.length - 1]
+          : buttons.find((button) => button.classList.contains("selected")) ?? buttons[0];
+      target?.focus();
+      target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [menuOpen]);
 
   // I, M and ? open the place, map and readout panels; H hides everything.
   useEffect(() => {
@@ -19119,6 +19245,54 @@ void main() {`,
     };
   }, [hydrated, stageReady, openingArt, portraitPhone, openingBird]);
 
+  // Fail-open boot timer so slow or offline map fetches never hold up the welcome screen.
+  useEffect(() => {
+    if (!hydrated || bootDismissed || bootTimedOut) return;
+    const timer = window.setTimeout(() => setBootTimedOut(true), 3_600);
+    return () => window.clearTimeout(timer);
+  }, [hydrated, bootDismissed, bootTimedOut]);
+
+  const bootReady = hydrated && stageReady && ((birdModelReady && mapStatus !== "loading") || bootTimedOut);
+  const bootProgress = bootReady || bootLeaving || bootDismissed
+    ? 100
+    : !hydrated
+      ? 12
+      : Math.min(
+          98,
+          Math.round(
+            18
+            + (stageReady ? 20 : 0)
+            + (birdModelReady ? 14 : 0)
+            + mapDownloadProgress * 24
+            + (mapBuildStage === "osm" ? 6 : mapBuildStage === "tiles" ? 16 : mapBuildStage === "done" ? 24 : 0),
+          ),
+        );
+  const bootPhaseLabel = bootProgress >= 100
+    ? t.bootPhaseReady
+    : !stageReady
+      ? t.bootPhaseSky
+      : !birdModelReady
+        ? t.bootPhaseBird
+        : mapBuildStage === "downloading"
+          ? t.bootPhaseMap
+          : t.bootPhaseCity;
+
+  // Hold briefly at 100% so the player sees completion, then fade out the boot veil.
+  useEffect(() => {
+    if (!bootReady || bootDismissed) return;
+    const holdMs = prefersReducedMotion ? 0 : 240;
+    const fadeMs = prefersReducedMotion ? 0 : 480;
+    let dismissTimer: number | null = null;
+    const leaveTimer = window.setTimeout(() => {
+      setBootLeaving(true);
+      dismissTimer = window.setTimeout(() => setBootDismissed(true), fadeMs);
+    }, holdMs);
+    return () => {
+      window.clearTimeout(leaveTimer);
+      if (dismissTimer !== null) window.clearTimeout(dismissTimer);
+    };
+  }, [bootReady, bootDismissed, prefersReducedMotion]);
+
   // Warm the portrait/landscape plates, both lighting sets of bird sprites, and
   // the portrait picker cards so switching birds or sky presets never flashes blank.
   useEffect(() => {
@@ -19319,34 +19493,159 @@ void main() {`,
     </span>
   );
 
+  const menuTileOrder: ReadonlyArray<"go" | "bird" | "site" | "sky"> = ["go", "bird", "site", "sky"];
+
+  const onMenuTileKeyDown = (tileId: "go" | "bird" | "site" | "sky", event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    const index = menuTileOrder.indexOf(tileId);
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      const delta = event.key === "ArrowRight" ? 1 : -1;
+      const nextTile = menuTileOrder[(index + delta + menuTileOrder.length) % menuTileOrder.length];
+      if (menuOpen && menuOpen !== nextTile) setMenuOpen("");
+      focusMenuTile(nextTile);
+      return;
+    }
+    if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      const nextTile = event.key === "Home" ? "go" : "sky";
+      if (menuOpen && menuOpen !== nextTile) setMenuOpen("");
+      focusMenuTile(nextTile);
+      return;
+    }
+    if ((event.key === "ArrowUp" || event.key === "ArrowDown") && tileId !== "go") {
+      event.preventDefault();
+      const intent = menuOpen === tileId
+        ? (event.key === "ArrowUp" ? "last" : "first")
+        : "selected";
+      if (menuOpen === tileId) {
+        const listEl = menuListRefs.current[tileId];
+        const buttons = listEl ? Array.from(listEl.querySelectorAll<HTMLButtonElement>("button")) : [];
+        const target = intent === "last" ? buttons[buttons.length - 1] : buttons[0];
+        target?.focus();
+        target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      } else {
+        menuFocusIntentRef.current = intent;
+        setMenuOpen(tileId);
+      }
+      return;
+    }
+    if (event.key === "Escape" && menuOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      setMenuOpen("");
+    }
+  };
+
   const onMenuListKeyDown = (id: "bird" | "site" | "sky", event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (id !== "bird") return;
-    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button.bird-card"));
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenuAndFocusTile(id);
+      return;
+    }
+    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button"));
+    if (buttons.length === 0) return;
     const currentIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
-    if (currentIndex === -1 || buttons.length === 0) return;
-    event.preventDefault();
-    const delta = event.key === "ArrowRight" ? 1 : -1;
-    const nextButton = buttons[(currentIndex + delta + buttons.length) % buttons.length];
-    nextButton?.focus();
-    nextButton?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+    const focusOption = (nextIndex: number) => {
+      const nextButton = buttons[(nextIndex + buttons.length) % buttons.length];
+      nextButton?.focus();
+      nextButton?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+    };
+    if (event.key === "Home") {
+      event.preventDefault();
+      focusOption(0);
+      return;
+    }
+    if (event.key === "End") {
+      event.preventDefault();
+      focusOption(buttons.length - 1);
+      return;
+    }
+    if (id === "bird") {
+      if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+        event.preventDefault();
+        focusOption(currentIndex === -1 ? 0 : currentIndex + 1);
+      } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+        event.preventDefault();
+        focusOption(currentIndex === -1 ? buttons.length - 1 : currentIndex - 1);
+      }
+      return;
+    }
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      focusOption(currentIndex === -1 ? 0 : currentIndex + 1);
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      focusOption(currentIndex === -1 ? buttons.length - 1 : currentIndex - 1);
+      return;
+    }
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      const tileIndex = menuTileOrder.indexOf(id);
+      const delta = event.key === "ArrowRight" ? 1 : -1;
+      const nextTile = menuTileOrder[(tileIndex + delta + menuTileOrder.length) % menuTileOrder.length];
+      setMenuOpen("");
+      window.requestAnimationFrame(() => focusMenuTile(nextTile));
+      return;
+    }
+    if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      const needle = event.key.toLowerCase();
+      for (let offset = 1; offset <= buttons.length; offset++) {
+        const candidateIndex = ((currentIndex === -1 ? -1 : currentIndex) + offset) % buttons.length;
+        const labelText = buttons[candidateIndex]?.textContent?.trim().toLowerCase() ?? "";
+        if (labelText.startsWith(needle)) {
+          event.preventDefault();
+          focusOption(candidateIndex);
+          break;
+        }
+      }
+    }
   };
 
   const menuTile = (id: "bird" | "site" | "sky", label: string, value: ReactNode, sub: string, list: ReactNode) => (
-    <div className={`menu-w menu-${id}${menuOpen === id ? " open" : ""}`}>
+    <div
+      className={`menu-w menu-${id}${menuOpen === id ? " open" : ""}`}
+      onBlur={(event) => {
+        if (menuOpen === id && !event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setMenuOpen("");
+        }
+      }}
+    >
       <button
+        ref={id === "bird" ? birdTileRef : id === "site" ? siteTileRef : skyTileRef}
         type="button"
         className="menu-tile"
+        aria-haspopup="listbox"
         aria-expanded={menuOpen === id}
         aria-controls={`menu-list-${id}`}
-        onClick={() => setMenuOpen((open) => (open === id ? "" : id))}
+        onKeyDown={(event) => onMenuTileKeyDown(id, event)}
+        onClick={() => {
+          if (menuOpen === id) {
+            setMenuOpen("");
+          } else {
+            menuFocusIntentRef.current = "selected";
+            setMenuOpen(id);
+          }
+        }}
       >
         <span className="tile-k">{label}</span>
         <span className="tile-v">{value}</span>
         <span className="tile-s">{sub}</span>
         <HudIcon name="chev" className="hud-chev" />
       </button>
-      <div className="menu-list" id={`menu-list-${id}`} role="group" aria-label={label} onKeyDown={(event) => onMenuListKeyDown(id, event)}>{list}</div>
+      <div
+        ref={(node) => { menuListRefs.current[id] = node; }}
+        className="menu-list"
+        id={`menu-list-${id}`}
+        role="listbox"
+        aria-orientation={id === "bird" ? "horizontal" : "vertical"}
+        aria-label={label}
+        aria-hidden={menuOpen !== id}
+        inert={menuOpen !== id}
+        onKeyDown={(event) => onMenuListKeyDown(id, event)}
+      >{list}</div>
     </div>
   );
 
@@ -19374,7 +19673,7 @@ void main() {`,
             if (event.target === event.currentTarget && titleReturning) setTitleReturning(false);
           }}
           onClick={(event) => {
-            if (titleBeat === "title" && !(event.target as Element).closest("button, a")) setTitleBeat("menu");
+            if (!bootBlocking && titleBeat === "title" && !(event.target as Element).closest("button, a")) setTitleBeat("menu");
           }}
         >
           <div className="title-sky" data-art={titleArt} data-bird={skyBird} data-hydrated={hydrated || undefined} data-ready={stageReady || undefined} aria-hidden="true">
@@ -19437,21 +19736,48 @@ void main() {`,
             </button>
           </div>
 
-          <div className="title-hero" aria-hidden={titleBeat === "menu"}>
+          <div className="title-hero" aria-hidden={titleBeat === "menu"} inert={titleBeat === "menu"}>
             <h1 className="title-name"><span>{t.titleNameA}</span> <span>{t.titleNameB}</span></h1>
             <p>{t.titleTagline}</p>
-            <button type="button" className="title-any" onClick={() => setTitleBeat("menu")} aria-label={t.titleWake}>
-              {touchDevice ? t.titleTap : t.titlePressKey}
-            </button>
+            {/* The loader lives where the prompt will be: the rule under the title
+                fills while Dhaka builds, then hands the same spot to "press any key". */}
+            <div className="title-slot" data-booting={bootBlocking || undefined}>
+              {bootVisible && (
+                <div className={`boot-loader${bootLeaving ? " leaving" : ""}`} data-hydrated={hydrated || undefined} role="status" aria-live="polite">
+                  <div
+                    className="boot-progress-track"
+                    role="progressbar"
+                    aria-label={t.bootLoadingLabel}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={bootProgress}
+                  >
+                    <div className="boot-progress-fill" style={{ transform: `scaleX(${bootProgress / 100})` }} />
+                  </div>
+                  <div className="boot-loader-meta">
+                    <span>{bootPhaseLabel}</span>
+                    <span className="num">{localDigits(locale, bootProgress)}%</span>
+                  </div>
+                </div>
+              )}
+              <button type="button" className="title-any" onClick={() => setTitleBeat("menu")} aria-label={t.titleWake} aria-hidden={bootBlocking || undefined} inert={bootBlocking}>
+                {touchDevice ? t.titleTap : t.titlePressKey}
+              </button>
+            </div>
           </div>
 
-          <div className="title-menu" data-menu-open={menuOpen || undefined} aria-hidden={titleBeat === "title"} inert={titleBeat === "title"}>
+          <div className="title-menu" data-menu-open={menuOpen || undefined} aria-hidden={titleBeat === "title" || bootBlocking} inert={titleBeat === "title" || bootBlocking}>
             <div className="menu-title">
               <h1 className="title-name"><span>{t.titleNameA}</span> <span>{t.titleNameB}</span></h1>
               <p>{selectedSite ? fill(t.menuSummary, { bird: t[selectedBird.name], place: placeName(locale, selectedSite.label) }) : fill(t.menuSummaryAnywhere, { bird: t[selectedBird.name] })}</p>
             </div>
-            <div className="menu-bar">
-              <button type="button" className="menu-tile go" onClick={beginFlight}>
+            <div className="menu-bar" role="toolbar" aria-label={t.menuBarLabel}>
+              <button
+                ref={takeOffTileRef}
+                type="button"
+                className="menu-tile go" onClick={beginFlight}
+                onKeyDown={(event) => onMenuTileKeyDown("go", event)}
+              >
                 <span className="tile-k">{t.menuFreeFlight}</span>
                 <span className="tile-v">{t.startFlight}</span>
                 {!touchDevice && <kbd lang="en">{t.startKeyHint}</kbd>}
@@ -19473,7 +19799,7 @@ void main() {`,
                 LAUNCH_SITES.map((site) => (
                   <MenuOption key={site.id} selected={site.id === launchSiteId} name={placeName(locale, site.label)} note={placeName(otherLocale, site.label)} onChoose={() => {
                     chooseLaunchSite(site);
-                    setMenuOpen("");
+                    closeMenuAndFocusTile("site");
                   }} />
                 )),
               )}
@@ -19485,7 +19811,7 @@ void main() {`,
                 SKY_PRESETS.map((preset) => (
                   <MenuOption key={preset.id} selected={preset.id === skyPresetId} name={skyName(preset.id)} note={skyNote(preset.id)} onChoose={() => {
                     chooseSkyPreset(preset);
-                    setMenuOpen("");
+                    closeMenuAndFocusTile("sky");
                   }} />
                 )),
               )}
