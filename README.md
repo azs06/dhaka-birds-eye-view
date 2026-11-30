@@ -18,6 +18,9 @@ Cloudflare Worker.
   fragment shader, plus glowing road markings.
 - **Weather you can feel** — the live wind vector pushes the bird, gusting and
   strengthening with altitude, so a stiff breeze is a drift you correct for.
+- **Above the clouds** — the cloud layer sits between about 750 m and 1,090 m
+  and the ceiling is 1,200 m, so you can climb through it and cruise over the
+  tops. Rain stops once you are out of the layer.
 - **Landing** — fly at a landmark and the crow flares on its own, bleeding cruise
   speed down to a slow glide as the perch closes. Press `E` inside the capture
   ring to settle, or press it from up to 200 m out to commit: the bird then flies
@@ -114,7 +117,7 @@ work by hand:
 | Parameter | Meaning |
 | --- | --- |
 | `lat`, `lon` | Spawn coordinates |
-| `alt` | Spawn altitude in metres |
+| `alt` | Spawn altitude in metres, clamped to 10–1200 (the clouds sit at about 750–1,090) |
 | `yaw` | Initial heading in radians |
 | `sky` | `live`, `dawn`, `noon`, `golden`, `dusk`, or `night` |
 | `cam` | `chase`, `eye`, or `iso` |

@@ -147,11 +147,14 @@ test("keeps the finished flight experience free of starter preview code", async 
   assert.match(component, /nightGlowIntensity = 0\.78/);
   assert.match(component, /const BRAKE_SPEED = 18/);
   assert.match(component, /const DEFAULT_FLIGHT_ALTITUDE = 130/);
-  assert.match(component, /const MAX_FLIGHT_ALTITUDE = 650/);
+  // The ceiling is derived from the cloud layer so the bird can fly above it.
+  assert.match(component, /const CLOUD_BASE_ALTITUDE = 780/);
+  assert.match(component, /const MAX_FLIGHT_ALTITUDE = CLOUD_BASE_ALTITUDE \+ CLOUD_LAYER_DEPTH \+ CLOUD_PUFF_RISE \+ CLOUD_TOP_CLEARANCE/);
   assert.match(component, /const CEILING_EASE_DEPTH = 90/);
   assert.match(strings, /Inspect next landmark/);
   assert.match(component, /const MIN_CEILING_CLIMB_SPEED = 1\.8/);
-  assert.match(component, /const spawnAlt = clamp\(Number\(spawnParams\.get\("alt"\)\) \|\| DEFAULT_FLIGHT_ALTITUDE, MIN_FLIGHT_ALTITUDE, MAX_FLIGHT_ALTITUDE\)/);
+  // An explicit alt=0 is a number and clamps to the floor; only a missing or unreadable value takes the default.
+  assert.match(component, /Number\.isFinite\(spawnAltValue\)\s+\? clamp\(spawnAltValue, MIN_FLIGHT_ALTITUDE, MAX_FLIGHT_ALTITUDE\)\s+: DEFAULT_FLIGHT_ALTITUDE/);
   assert.match(component, /crow\.position\.set\(spawnWorld\.x, spawnAlt, spawnWorld\.y\)/);
   assert.match(component, /verticalSpeed = Math\.min\(22, verticalSpeed \+ 8\.5 \* flapLiftScale\)/);
   assert.match(component, /const ceilingClimbScale = THREE\.MathUtils\.smoothstep/);
