@@ -2,11 +2,13 @@ import * as THREE from "three";
 import { DHAKA_LANDMARK_FOOTPRINTS } from "../dhaka-landmark-footprints";
 import type { LandmarkKit } from "../../landmarks/kit";
 import { type BuildingCollider, LANDMARK_CLEARING_TOP, type Perch } from "../colliders";
+import { freezeStaticTransforms, sealStaticSubtree } from "../freeze-transforms";
 import { coordinatesToWorld } from "../geo";
 import { LANDMARK_PLOT_GAP } from "../green-space";
 import {
   DHAKA_LANDMARKS, type DhakaLandmark, LANDMARK_MODULE_BY_KIND, type LandmarkModuleStats,
 } from "../landmark-data";
+import { createWorldSector, fitWorldSector, registerWorldSector, type WorldSector } from "../world-sectors";
 import type { LandmarkBuildContext } from "./context";
 import { createLandmarkToolkit } from "./toolkit";
 import { buildLandmarkFootprints } from "./footprints";
@@ -153,6 +155,7 @@ export function addPersistentDhakaLandmarks(scene: THREE.Scene) {
   } = createLandmarkModuleKit({ ...toolkit, scene });
 
   const { detailGroup } = createDetailGroup({ ...toolkit, ...footprints, proceduralKinds, root });
+  const builtLandmarks: Array<{ landmark: DhakaLandmark; group: THREE.Group }> = [];
 
   for (const landmark of DHAKA_LANDMARKS) {
     const colliderStart = colliders.length;
@@ -449,6 +452,7 @@ export function addPersistentDhakaLandmarks(scene: THREE.Scene) {
     }
 
     bakeGroup(group);
+    builtLandmarks.push({ landmark, group });
     group.updateMatrixWorld(true);
     group.traverse((object) => { object.matrixAutoUpdate = false; });
     const moduleStats = landmarkModuleStats[landmark.kind];
@@ -515,7 +519,33 @@ export function addPersistentDhakaLandmarks(scene: THREE.Scene) {
 
   addElevatedRoads({ ...toolkit, root, scene });
 
+  // One culling sector per landmark: its baked signature group and its OSM
+  // footprint meshes, a compact site the renderer can skip with one test and
+  // whose matrices it need not walk. The labels stay on the root (the frame
+  // loop rescales and fades them), and so do the metro and the elevated
+  // roads: line-shaped pieces whose few baked meshes already span kilometres
+  // (the metro's guideway is one mesh, a deck one mesh per square
+  // kilometre), where a sector would only add a test, and whose trainsets
+  // move. The wrappers sit at the origin, so every world matrix is unchanged.
+  const sectors: WorldSector[] = [];
+  for (const { landmark, group } of builtLandmarks) {
+    const sector = createWorldSector(`${landmark.label} sector`);
+    root.add(sector.object);
+    sector.object.add(group);
+    for (const mesh of landmarkMeshes.get(landmark.kind) ?? []) sector.object.add(mesh);
+    sealStaticSubtree(sector.object);
+    sectors.push(sector);
+  }
+
+  // Every landmark is static (the metro froze itself, leaving only its
+  // trainsets moving). Freeze only now: the perch raycasts above read the
+  // footprint meshes' world matrices exactly as they stood before this pass.
+  freezeStaticTransforms(root);
   scene.add(root);
+  for (const sector of sectors) {
+    fitWorldSector(sector);
+    registerWorldSector(scene, sector);
+  }
   scene.userData.landmarkColliders = colliders;
   scene.userData.landmarkRoot = root;
   scene.userData.landmarkOsmIds = landmarkOsmIds;

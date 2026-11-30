@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { type Locale, placeName } from "../../i18n";
 import { clamp } from "../../lib/math";
+import { freezeStaticTransforms } from "../freeze-transforms";
 import { coordinatesToWorld } from "../geo";
 import { AREA_LANDMARKS, WATER_LANDMARKS } from "../landmark-data";
 import type { WorldLabelEntry } from "../types";
@@ -94,6 +95,9 @@ export function addPlaceLabels(city: CityContext) {
     );
     if (label) areaLabels.add(label);
   }
+  // The groups never move; their label sprites stay auto-updating, since the
+  // frame loop rescales them.
+  freezeStaticTransforms(areaLabels);
   scene.add(areaLabels);
   const waterLabels = new THREE.Group();
   waterLabels.name = "Greater Dhaka waterway labels";
@@ -111,5 +115,6 @@ export function addPlaceLabels(city: CityContext) {
     );
     if (label) waterLabels.add(label);
   }
+  freezeStaticTransforms(waterLabels);
   scene.add(waterLabels);
 }

@@ -80,16 +80,60 @@ export const LANDING_CAPTURE_DISTANCE = 4.5;
 // Tree perches are spatially hashed so the per-frame nearest-perch search only
 // touches the 3x3 cells around the bird instead of every tree in the city.
 export const TREE_PERCH_CELL_SIZE = 160;
-// Shadow refresh cadence in frames. The world is static enough that every frame
-// is pure waste, but the crow and the streaming district tiles do move, so this
-// trades a twelfth of the shadow-pass cost for a shadow that still tracks.
-export const SHADOW_REFRESH_FRAMES = 12;
-// Frame pacing: 60 fps in flight, a slow tick while paused, and a reduced rate
-// when the window is visible but another app has focus.
-export const ACTIVE_FRAME_MS = 1000 / 60;
+// Slow work in the frame loop runs on wall-clock cadences, so the game behaves
+// the same at 60, 75 or 90 fps. Each is set just under a whole number of 60 Hz
+// frames (12, 3 and 15), so a 60 Hz panel keeps the old frame cadence instead
+// of alternating it with one frame more whenever vsync timestamps jitter.
+//
+// The crow's timed shadow refresh, about 5 Hz. The world is static enough
+// that redrawing the shadow map every frame is pure waste; this only keeps a
+// low-flying bird's own shadow tracking it.
+export const SHADOW_REFRESH_MS = 195;
+// The crow's shadow is drawn only within this height of the roof or ground
+// below it, scaled with the bird (the isometric view enlarges it). The
+// citywide map has ~3.5 m texels, so a ~1.2 m bird is at best a single soft
+// texel, and higher up that speck lands tens of metres away from the bird
+// where it no longer reads as its shadow. Above the line the bird stops
+// casting altogether, which also keeps a frozen copy of it out of passes
+// other triggers make. The margin stops a bird cruising at the line from
+// toggling it back and forth.
+export const BIRD_SHADOW_MAX_HEIGHT = 60;
+export const BIRD_SHADOW_HEIGHT_MARGIN = 6;
+// Shadow passes asked for by district tiles changing detail or streaming in
+// are coalesced to at most one this often. While turning, tiles change on
+// most detail checks, and a full pass costs about as much as a whole frame;
+// a far tile missing its shadow for a few hundred milliseconds is invisible.
+export const WORLD_SHADOW_COALESCE_MS = 400;
+// The district-tile detail pass, about 5 Hz.
+export const TILE_DETAIL_MS = 195;
+// Floating world labels re-fade about 20 times a second; the place chip and
+// the nearest-landmark lookup, which change slowly, about 4 times a second.
+export const LABEL_FADE_MS = 45;
+export const PLACE_LOOKUP_MS = 245;
+// The flight sound's wind, city and harmony layers all glide to their targets
+// with time constants of 0.38 s or more, so retargeting them 10 times a second
+// is indistinguishable from every frame.
+export const FLIGHT_AUDIO_MS = 95;
+// Frame pacing off the active flight path: a slow tick while paused or behind
+// the title screen, and a reduced rate when the window is visible but another
+// app has focus. Active flight is paced to the display instead (frame-pacer.ts).
 export const UNFOCUSED_FRAME_MS = 1000 / 24;
 export const PAUSED_FRAME_MS = 1000 / 10;
 export const TITLE_FRAME_MS = 1000 / 8;
+// A frame may run this fraction of its budget early, so vsync jitter never
+// pushes a due frame onto the next vsync.
+export const FRAME_PACING_TOLERANCE = 0.25;
+// A frame that lands this close to its slot re-anchors the schedule to itself,
+// so the time-budget grid does not drift against the vsyncs it lands on.
+export const FRAME_RESYNC_MS = 1;
+// The on-screen FPS readout averages real frame intervals over this window,
+// so it changes about twice a second and stays readable.
+export const FPS_READOUT_WINDOW_MS = 500;
+// The minimap is drawn on a fixed 148 px canvas (`.map-canvas` in globals.css)
+// and scaled, so the bird marker is placed in those pixels. Its heading is
+// written in half-degree steps, far finer than the 11 px arrowhead can show.
+export const MAP_CANVAS_PX = 148;
+export const MAP_BIRD_TURN_STEP = Math.PI / 360;
 // The rain streaks use the raw wind vector; the bird uses a fraction of it so a
 // stiff Dhaka breeze is a drift you correct for, never a fight you cannot win.
 export const WIND_DRIFT_SCALE = 0.34;

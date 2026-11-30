@@ -20,6 +20,8 @@ type SettingsPanelProps = {
   toggleRadio: () => void;
   changeSoundVolume: (next: number) => void;
   toggleDrift: () => void;
+  fpsOn: boolean;
+  toggleFps: () => void;
   toggleSound: () => Promise<void>;
   togglePause: () => void;
   backToStart: () => void;
@@ -31,8 +33,8 @@ type SettingsPanelProps = {
 
 export function SettingsPanel({
   flightActionsRef, locale, t, driftOn, cameraMode, hudOpen, setHudOpen, soundOn, touchDevice, soundVolume,
-  selectedStationText, toggleRadio, changeSoundVolume, toggleDrift, toggleSound, togglePause, backToStart,
-  toggleHud, radioActive, panelHead, sheetNote,
+  selectedStationText, toggleRadio, changeSoundVolume, toggleDrift, fpsOn, toggleFps, toggleSound, togglePause,
+  backToStart, toggleHud, radioActive, panelHead, sheetNote,
 }: SettingsPanelProps) {
   return (
     <div className={`hud-w hud-more${hudOpen === "more" ? " open" : ""}`}>
@@ -112,6 +114,11 @@ export function SettingsPanel({
           />
           <span className="num">{localDigits(locale, Math.round(soundVolume * 100))}%</span>
         </label>
+        <div className="hud-rule" />
+        <button type="button" className="hud-row" role="switch" aria-checked={fpsOn} onClick={toggleFps}>
+          <span>{t.fpsLabel}</span>
+          <span className={`hud-toggle${fpsOn ? " on" : ""}`} aria-hidden="true" />
+        </button>
         <div className="hud-rule" />
         {!touchDevice && (
           <button type="button" className="hud-btn" onClick={() => setHudOpen("readout")}>

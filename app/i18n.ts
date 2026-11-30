@@ -306,11 +306,15 @@ const en = {
   keyRadio: "Radio, change station",
   keyHide: "Hide all",
   keyEsc: "Close or pause",
+  keyFps: "Frame rate",
   driftLabel: "Scenic drift",
   driftNote: "Hands-off soaring over rivers, parks and landmarks. Steer anytime.",
   touchNote: "Drag the stick to steer. Tap Flap for lift.",
   hudHidden: "Controls hidden. Press H to bring them back.",
   unitKm: "km",
+  fpsLabel: "Show frame rate",
+  // Frames per second, then the slowest frame in the same half second.
+  fpsValue: "{fps} fps · {ms} ms",
 
   // 3D labels
   metroLine: "MRT 6",
@@ -604,11 +608,14 @@ const bn: Strings = {
   keyRadio: "রেডিও, স্টেশন বদল",
   keyHide: "সব লুকাও",
   keyEsc: "বন্ধ বা থামাও",
+  keyFps: "ফ্রেম রেট",
   driftLabel: "ভেসে বেড়ানো",
   driftNote: "হাত ছেড়ে নদী, উদ্যান আর স্থাপনার ওপর দিয়ে ধীরে ভেসে চলা। যেকোনো সময় নিজে ঘোরানো যাবে।",
   touchNote: "স্টিক টেনে দিক বদলাও। ওপরে উঠতে ডানায় চাপ দাও।",
   hudHidden: "নিয়ন্ত্রণ লুকানো। ফিরিয়ে আনতে H চাপো।",
   unitKm: "কিমি",
+  fpsLabel: "ফ্রেম রেট দেখাও",
+  fpsValue: "{fps} এফপিএস · {ms} মি.সে.",
 
   metroLine: "এমআরটি ৬",
 };

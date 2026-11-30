@@ -24,6 +24,7 @@ import { TakeOffMenu } from "./ui/TakeOffMenu";
 import { TitleSky } from "./ui/TitleSky";
 import { useBootSequence } from "./ui/useBootSequence";
 import { useFlightHotkeys } from "./ui/useFlightHotkeys";
+import { useFpsReadout } from "./ui/useFpsReadout";
 import { useFlightRadio, useRadioPauseSync } from "./ui/useFlightRadio";
 import { useHudKeys, useHudIdle, useSheetHold } from "./ui/useHudChrome";
 import { useShareView } from "./ui/useShareView";
@@ -46,6 +47,8 @@ export function BirdFlight() {
   const perchLabelRef = useRef<HTMLSpanElement>(null);
   const perchRangeRef = useRef<HTMLElement>(null);
   const landmarkRangeRef = useRef<HTMLSpanElement>(null);
+  // The frame-rate chip; present only while the readout is switched on.
+  const fpsRef = useRef<HTMLSpanElement>(null);
   // On a phone the map and the settings open as sheets that hold the flight
   // still without raising the pause dialog. This records that hold.
   const sheetHoldRef = useRef(false);
@@ -218,11 +221,13 @@ export function BirdFlight() {
     }
   }, []);
 
-  useFlightHotkeys({ flyingRef, pausedRef, toggleRadio, cycleRadio, toggleDrift });
+  const { fpsOn, toggleFps } = useFpsReadout();
+
+  useFlightHotkeys({ flyingRef, pausedRef, toggleRadio, cycleRadio, toggleDrift, toggleFps });
 
   useFlightScene({
     mountRef, speedRef, altitudeRef, verticalSpeedRef, compassRef, flightModeRef, flightEffectRef,
-    mapBirdRef, perchPromptRef, perchLabelRef, perchRangeRef, landmarkRangeRef, sheetHoldRef, flyingRef,
+    mapBirdRef, perchPromptRef, perchLabelRef, perchRangeRef, landmarkRangeRef, fpsRef, sheetHoldRef, flyingRef,
     pausedRef, restingRef, driftRef, driftPickWaypointRef, hudHiddenRef, cameraModeRef, audioRef,
     focusLandmarkRef, flightActionsRef, setSkyHourRef, dismissOverlayRef, localeRef, relabelRef, birdRef,
     requestedBirdIdRef, mountedBirdIdRef, birdReadyWaitersRef, loadBirdRef, requestShadowUpdateRef,
@@ -530,14 +535,14 @@ export function BirdFlight() {
             cameraMode={cameraMode} hudOpen={hudOpen} setHudOpen={setHudOpen} soundOn={soundOn}
             touchDevice={touchDevice} soundVolume={soundVolume} selectedStationText={selectedStationText}
             toggleRadio={toggleRadio} changeSoundVolume={changeSoundVolume} toggleDrift={toggleDrift}
-            toggleSound={toggleSound} togglePause={togglePause} backToStart={backToStart}
+            fpsOn={fpsOn} toggleFps={toggleFps} toggleSound={toggleSound} togglePause={togglePause} backToStart={backToStart}
             toggleHud={toggleHud} radioActive={radioActive} panelHead={panelHead} sheetNote={sheetNote}
           />
 
           {/* Bottom left: speed and height, opening into the full readout. */}
           <ReadoutPanel
             speedRef={speedRef} altitudeRef={altitudeRef} verticalSpeedRef={verticalSpeedRef}
-            compassRef={compassRef} flightModeRef={flightModeRef} locale={locale} t={t} hudOpen={hudOpen}
+            compassRef={compassRef} flightModeRef={flightModeRef} fpsRef={fpsRef} fpsOn={fpsOn} locale={locale} t={t} hudOpen={hudOpen}
             setHudOpen={setHudOpen} touchDevice={touchDevice} toggleHud={toggleHud}
             selectedBird={selectedBird}
           />

@@ -1,8 +1,10 @@
 import * as THREE from "three";
 import { seededRandom } from "../lib/math";
+import { createMainThreadYielder } from "../lib/scheduling";
 import { clipSegmentOutsideAirport } from "./airfields";
+import { freezeStaticTransforms } from "./freeze-transforms";
 import { coordinatesToWorld, FLIGHT_EXTENT } from "./geo";
-import { mergeIntoMeshBatches } from "./mesh-batches";
+import { MeshBatchCells, mergeIntoMeshBatches } from "./mesh-batches";
 import { groundRunsOfRoad } from "./transit-corridors";
 import type { MapPoint, OsmMapData } from "./types";
 
@@ -98,7 +100,7 @@ export function proceduralFallbackRoads(): OsmMapData["roads"] {
 }
 
 export async function addRoadNetworkMeshes(
-  parent: THREE.Object3D,
+  parent: THREE.Object3D | MeshBatchCells,
   roads: OsmMapData["roads"],
   name: string,
   isCancelled: () => boolean,
@@ -111,6 +113,9 @@ export async function addRoadNetworkMeshes(
   const surfaces: THREE.BufferGeometry[][] = [[], [], []];
   const centerLines: THREE.BufferGeometry[] = [];
   const edgeLines: THREE.BufferGeometry[] = [];
+  // Tens of thousands of strips: give the frame loop the thread back between
+  // roads instead of building them all in one long task.
+  const yieldIfNeeded = createMainThreadYielder();
 
   // Roads are only ever seen from above, so each strip is its top face alone:
   // two triangles where a box would spend twelve on sides and an underside
@@ -180,6 +185,7 @@ export async function addRoadNetworkMeshes(
         }
       }
     }
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
 
   // Strictly ordered polygonOffset keeps shoulders, road classes, and markings
@@ -258,4 +264,6 @@ export async function addRoadNetworkMeshes(
     `${name} edge lines`,
     isCancelled,
   );
+  // Every caller builds the network into a static world group at the origin.
+  freezeStaticTransforms(parent instanceof MeshBatchCells ? parent.parent : parent);
 }

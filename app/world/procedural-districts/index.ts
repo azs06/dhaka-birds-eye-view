@@ -1,9 +1,11 @@
 import * as THREE from "three";
 import type { BuildingCollider } from "../colliders";
 import type { OsmMapData } from "../types";
+import { unregisterWorldSector } from "../world-sectors";
 import { type ProceduralDistrictTile, proceduralTileDetailAt, setProceduralTileDetail, updateTileLeafCards } from "./tile-detail";
 import { buildDistrictTile } from "./build-tile";
 import { createDistrictContext } from "./context";
+import { createTileSlicePacer } from "./slice-pacer";
 
 export {
   type ProceduralDistrictTile,
@@ -38,35 +40,43 @@ export async function addProceduralDistrictTiles(
     getAnchor: () => THREE.Vector3,
     shouldHold: () => boolean,
   ) => {
-    let sliceDeadline = performance.now() + 3.5;
+    // Outer tiles share the main thread with the frame loop; the pacer sizes
+    // each frame's share from how the frames are really arriving.
+    const pacer = createTileSlicePacer();
     let lastSortX = initialPosition.x;
     let lastSortZ = initialPosition.z;
     const yieldNextFrame = async () => {
       do {
-        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+        const timestamp = await new Promise<number>((resolve) => window.requestAnimationFrame(resolve));
         if (outerDisposed || isCancelled()) throw new DOMException("Map build cancelled", "AbortError");
+        pacer.startFrame(timestamp);
       } while (shouldHold());
-      sliceDeadline = performance.now() + 3.5;
     };
     if (shouldHold()) await yieldNextFrame();
     for (let idx = 0; idx < outerTileCoordinates.length; idx++) {
       if (outerDisposed || isCancelled()) return;
+      while (!pacer.canStart()) await yieldNextFrame();
+      const workStart = performance.now();
       const anchor = getAnchor();
       if (Math.hypot(anchor.x - lastSortX, anchor.z - lastSortZ) > 600) {
         lastSortX = anchor.x;
         lastSortZ = anchor.z;
-        const remaining = outerTileCoordinates.slice(idx).sort((a, b) => (
-          Math.hypot(a.tileX * tileSize - lastSortX, a.tileZ * tileSize - lastSortZ) -
-          Math.hypot(b.tileX * tileSize - lastSortX, b.tileZ * tileSize - lastSortZ)
-        ));
-        outerTileCoordinates.splice(idx, remaining.length, ...remaining);
+        // Each tile's distance is worked out once rather than twice per
+        // comparison; the sort is stable, so the order is the same.
+        const remaining = outerTileCoordinates.slice(idx).map((coord) => ({
+          coord,
+          distance: Math.hypot(coord.tileX * tileSize - lastSortX, coord.tileZ * tileSize - lastSortZ),
+        }));
+        remaining.sort((a, b) => a.distance - b.distance);
+        outerTileCoordinates.splice(idx, remaining.length, ...remaining.map((entry) => entry.coord));
       }
       const { tileX, tileZ } = outerTileCoordinates[idx];
       const tile = buildOneTile(tileX, tileZ);
       if (tile) onTileBuilt(tile);
-      if (performance.now() >= sliceDeadline || shouldHold()) {
-        await yieldNextFrame();
-      }
+      // Registering the tile (colliders, detail) runs in the same slice, so
+      // it is charged with the build.
+      pacer.spend(performance.now() - workStart, tile !== null);
+      if (shouldHold()) await yieldNextFrame();
     }
   };
 
@@ -82,7 +92,8 @@ export async function addProceduralDistrictTiles(
   const dispose = () => {
     outerDisposed = true;
     for (const tile of tiles) {
-      scene.remove(tile.group);
+      scene.remove(tile.sector.object);
+      unregisterWorldSector(scene, tile.sector);
       // Each tile's tree meshes own a small root-attribute geometry.
       for (const child of tile.group.children) {
         if (!(child instanceof THREE.InstancedMesh) || !child.geometry.getAttribute("bevTreeRoot")) continue;

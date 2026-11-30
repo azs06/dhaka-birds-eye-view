@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { METRO_GIRDER_HALF_WIDTH, METRO_PIER_CAP_WIDTH, metroGirderSampleCount } from "../metro-corridor";
 import { coordinatesToWorld } from "../geo";
 import { MRT_LINE_6_STATIONS } from "../landmark-data";
+import { freezeStaticTransforms, markMovingTransform } from "../freeze-transforms";
 import type { MapPoint } from "../types";
 import type { LandmarkToolkit } from "./toolkit";
 import type { LandmarkSetup } from "./context";
@@ -213,8 +214,10 @@ export function addMetroLine(ctx: LandmarkToolkit & Pick<LandmarkSetup, "root" |
         }
       }
       bakeGroup(train);
-      train.traverse((object) => { object.frustumCulled = false; });
-      return train;
+      // The trainset group is moved every frame (metroRailUpdate); its baked
+      // car meshes ride along with it, and their bounds, local to the train,
+      // stay valid for frustum culling wherever it runs.
+      return markMovingTransform(train);
     };
 
     // Ping-pong stop sequence over the projected station parameters: run up the line
@@ -281,6 +284,9 @@ export function addMetroLine(ctx: LandmarkToolkit & Pick<LandmarkSetup, "root" |
         train.lookAt(trainTarget);
       }
     };
+    // Guideway, stations and labels never move: only the trainsets do. Freezing
+    // here also covers the line rebuilt from OSM track after the root froze.
+    freezeStaticTransforms(metroRoot);
     root.add(metroRoot);
     return metroRoot;
   };

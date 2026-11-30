@@ -45,14 +45,36 @@ export function useHudIdle(flying: boolean) {
   const [hudIdle, setHudIdle] = useState(false);
 
   // The chrome steps back while you fly: after four seconds without input the
-  // closed controls fade, and any movement brings them back.
+  // closed controls fade, and any movement brings them back. Input arrives
+  // at pointer and key-repeat rates, so it only stamps the time; one timer
+  // re-arms itself for whatever is left of the four seconds, and React hears
+  // about it only when the idle state actually flips.
   useEffect(() => {
     if (!flying) return;
-    let timer = window.setTimeout(() => setHudIdle(true), 4_000);
+    const idleAfterMs = 4_000;
+    let lastInputAt = performance.now();
+    // Unknown at the start (a previous flight may have left it idle), so the
+    // first input always clears it.
+    let idle = true;
+    let timer = 0;
+    const check = () => {
+      const quietMs = performance.now() - lastInputAt;
+      if (quietMs >= idleAfterMs) {
+        timer = 0;
+        idle = true;
+        setHudIdle(true);
+      } else {
+        timer = window.setTimeout(check, idleAfterMs - quietMs);
+      }
+    };
+    timer = window.setTimeout(check, idleAfterMs);
     const wake = () => {
-      setHudIdle(false);
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => setHudIdle(true), 4_000);
+      lastInputAt = performance.now();
+      if (idle) {
+        idle = false;
+        setHudIdle(false);
+      }
+      if (timer === 0) timer = window.setTimeout(check, idleAfterMs);
     };
     const events = ["pointermove", "pointerdown", "keydown"] as const;
     for (const name of events) window.addEventListener(name, wake, { passive: true });

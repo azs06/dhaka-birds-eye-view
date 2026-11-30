@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { sealStaticSubtree } from "../freeze-transforms";
 import { DHAKA_OPEN_GROUNDS, DHAKA_PARKS } from "../green-space";
 import type { CityContext } from "./context";
 
@@ -78,5 +79,6 @@ export function addParks(city: CityContext) {
     pathMesh.matrixAutoUpdate = false;
     parksGroup.add(pathMesh);
   }
+  sealStaticSubtree(parksGroup);
   scene.add(parksGroup);
 }

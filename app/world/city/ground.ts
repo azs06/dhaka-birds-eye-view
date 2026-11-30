@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { smoothRange } from "../../lib/math";
+import { freezeStaticTransforms } from "../freeze-transforms";
 import { coordinatesToWorld } from "../geo";
 import { AREA_LANDMARKS } from "../landmark-data";
 import { dhakaUrbanFabric } from "../urban-fabric";
@@ -120,5 +121,6 @@ export function addGround(city: CityContext) {
   );
   ground.rotation.x = -Math.PI / 2;
   ground.receiveShadow = true;
+  freezeStaticTransforms(ground);
   scene.add(ground);
 }

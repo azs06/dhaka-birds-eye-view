@@ -4,6 +4,7 @@ import type { BuildingCollider } from "../colliders";
 import { spotHash, withTreeRoots } from "../foliage";
 import { FLIGHT_EXTENT } from "../geo";
 import { DHAKA_PARKS, dhakaGreenWeight, inDhakaOpenGround, inDhakaPark } from "../green-space";
+import { sealStaticSubtree } from "../freeze-transforms";
 import { buildSpeciesTree, type SpeciesTreeSink, type TreeSpecies, type TreeWoodPart } from "../trees";
 import {
   dhakaUrbanFabric,
@@ -14,6 +15,7 @@ import {
   TIN_ROOF_SHADES,
   WATER_TANK_SHADES,
 } from "../urban-fabric";
+import { createWorldSector, fitWorldSector } from "../world-sectors";
 import type { ProceduralDistrictTile, TileLeafCards } from "./tile-detail";
 import type { DistrictContext } from "./context";
 
@@ -32,13 +34,16 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
   const centerX = tileX * tileSize;
   const centerZ = tileZ * tileSize;
   if (Math.abs(centerX) > FLIGHT_EXTENT.x + tileSize / 2 || Math.abs(centerZ) > FLIGHT_EXTENT.z + tileSize / 2) return null;
-  const trunkTransforms: THREE.Matrix4[] = [];
-  const foliageTransforms: THREE.Matrix4[] = [];
-  const foliageColors: THREE.Color[] = [];
+  // Tree instances are written straight into flat arrays (16 matrix and 3
+  // colour numbers each), like the buildings below, rather than a cloned
+  // Matrix4 and Color per instance that are copied out and dropped.
+  const trunkMatrices: number[] = [];
+  const foliageMatrices: number[] = [];
+  const foliageColors: number[] = [];
   // Per instance: the tree's root x, ground y, z and full height, so the
   // shader bends trunk and crown lumps of one tree together.
   const trunkRoots: number[] = [];
-  const trunkColors: THREE.Color[] = [];
+  const trunkColors: number[] = [];
   const foliageRoots: number[] = [];
   // Per instance: ground-plane direction toward the nearest street or
   // path light, its strength, and a spare slot (see FoliageWindOptions).
@@ -71,58 +76,64 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
 
   // Oriented footprints (x, z, cos, sin, halfWidth, halfDepth) bucketed on a
   // small grid so overlap and tree-clearance tests stay O(1) per lot.
+  // The grid is a flat array of cell buckets, and each test below walks its
+  // cell range inline: these run for every lot and tree, and a visitor
+  // closure plus a Map lookup per cell was a large share of a tile's build.
   const footprints: number[] = [];
-  const footprintGrid = new Map<number, number[]>();
-  const footprintCells = (minX: number, maxX: number, minZ: number, maxZ: number, visit: (bucket: number[] | undefined, key: number) => boolean | void) => {
-    const startX = Math.max(0, Math.floor((minX - tileMinX) / FOOTPRINT_CELL));
-    const endX = Math.min(FOOTPRINT_COLUMNS - 1, Math.floor((maxX - tileMinX) / FOOTPRINT_CELL));
-    const startZ = Math.max(0, Math.floor((minZ - tileMinZ) / FOOTPRINT_CELL));
-    const endZ = Math.min(FOOTPRINT_COLUMNS - 1, Math.floor((maxZ - tileMinZ) / FOOTPRINT_CELL));
-    for (let cellX = startX; cellX <= endX; cellX++) {
+  const footprintGrid: Array<number[] | undefined> = new Array(FOOTPRINT_COLUMNS * FOOTPRINT_COLUMNS);
+  const cellX0 = (x: number) => Math.max(0, Math.floor((x - tileMinX) / FOOTPRINT_CELL));
+  const cellX1 = (x: number) => Math.min(FOOTPRINT_COLUMNS - 1, Math.floor((x - tileMinX) / FOOTPRINT_CELL));
+  const cellZ0 = (z: number) => Math.max(0, Math.floor((z - tileMinZ) / FOOTPRINT_CELL));
+  const cellZ1 = (z: number) => Math.min(FOOTPRINT_COLUMNS - 1, Math.floor((z - tileMinZ) / FOOTPRINT_CELL));
+  const footprintOverlaps = (x: number, z: number, cos: number, sin: number, halfWidth: number, halfDepth: number, reachX: number, reachZ: number, gap: number) => {
+    const endX = cellX1(x + reachX + gap);
+    const startZ = cellZ0(z - reachZ - gap);
+    const endZ = cellZ1(z + reachZ + gap);
+    for (let cellX = cellX0(x - reachX - gap); cellX <= endX; cellX++) {
       for (let cellZ = startZ; cellZ <= endZ; cellZ++) {
-        const key = cellX * FOOTPRINT_COLUMNS + cellZ;
-        if (visit(footprintGrid.get(key), key)) return true;
+        const bucket = footprintGrid[cellX * FOOTPRINT_COLUMNS + cellZ];
+        if (!bucket) continue;
+        for (const index of bucket) {
+          if (orientedRectsOverlap(
+            x, z, cos, sin, halfWidth, halfDepth,
+            footprints[index], footprints[index + 1], footprints[index + 2], footprints[index + 3], footprints[index + 4], footprints[index + 5],
+            gap,
+          )) return true;
+        }
       }
     }
     return false;
   };
-  const footprintOverlaps = (x: number, z: number, cos: number, sin: number, halfWidth: number, halfDepth: number, reachX: number, reachZ: number, gap: number) => (
-    footprintCells(x - reachX - gap, x + reachX + gap, z - reachZ - gap, z + reachZ + gap, (bucket) => {
-      if (!bucket) return false;
-      for (const index of bucket) {
-        if (orientedRectsOverlap(
-          x, z, cos, sin, halfWidth, halfDepth,
-          footprints[index], footprints[index + 1], footprints[index + 2], footprints[index + 3], footprints[index + 4], footprints[index + 5],
-          gap,
-        )) return true;
+  const nearFootprint = (x: number, z: number, margin: number) => {
+    const endX = cellX1(x + margin + 18);
+    const startZ = cellZ0(z - margin - 18);
+    const endZ = cellZ1(z + margin + 18);
+    for (let cellX = cellX0(x - margin - 18); cellX <= endX; cellX++) {
+      for (let cellZ = startZ; cellZ <= endZ; cellZ++) {
+        const bucket = footprintGrid[cellX * FOOTPRINT_COLUMNS + cellZ];
+        if (!bucket) continue;
+        for (const index of bucket) {
+          const dx = x - footprints[index];
+          const dz = z - footprints[index + 1];
+          const cos = footprints[index + 2];
+          const sin = footprints[index + 3];
+          const halfWidth = footprints[index + 4];
+          const halfDepth = footprints[index + 5];
+          if (
+            Math.abs(dx * cos - dz * sin) < halfWidth + margin
+            && Math.abs(dx * sin + dz * cos) < halfDepth + margin
+          ) return true;
+          // Nor inside the building's (axis-aligned) collider, where a perch
+          // beside a turned building could not be reached.
+          if (
+            Math.abs(dx) < Math.abs(cos) * halfWidth + Math.abs(sin) * halfDepth
+            && Math.abs(dz) < Math.abs(sin) * halfWidth + Math.abs(cos) * halfDepth
+          ) return true;
+        }
       }
-      return false;
-    })
-  );
-  const nearFootprint = (x: number, z: number, margin: number) => (
-    footprintCells(x - margin - 18, x + margin + 18, z - margin - 18, z + margin + 18, (bucket) => {
-      if (!bucket) return false;
-      for (const index of bucket) {
-        const dx = x - footprints[index];
-        const dz = z - footprints[index + 1];
-        const cos = footprints[index + 2];
-        const sin = footprints[index + 3];
-        const halfWidth = footprints[index + 4];
-        const halfDepth = footprints[index + 5];
-        if (
-          Math.abs(dx * cos - dz * sin) < halfWidth + margin
-          && Math.abs(dx * sin + dz * cos) < halfDepth + margin
-        ) return true;
-        // Nor inside the building's (axis-aligned) collider, where a perch
-        // beside a turned building could not be reached.
-        if (
-          Math.abs(dx) < Math.abs(cos) * halfWidth + Math.abs(sin) * halfDepth
-          && Math.abs(dz) < Math.abs(sin) * halfWidth + Math.abs(cos) * halfDepth
-        ) return true;
-      }
-      return false;
-    })
-  );
+    }
+    return false;
+  };
 
   // One plot: clearance tests in rising cost order, then the box, its
   // collider (the axis-aligned bounds of the turned footprint, so a bird
@@ -164,10 +175,17 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
     if (top < 6) return false;
     const footprintIndex = footprints.length;
     footprints.push(x, z, cos, sin, halfWidth, halfDepth);
-    footprintCells(x - reachX, x + reachX, z - reachZ, z + reachZ, (bucket, key) => {
-      if (bucket) bucket.push(footprintIndex);
-      else footprintGrid.set(key, [footprintIndex]);
-    });
+    const endX = cellX1(x + reachX);
+    const startZ = cellZ0(z - reachZ);
+    const endZ = cellZ1(z + reachZ);
+    for (let cellX = cellX0(x - reachX); cellX <= endX; cellX++) {
+      for (let cellZ = startZ; cellZ <= endZ; cellZ++) {
+        const key = cellX * FOOTPRINT_COLUMNS + cellZ;
+        const bucket = footprintGrid[key];
+        if (bucket) bucket.push(footprintIndex);
+        else footprintGrid[key] = [footprintIndex];
+      }
+    }
     if (shaft && top > shaft.podium + 14) {
       // Podium over the whole plot, in a darker tone of the tower's cladding.
       buildingMatrices.push(
@@ -342,7 +360,40 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
 
   // Structured Dhaka urban greenery: park groves, lakeside embankments,
   // tree-lined avenues, courtyard pockets, and rooftop chhad-bagan gardens.
-  const treeSpots: Array<{ x: number; z: number; minSep: number }> = [];
+  // Placed trees (x, z, minSep), bucketed on a coarse grid. A new tree is
+  // refused within max(its minSep, a neighbour's) × 0.85 of any neighbour,
+  // so a query reaches as far as the widest minSep placed so far: the same
+  // answer as scanning every tree in the tile, without the O(n²) scan.
+  const TREE_SPOT_CELL = 16;
+  const treeSpots: number[] = [];
+  const treeSpotGrid = new Map<number, number[]>();
+  const treeSpotKey = (cellX: number, cellZ: number) => (cellX + 0x100000) * 0x200000 + (cellZ + 0x100000);
+  let widestTreeSep = 0;
+  const treeSpotTaken = (x: number, z: number, minSep: number) => {
+    const reach = Math.max(minSep, widestTreeSep) * 0.85;
+    const endX = Math.floor((x + reach) / TREE_SPOT_CELL);
+    const startZ = Math.floor((z - reach) / TREE_SPOT_CELL);
+    const endZ = Math.floor((z + reach) / TREE_SPOT_CELL);
+    for (let cellX = Math.floor((x - reach) / TREE_SPOT_CELL); cellX <= endX; cellX++) {
+      for (let cellZ = startZ; cellZ <= endZ; cellZ++) {
+        const bucket = treeSpotGrid.get(treeSpotKey(cellX, cellZ));
+        if (!bucket) continue;
+        for (const index of bucket) {
+          const sep = Math.max(minSep, treeSpots[index + 2]) * 0.85;
+          if ((x - treeSpots[index]) ** 2 + (z - treeSpots[index + 1]) ** 2 < sep * sep) return true;
+        }
+      }
+    }
+    return false;
+  };
+  const addTreeSpot = (x: number, z: number, minSep: number) => {
+    const key = treeSpotKey(Math.floor(x / TREE_SPOT_CELL), Math.floor(z / TREE_SPOT_CELL));
+    const bucket = treeSpotGrid.get(key);
+    if (bucket) bucket.push(treeSpots.length);
+    else treeSpotGrid.set(key, [treeSpots.length]);
+    treeSpots.push(x, z, minSep);
+    widestTreeSep = Math.max(widestTreeSep, minSep);
+  };
   // "wood" is a park tree for woodland rows: one broad crown standing
   // close enough to its neighbours to close the canopy, at half the
   // triangles of a two-blob park tree.
@@ -373,30 +424,44 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
     return roll < 0.22 ? "palm" : roll < 0.4 ? "banana" : roll < 0.46 ? "debdaru" : "broadleaf";
   };
   // Per-tree colours and root, read by the shared sink below.
-  let treeRoot: number[] = [];
-  let treeLamp: number[] = [0, 0, 0, 0];
+  let rootX = 0;
+  let rootY = 0;
+  let rootZ = 0;
+  let lampX = 0;
+  let lampZ = 0;
+  let lampStrength = 0;
   let treeShade = foliagePalette[0];
   let treeFrond = palmFrondPalette[0];
   let treeDebdaru = debdaruPalette[0];
   const woodColors: Record<Exclude<TreeWoodPart, "palmFrond">, THREE.Color> = {
     bark: barkColor, palmTrunk: palmTrunkColor, bananaStem: bananaStemColor, bananaLeaf: bananaLeafColor,
   };
+  const pushMatrix = (target: number[], source: THREE.Matrix4) => {
+    const e = source.elements;
+    target.push(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]);
+  };
+  const pushColor = (target: number[], color: THREE.Color) => {
+    target.push(color.r, color.g, color.b);
+  };
+  const leafShade = new THREE.Color();
   const tileSink: SpeciesTreeSink = {
     wood(p, q, sc, part) {
-      trunkTransforms.push(matrix.compose(p, q, sc).clone());
-      trunkColors.push(part === "palmFrond" ? treeFrond : woodColors[part]);
-      trunkRoots.push(...treeRoot);
-      trunkLamps.push(...treeLamp);
+      pushMatrix(trunkMatrices, matrix.compose(p, q, sc));
+      pushColor(trunkColors, part === "palmFrond" ? treeFrond : woodColors[part]);
+      // The height is patched in once the tree is built (see placeTree).
+      trunkRoots.push(rootX, rootY, rootZ, 10);
+      trunkLamps.push(lampX, lampZ, lampStrength, 0);
     },
     leaf(p, q, sc, part) {
-      foliageTransforms.push(matrix.compose(p, q, sc).clone());
-      foliageColors.push(part === "palmHeart"
-        ? treeFrond.clone().offsetHSL(0, 0, -0.06)
-        : (part === "debdaru" ? treeDebdaru : treeShade).clone().offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.07, (vegRandom() - 0.5) * 0.05));
-      foliageRoots.push(...treeRoot);
-      foliageLamps.push(...treeLamp);
+      pushMatrix(foliageMatrices, matrix.compose(p, q, sc));
+      pushColor(foliageColors, part === "palmHeart"
+        ? leafShade.copy(treeFrond).offsetHSL(0, 0, -0.06)
+        : leafShade.copy(part === "debdaru" ? treeDebdaru : treeShade).offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.07, (vegRandom() - 0.5) * 0.05));
+      foliageRoots.push(rootX, rootY, rootZ, 10);
+      foliageLamps.push(lampX, lampZ, lampStrength, 0);
     },
   };
+  const bushEuler = new THREE.Euler();
   const NO_LAMP: [number, number, number] = [0, 0, 0];
 
   /** `lamp`: ground-plane direction toward the nearest light, and its strength. */
@@ -419,17 +484,18 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
     const minSep = tier === "wood"
       ? canopyRadius * 0.95
       : tier === "park" || tier === "lakeside" ? canopyRadius * 1.05 : canopyRadius * 1.45;
-    if (treeSpots.some((spot) => {
-      const sep = Math.max(minSep, spot.minSep) * 0.85;
-      return (x - spot.x) ** 2 + (z - spot.z) ** 2 < sep * sep;
-    })) return false;
+    if (treeSpotTaken(x, z, minSep)) return false;
     if (treeBlockedByMap(x, z, canopyRadius)) return false;
     if (nearFootprint(x, z, Math.max(1.4, canopyRadius * 0.42))) return false;
-    treeSpots.push({ x, z, minSep });
+    addTreeSpot(x, z, minSep);
     const ground = 0.92;
     // Roots are pushed before the tree's height is known, then patched.
-    treeRoot = [x, ground, z, 10];
-    treeLamp = [lamp[0], lamp[1], lamp[2], 0];
+    rootX = x;
+    rootY = ground;
+    rootZ = z;
+    lampX = lamp[0];
+    lampZ = lamp[1];
+    lampStrength = lamp[2];
     treeShade = pickCanopyShade(tier);
     treeFrond = palmFrondPalette[Math.floor(vegRandom() * palmFrondPalette.length)];
     treeDebdaru = debdaruPalette[Math.floor(vegRandom() * debdaruPalette.length)];
@@ -525,13 +591,13 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
       if (Math.round(px / tileSize) !== tileX || Math.round(pz / tileSize) !== tileZ) continue;
       const radius = 1.0 + pRng() * 1.4;
       if (treeBlockedByMap(px, pz, radius)) continue;
-      quaternion.setFromEuler(new THREE.Euler((pRng() - 0.5) * 0.32, pRng() * Math.PI * 2, (pRng() - 0.5) * 0.32));
+      quaternion.setFromEuler(bushEuler.set((pRng() - 0.5) * 0.32, pRng() * Math.PI * 2, (pRng() - 0.5) * 0.32));
       position.set(px, 0.92 + radius * 0.5, pz);
       scale.set(radius, radius * (0.65 + pRng() * 0.32), radius);
-      foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
+      pushMatrix(foliageMatrices, matrix.compose(position, quaternion, scale));
       foliageRoots.push(px, 0.92, pz, radius * 1.6);
       foliageLamps.push(0, 0, 0, 0);
-      foliageColors.push(bushPalette[Math.floor(pRng() * bushPalette.length)].clone().offsetHSL(0, (pRng() - 0.5) * 0.05, (pRng() - 0.5) * 0.04));
+      pushColor(foliageColors, leafShade.copy(bushPalette[Math.floor(pRng() * bushPalette.length)]).offsetHSL(0, (pRng() - 0.5) * 0.05, (pRng() - 0.5) * 0.04));
     }
   }
 
@@ -664,16 +730,16 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
       const wz = roof.z + localX * sinH + localZ * cosH;
       const r = 0.85 + vegRandom() * 0.75;
       const h = r * (0.58 + vegRandom() * 0.28);
-      quaternion.setFromEuler(new THREE.Euler((vegRandom() - 0.5) * 0.32, vegRandom() * Math.PI * 2, (vegRandom() - 0.5) * 0.32));
+      quaternion.setFromEuler(bushEuler.set((vegRandom() - 0.5) * 0.32, vegRandom() * Math.PI * 2, (vegRandom() - 0.5) * 0.32));
       position.set(wx, roof.topY + h * 0.5, wz);
       scale.set(r, h, r);
-      foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
+      pushMatrix(foliageMatrices, matrix.compose(position, quaternion, scale));
       foliageRoots.push(wx, roof.topY, wz, h * 1.6);
       foliageLamps.push(0, 0, 0, 0);
       const plantShade = vegRandom() < 0.06
         ? bougainvilleaColor
         : rooftopGardenPalette[Math.floor(vegRandom() * rooftopGardenPalette.length)];
-      foliageColors.push(plantShade.clone().offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.06, (vegRandom() - 0.5) * 0.05));
+      pushColor(foliageColors, leafShade.copy(plantShade).offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.06, (vegRandom() - 0.5) * 0.05));
     }
   }
 
@@ -701,19 +767,18 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
     bevTreeRoot: new THREE.InstancedBufferAttribute(new Float32Array(roots), 4),
     bevLamp: new THREE.InstancedBufferAttribute(new Float32Array(lamps), 4),
   });
-  if (trunkTransforms.length > 0) {
-    const trunks = new THREE.InstancedMesh(withTreeRoots(trunkGeometry, instanceData(trunkRoots, trunkLamps)), trunkMaterial, trunkTransforms.length);
-    trunkTransforms.forEach((transform, index) => {
-      trunks.setMatrixAt(index, transform);
-      trunks.setColorAt(index, trunkColors[index]);
-    });
+  const trunkCount = trunkMatrices.length / 16;
+  if (trunkCount > 0) {
+    const trunks = new THREE.InstancedMesh(withTreeRoots(trunkGeometry, instanceData(trunkRoots, trunkLamps)), trunkMaterial, trunkCount);
+    trunks.instanceMatrix.array.set(trunkMatrices);
+    trunks.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(trunkColors), 3);
     trunks.instanceMatrix.needsUpdate = true;
-    if (trunks.instanceColor) trunks.instanceColor.needsUpdate = true;
     // Palm fronds and banana leaves live here, so this casts shadows now.
     trunks.castShadow = true;
     group.add(trunks);
   }
-  if (foliageTransforms.length > 0) {
+  const foliageCount = foliageMatrices.length / 16;
+  if (foliageCount > 0) {
     // Canopies and bushes share one instanced mesh; per-instance colors give
     // the palette variety without extra materials or draw calls.
     // Two views of the same instances: plain crowns, and leaf-card crowns
@@ -723,16 +788,13 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
     const cardGeometry = foliageCardGeometry ? withTreeRoots(foliageCardGeometry, foliageData) : null;
     // Size culling for the larger card crowns either way.
     if (cardGeometry?.boundingSphere) plainGeometry.boundingSphere = cardGeometry.boundingSphere.clone();
-    const foliage = new THREE.InstancedMesh(plainGeometry, foliageMaterial, foliageTransforms.length);
+    const foliage = new THREE.InstancedMesh(plainGeometry, foliageMaterial, foliageCount);
     foliage.userData.leafCards = cardGeometry && foliageCardMaterial
       ? { plain: plainGeometry, cards: cardGeometry, plainMaterial: foliageMaterial, cardMaterial: foliageCardMaterial, on: false } satisfies TileLeafCards
       : null;
-    foliageTransforms.forEach((transform, index) => {
-      foliage.setMatrixAt(index, transform);
-      foliage.setColorAt(index, foliageColors[index]);
-    });
+    foliage.instanceMatrix.array.set(foliageMatrices);
+    foliage.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(foliageColors), 3);
     foliage.instanceMatrix.needsUpdate = true;
-    if (foliage.instanceColor) foliage.instanceColor.needsUpdate = true;
     foliage.castShadow = true;
     group.add(foliage);
   }
@@ -742,10 +804,17 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
   // Keep all tiles detached until the caller swaps the collision grid and
   // reveals the finished district layer.
   group.visible = false;
-  group.updateMatrixWorld(true);
-  group.matrixAutoUpdate = false;
-  for (const child of group.children) child.matrixAutoUpdate = false;
-  const tile: ProceduralDistrictTile = { group, centerX, centerZ, colliders: tileColliders, buildings, detail: 0 };
+  // The tile is one culling sector: setProceduralTileDetail attaches and
+  // registers its wrapper while the tile is shown. Nothing in a tile ever
+  // moves (detail and leaf cards swap visibility, counts and geometry, never
+  // a transform), so its matrices are derived here once, at the origin under
+  // an identity wrapper, and stay valid however often it is re-attached.
+  const sector = createWorldSector(`${group.name} sector`);
+  sector.object.add(group);
+  sealStaticSubtree(sector.object);
+  // Bounded with every instance live (the far ring draws fewer).
+  fitWorldSector(sector);
+  const tile: ProceduralDistrictTile = { group, sector, centerX, centerZ, colliders: tileColliders, buildings, detail: 0 };
   tiles.push(tile);
   return tile;
 }

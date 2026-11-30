@@ -65,6 +65,13 @@ void main() {`,
 }
 
 export function addFlightLights(scene: THREE.Scene, lowPowerDevice: boolean) {
+  // The scene root never moves. Left auto-updating, it recomposes its matrix
+  // every frame and that forces a world-matrix multiply on every one of the
+  // city's thousands of objects, frozen or not. With it frozen, only objects
+  // that still auto-update (the bird, clouds, trains, labels, lights, sky)
+  // re-derive themselves and their own children.
+  scene.updateMatrix();
+  scene.matrixAutoUpdate = false;
   const hemisphere = new THREE.HemisphereLight(0xf1efe9, 0x7a7064, 1.8);
   scene.add(hemisphere);
   const sun = new THREE.DirectionalLight(0xffd6a0, 3.35);
@@ -141,7 +148,7 @@ export function releaseSceneResources(scene: THREE.Scene) {
   };
   // Detached district tiles still own GPU resources: reattach them so the
   // walk below releases those too.
-  for (const tile of (scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined) ?? []) scene.add(tile.group);
+  for (const tile of (scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined) ?? []) scene.add(tile.sector.object);
   scene.traverse((object) => {
     if (object instanceof THREE.Mesh || object instanceof THREE.Points || object instanceof THREE.Line) {
       object.geometry.dispose();

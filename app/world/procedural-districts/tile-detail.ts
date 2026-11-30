@@ -1,8 +1,11 @@
 import * as THREE from "three";
 import type { BuildingCollider } from "../colliders";
+import { registerWorldSector, unregisterWorldSector, type WorldSector } from "../world-sectors";
 
 export type ProceduralDistrictTile = {
   group: THREE.Group;
+  /** Culling sector wrapping `group`; it is what joins and leaves the scene. */
+  sector: WorldSector;
   centerX: number;
   centerZ: number;
   colliders: BuildingCollider[];
@@ -64,8 +67,16 @@ export function updateTileLeafCards(tile: ProceduralDistrictTile, x: number, z: 
 export function setProceduralTileDetail(scene: THREE.Scene, tile: ProceduralDistrictTile, detail: 0 | 1 | 2) {
   tile.detail = detail;
   tile.group.visible = detail > 0;
-  if (detail > 0) scene.add(tile.group);
-  else scene.remove(tile.group);
+  // Only attached tiles are culled: thousands are built, a few hundred shown.
+  // The wrapper's matrices were sealed at build time against the scene's
+  // identity frame, so re-attaching needs no matrix work.
+  if (detail > 0) {
+    scene.add(tile.sector.object);
+    registerWorldSector(scene, tile.sector);
+  } else {
+    scene.remove(tile.sector.object);
+    unregisterWorldSector(scene, tile.sector);
+  }
   for (const child of tile.group.children) child.visible = detail === 2 || child === tile.buildings;
   if (tile.buildings) {
     tile.buildings.castShadow = detail === 2;

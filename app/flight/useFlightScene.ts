@@ -28,9 +28,10 @@ import type { MapPoint, MapStatus, OsmMapData, WaterRibbon, WorldLabelEntry } fr
 import { type BirdRigJoints, buildWingChain, disposeBirdModel, emptyRigJoints } from "./bird-rig";
 import { type Bird, type BirdId, birdById, readBird } from "./birds";
 import { CAMERA_MODES, type CameraMode } from "./camera-mode";
-import { ACTIVE_FRAME_MS, BOOST_SPEED, BRAKE_SPEED, CEILING_EASE_DEPTH, CLOUD_EDGE_FADE, CLOUD_FIELD_RADIUS, CLOUD_NEAR_FADE_END, CLOUD_NEAR_FADE_START, CRUISE_SPEED, DEFAULT_FLIGHT_ALTITUDE, FLOOR_EASE_DEPTH, HAZE_REFERENCE_ALTITUDE, ISO_CAMERA_DISTANCE, ISO_CEILING_SPAN, ISO_HAZE_REFERENCE_REACH, ISO_HIGH_FRAMING_START, ISO_PITCH_COS, ISO_PITCH_SIN, LANDING_APPROACH_COS, LANDING_APPROACH_RADIUS, LANDING_APPROACH_SPEED, LANDING_CAPTURE_DISTANCE, LANDING_COMMIT_SPEED, LANDING_FLARE_RADIUS, LANDING_FLARE_SPEED, LANDMARK_LANDING_RADIUS, MAX_FLIGHT_ALTITUDE, MIN_CEILING_CLIMB_SPEED, MIN_FLIGHT_ALTITUDE, MIN_THINNED_HAZE_DENSITY, PAUSED_FRAME_MS, SHADOW_REFRESH_FRAMES, TITLE_FRAME_MS, TREE_LANDING_RADIUS, TREE_PERCH_CELL_SIZE, UNFOCUSED_FRAME_MS, WIND_DRIFT_SCALE } from "./constants";
+import { BIRD_SHADOW_HEIGHT_MARGIN, BIRD_SHADOW_MAX_HEIGHT, BOOST_SPEED, BRAKE_SPEED, CEILING_EASE_DEPTH, CLOUD_EDGE_FADE, CLOUD_FIELD_RADIUS, CLOUD_NEAR_FADE_END, CLOUD_NEAR_FADE_START, CRUISE_SPEED, DEFAULT_FLIGHT_ALTITUDE, FLIGHT_AUDIO_MS, FLOOR_EASE_DEPTH, FPS_READOUT_WINDOW_MS, FRAME_PACING_TOLERANCE, FRAME_RESYNC_MS, HAZE_REFERENCE_ALTITUDE, ISO_CAMERA_DISTANCE, ISO_CEILING_SPAN, ISO_HAZE_REFERENCE_REACH, ISO_HIGH_FRAMING_START, ISO_PITCH_COS, ISO_PITCH_SIN, LABEL_FADE_MS, LANDING_APPROACH_COS, LANDING_APPROACH_RADIUS, LANDING_APPROACH_SPEED, LANDING_CAPTURE_DISTANCE, LANDING_COMMIT_SPEED, LANDING_FLARE_RADIUS, LANDING_FLARE_SPEED, LANDMARK_LANDING_RADIUS, MAP_BIRD_TURN_STEP, MAP_CANVAS_PX, MAX_FLIGHT_ALTITUDE, MIN_CEILING_CLIMB_SPEED, MIN_FLIGHT_ALTITUDE, MIN_THINNED_HAZE_DENSITY, PAUSED_FRAME_MS, PLACE_LOOKUP_MS, SHADOW_REFRESH_MS, TILE_DETAIL_MS, TITLE_FRAME_MS, TREE_LANDING_RADIUS, TREE_PERCH_CELL_SIZE, UNFOCUSED_FRAME_MS, WIND_DRIFT_SCALE, WORLD_SHADOW_COALESCE_MS } from "./constants";
 import { collectFallbackMaterials, createFallbackWorldDisposal, type WorldRevealTransition } from "./fallback-world";
 import { resolveBuildingCollision } from "./flight-collision.mjs";
+import { createVsyncPacer } from "./frame-pacer";
 import { addFlightLights, createFlightRenderer, createHazedSky, createIsoAltitudePin, createToonRamp, releaseSceneResources } from "./scene-setup";
 import type { BirdFlightWindow, FlightActions } from "./types";
 
@@ -47,6 +48,7 @@ export type FlightSceneBindings = {
   perchLabelRef: RefObject<HTMLSpanElement | null>;
   perchRangeRef: RefObject<HTMLElement | null>;
   landmarkRangeRef: RefObject<HTMLSpanElement | null>;
+  fpsRef: RefObject<HTMLSpanElement | null>;
   sheetHoldRef: RefObject<boolean>;
   flyingRef: RefObject<boolean>;
   pausedRef: RefObject<boolean>;
@@ -91,7 +93,7 @@ export type FlightSceneBindings = {
 // the effect still fires exactly once per mount.
 export function useFlightScene({
   mountRef, speedRef, altitudeRef, verticalSpeedRef, compassRef, flightModeRef, flightEffectRef, mapBirdRef,
-  perchPromptRef, perchLabelRef, perchRangeRef, landmarkRangeRef, sheetHoldRef, flyingRef, pausedRef,
+  perchPromptRef, perchLabelRef, perchRangeRef, landmarkRangeRef, fpsRef, sheetHoldRef, flyingRef, pausedRef,
   restingRef, driftRef, driftPickWaypointRef, hudHiddenRef, cameraModeRef, audioRef, focusLandmarkRef,
   flightActionsRef, setSkyHourRef, dismissOverlayRef, localeRef, relabelRef, birdRef, requestedBirdIdRef,
   mountedBirdIdRef, birdReadyWaitersRef, loadBirdRef, requestShadowUpdateRef, wakeRenderLoopRef,
@@ -136,8 +138,17 @@ export function useFlightScene({
       5_200,
     );
     const renderer = createFlightRenderer(mount, lowPowerDevice);
+    // One-off changes (take-off, landing, a camera or weather change, a
+    // resize, the map or a bird loading) ask for a shadow pass on the next
+    // frame. Tile detail changes and streamed tiles go through the coalesced
+    // request instead, which the frame loop flushes at most every
+    // WORLD_SHADOW_COALESCE_MS.
     const requestShadowUpdate = () => {
       renderer.shadowMap.needsUpdate = true;
+    };
+    let worldShadowPending = false;
+    const requestWorldShadowUpdate = () => {
+      worldShadowPending = true;
     };
 
     const sky = createHazedSky();
@@ -194,7 +205,7 @@ export function useFlightScene({
       const detail = proceduralTileDetailAt(tile, anchor.x, anchor.z, 2_250);
       if (detail > 0) {
         setProceduralTileDetail(scene, tile, detail);
-        requestShadowUpdate();
+        requestWorldShadowUpdate();
       }
     };
     void fetchMapData()
@@ -246,6 +257,7 @@ export function useFlightScene({
         if (smoothReveal) {
           HORIZON_MASS_INNER_RADIUS.value = 3_080;
           HORIZON_MASS_ANCHOR.value.set(crow.position.x, crow.position.z);
+          (scene.userData.cullImmediateCityMass as (() => void) | undefined)?.();
           trimImmediateCanopy();
           for (const g of fallbackGroups) {
             g.traverse((obj) => {
@@ -260,6 +272,7 @@ export function useFlightScene({
           };
         } else {
           HORIZON_MASS_ANCHOR.value.set(crow.position.x, crow.position.z);
+          (scene.userData.cullImmediateCityMass as (() => void) | undefined)?.();
           disposeFallbackGroups(fallbackGroups);
         }
         pendingOsmWorld = null;
@@ -318,6 +331,7 @@ export function useFlightScene({
           proceduralTiles.reveal(crow.position);
           HORIZON_MASS_INNER_RADIUS.value = 3_080;
           HORIZON_MASS_ANCHOR.value.set(crow.position.x, crow.position.z);
+          (scene.userData.cullImmediateCityMass as (() => void) | undefined)?.();
           trimImmediateCanopy();
           pendingProceduralTiles = null;
           void proceduralTiles.buildOuterTiles(
@@ -407,6 +421,13 @@ export function useFlightScene({
     // clips, so swapping is just replacing the model under the `crow` group. The
     // crow, at /models/dhaka-house-crow.glb, is the default.
     let birdModel: THREE.Object3D | null = null;
+    let birdCastsShadow = true;
+    const setBirdCastsShadow = (casts: boolean) => {
+      birdCastsShadow = casts;
+      birdModel?.traverse((object) => {
+        if (object instanceof THREE.Mesh) object.castShadow = casts;
+      });
+    };
     let rigJoints: BirdRigJoints = emptyRigJoints();
     const bootBirdId = readBird();
     birdRef.current = bootBirdId;
@@ -435,9 +456,11 @@ export function useFlightScene({
         model.scale.setScalar(bird.scale);
         model.traverse((object) => {
           if (object instanceof THREE.Mesh) {
-            object.castShadow = true;
-            // The citywide shadow map has ~3.5 m texels and refreshes every 12
-            // frames; receiving it on a 2 m moving bird causes 5 Hz self-shadow flicker.
+            // Only near the roofs (BIRD_SHADOW_MAX_HEIGHT); the frame loop
+            // switches it as the bird climbs and descends.
+            object.castShadow = birdCastsShadow;
+            // The citywide shadow map has ~3.5 m texels and refreshes at ~5 Hz;
+            // receiving it on a 2 m moving bird causes 5 Hz self-shadow flicker.
             object.receiveShadow = false;
             const sourceMaterials = Array.isArray(object.material) ? object.material : [object.material];
             const toonMaterials = sourceMaterials.map((material) => {
@@ -594,9 +617,44 @@ export function useFlightScene({
     let cameraKick = 0;
     let lastFrame = performance.now();
     let nextFrameAt = 0;
+    const vsyncPacer = createVsyncPacer();
     let elapsedTime = 0;
     let diagnosticFrame = 0;
-    let shadowFrame = 0;
+    // Wall-clock cadences (rAF timestamps, not summed dt, which is clamped
+    // and would run slow at the low paused and title rates).
+    let nextTileDetailAt = 0;
+    let nextLabelFadeAt = 0;
+    let nextPlaceLookupAt = 0;
+    let nextFlightAudioAt = 0;
+    // Shadow-pass scheduling: when the map was last redrawn by any trigger,
+    // whether the previous rendered frame drew one (two in a row are never
+    // drawn; a request is held a frame instead), a request held that way,
+    // and when the crow's height is next checked for its timed refresh.
+    let lastShadowPassAt = Number.NEGATIVE_INFINITY;
+    let shadowPassLastFrame = false;
+    let shadowPassHeld = false;
+    let nextBirdShadowCheckAt = 0;
+    // The world's sector culling hook, when the world provides one. It can
+    // appear once the map is built, so it is looked up once per rendered
+    // frame and the event handlers below use the latest copy.
+    // `shadowPass` says whether this frame redraws the shadow map; left out
+    // (the event handlers cannot know), the world culls conservatively.
+    type CullWorldSectors = (camera: THREE.Camera, shadowPass?: boolean) => void;
+    let cullWorldSectors: CullWorldSectors | undefined;
+    // The crow's pose in the last pass. The crow is the only caster that
+    // moves, so the timed refresh redraws only once it has moved since.
+    // Starting at infinity makes the first comparison count as a move.
+    const shadowCrowPosition = new THREE.Vector3(Number.POSITIVE_INFINITY, 0, 0);
+    const shadowCrowQuaternion = new THREE.Quaternion();
+    let shadowCrowScale = Number.POSITIVE_INFINITY;
+    let shadowBirdLift = Number.POSITIVE_INFINITY;
+    // The FPS readout's rolling window: rendered frames, the sum of their real
+    // intervals and the slowest one, since `fpsWindowStart`.
+    let fpsNode: HTMLElement | null = null;
+    let fpsWindowStart = 0;
+    let fpsWindowFrames = 0;
+    let fpsWindowMs = 0;
+    let fpsWindowWorst = 0;
     // The place chip names the district under the bird and the map names the
     // closest landmark. Both change slowly, so they are looked up a few times a
     // second and only handed to React when the answer changes.
@@ -612,9 +670,40 @@ export function useFlightScene({
       { lat: 23.72733, lon: 90.40193, alt: 112 }, // Curzon Hall
       { lat: 23.73569, lon: 90.40135, alt: 115 }, // Ramna Park
     ].map((spot) => ({ world: coordinatesToWorld(spot.lat, spot.lon), alt: spot.alt }));
-    let hudFrame = 0;
     let shownArea = "";
     let shownLandmark = "";
+    // The HUD is written straight from the frame loop. Each target remembers
+    // the node it last wrote, the value shown and the language, and is written
+    // again only when one of those changes: a remounted panel still gets fresh
+    // text, a language switch still relabels, and a steady value costs no DOM
+    // work (and no forced style or layout pass) at all.
+    type HudSlot = { node: Element | null; key: number | string; locale: Locale | null };
+    const hudSlot = (): HudSlot => ({ node: null, key: Number.NaN, locale: null });
+    const hudSlotStale = (slot: HudSlot, node: Element, key: number | string, locale: Locale | null) => {
+      if (slot.node === node && slot.key === key && slot.locale === locale) return false;
+      slot.node = node;
+      slot.key = key;
+      slot.locale = locale;
+      return true;
+    };
+    const speedSlot = hudSlot();
+    const altitudeSlot = hudSlot();
+    const verticalSpeedSlot = hudSlot();
+    const flightModeSlot = hudSlot();
+    const flightEffectSlot = hudSlot();
+    const compassSlot = hudSlot();
+    let compassLocale: Locale | null = null;
+    let compassHeadings: string[] = [];
+    // The map bird and the perch prompt each track several values at once.
+    let mapBirdNode: HTMLElement | null = null;
+    let mapBirdX = Number.NaN;
+    let mapBirdY = Number.NaN;
+    let mapBirdTurn = Number.NaN;
+    let perchPromptNode: HTMLElement | null = null;
+    let perchPromptState = "";
+    let perchPromptPerch: Perch | null = null;
+    let perchPromptDistance = Number.NaN;
+    let perchPromptLocale: Locale | null = null;
     // Touch steering is continuous, unlike the keyboard's on/off axes, so it is
     // kept separate and only used when the keys are idle.
     let pointerTurn = 0;
@@ -700,6 +789,9 @@ export function useFlightScene({
       keys.clear();
       crow.position.copy(perch.position);
       crow.position.y += 1.28;
+      // The bird jumps onto the perch and stops, so the timed refresh, which
+      // waits for movement, would leave its shadow where it was.
+      requestShadowUpdate();
       flightAudio.land();
       // Treetops have no meaningful facing; settle in the direction flown.
       yaw = perch.kind === "tree" ? yaw : perch.heading;
@@ -723,6 +815,7 @@ export function useFlightScene({
         setResting(false);
         landingCommit = null;
         crow.position.y += 5;
+        requestShadowUpdate();
         speed = CRUISE_SPEED * 0.9;
         verticalSpeed = 7.5;
         pitch = 0.16;
@@ -748,6 +841,9 @@ export function useFlightScene({
       smoothedCameraSlope = 0;
       cameraModeRef.current = next;
       setChosenCameraMode(next);
+      // The view swaps lens before the pass this asks for; let the world
+      // re-cull for the camera that will draw it.
+      cullWorldSectors?.(next === "ISOMETRIC" ? orthoCamera : camera);
       requestShadowUpdate();
     };
     const toggleCameraMode = () => {
@@ -818,17 +914,25 @@ export function useFlightScene({
         smoothedCameraSlope = 0;
         driftPickWaypointRef.current = true;
         HORIZON_MASS_ANCHOR.value.set(crow.position.x, crow.position.z);
+        (scene.userData.cullImmediateCityMass as (() => void) | undefined)?.();
         const districtTiles = scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined;
         const baseTileRadius = scene.userData.proceduralTileVisibilityRadius as number | undefined;
         if (districtTiles && baseTileRadius) {
           for (const tile of districtTiles) {
             const detail = proceduralTileDetailAt(tile, crow.position.x, crow.position.z, baseTileRadius);
             if (tile.detail !== detail) setProceduralTileDetail(scene, tile, detail);
+            // Settle the crowns here too, so a tile below full detail never
+            // keeps leaf cards on; the frame loop relies on that to skip them.
+            updateTileLeafCards(tile, crow.position.x, crow.position.z);
           }
           requestShadowUpdate();
         }
         camera.position.copy(crow.position).add(new THREE.Vector3(10, 26, 26));
         cameraTarget.copy(crow.position);
+        // The camera just jumped across the city: re-cull for where it is now.
+        camera.lookAt(cameraTarget);
+        camera.updateMatrixWorld();
+        cullWorldSectors?.(camera);
       },
       readView: () => ({
         ...worldToCoordinates(crow.position.x, crow.position.z),
@@ -931,29 +1035,101 @@ export function useFlightScene({
     cameraTarget.copy(crow.position);
     wakeRenderLoopRef.current = () => {
       nextFrameAt = 0;
+      vsyncPacer.wake();
+    };
+    // Built once rather than as a fresh closure every frame; it reads the
+    // current grid, which is replaced when the live map arrives.
+    const buildingAt = (x: number, y: number, z: number) => {
+      for (const building of collisionCandidates(buildingColliderGrid, x, z)) {
+        if (
+          Math.abs(x - building.x) < building.halfWidth &&
+          Math.abs(z - building.z) < building.halfDepth &&
+          y < building.top + 5.5
+        ) {
+          return building;
+        }
+      }
+      return null;
+    };
+    // The collider and tree-perch grids are keyed "x:z". The frame loop looks
+    // up a few dozen cells every frame, so each cell's key string is built once
+    // (indexed by the packed cell number) instead of on every lookup.
+    const gridKeyStrings = new Map<number, string>();
+    const gridKey = (packed: number, cellX: number, cellZ: number) => {
+      let key = gridKeyStrings.get(packed);
+      if (key === undefined) {
+        key = `${cellX}:${cellZ}`;
+        gridKeyStrings.set(packed, key);
+      }
+      return key;
+    };
+    const packCell = (cellX: number, cellZ: number) => ((cellX + 32_768) << 16) | ((cellZ + 32_768) & 0xffff);
+    const noPerches: readonly Perch[] = [];
+    // Whether the crow is low enough over the roof or ground below it for
+    // its shadow to be drawn (BIRD_SHADOW_MAX_HEIGHT, with a margin while it
+    // already casts). Built once; it reads the current collider grid.
+    const birdShadowFits = () => {
+      let surfaceY = 0;
+      for (const collider of collisionCandidates(buildingColliderGrid, crow.position.x, crow.position.z)) {
+        if (
+          collider.top > surfaceY
+          && collider.top <= crow.position.y + 2
+          && Math.abs(crow.position.x - collider.x) < collider.halfWidth
+          && Math.abs(crow.position.z - collider.z) < collider.halfDepth
+        ) {
+          surfaceY = collider.top;
+        }
+      }
+      const shadowReach = BIRD_SHADOW_MAX_HEIGHT * crow.scale.x + (birdCastsShadow ? BIRD_SHADOW_HEIGHT_MARGIN : 0);
+      return crow.position.y - surfaceY < shadowReach;
     };
     let animation = 0;
-    const animate = () => {
+    const animate = (timestamp: number) => {
       animation = requestAnimationFrame(animate);
-      const now = performance.now();
       // Pace the loop instead of drawing as fast as the display allows. A 120 Hz
       // panel would otherwise render two million triangles twice as often for no
       // visible gain, and a paused, backgrounded, or opaque-title-covered game
-      // would keep the GPU at full load. The 1.5 ms slack stops a 60 Hz display
-      // from skipping frames.
+      // would keep the GPU at full load. Every callback feeds the pacer's
+      // refresh estimate, rendered or not.
+      vsyncPacer.observe(timestamp);
       const titleCovered = !flyingRef.current && !titleLeavingRef.current;
-      const frameBudgetMs = titleCovered
-        ? TITLE_FRAME_MS
-        : pausedRef.current
-          ? PAUSED_FRAME_MS
-          : document.hasFocus() ? ACTIVE_FRAME_MS : UNFOCUSED_FRAME_MS;
-      if (now + 1.5 < nextFrameAt) return;
-      // Advance by the budget, not from `now`, so displays that are not a
-      // multiple of 60 Hz still average the target rate.
-      nextFrameAt = Math.max(nextFrameAt + frameBudgetMs, now);
-      const frameMs = now - lastFrame;
-      const dt = Math.min(frameMs / 1000, 0.035);
-      lastFrame = now;
+      // Active flight draws every n-th vsync, n chosen from the measured
+      // refresh rate for about 60 fps: every vsync at 60, 75 and 90 Hz, every
+      // second at 120 and 144 Hz, every third at 165 Hz, every fourth at
+      // 240 Hz. Gaps are then exactly even whenever the frame fits; one that
+      // overruns is followed on the very next vsync, never by a catch-up burst.
+      const vsyncPaced = !titleCovered && !pausedRef.current && document.hasFocus();
+      if (vsyncPaced) {
+        if (!vsyncPacer.due()) return;
+        // Anchors the time-budget grid below, should the next frame use it.
+        nextFrameAt = timestamp;
+      } else {
+        const frameBudgetMs = titleCovered ? TITLE_FRAME_MS : pausedRef.current ? PAUSED_FRAME_MS : UNFOCUSED_FRAME_MS;
+        // The slow rates are paced on the rAF timestamp: frames fall due on a
+        // grid one budget apart, a vsync up to a quarter budget early takes
+        // the slot, and a frame within FRAME_RESYNC_MS of its slot re-anchors
+        // the grid. A shrunken budget applies at once; `wakeRenderLoop`
+        // zeroes the grid.
+        const tolerance = frameBudgetMs * FRAME_PACING_TOLERANCE;
+        if (nextFrameAt - timestamp > frameBudgetMs + tolerance) nextFrameAt = timestamp;
+        if (timestamp < nextFrameAt - tolerance) return;
+        nextFrameAt = Math.abs(timestamp - nextFrameAt) < FRAME_RESYNC_MS
+          ? timestamp + frameBudgetMs
+          : Math.max(nextFrameAt + frameBudgetMs, timestamp);
+      }
+      const vsyncsShown = vsyncPacer.vsyncsSinceRender;
+      vsyncPacer.markRendered();
+      // Frame time also comes from the vsync timestamps, so motion steps by
+      // the interval the frame is actually shown for. On the display-paced
+      // path that is a whole number of refresh intervals; using it directly
+      // keeps timestamp jitter out of the motion. A count that disagrees with
+      // the clock by half an interval (a wake-up, a fresh estimate) falls
+      // back to the clock.
+      const frameMs = Math.max(0, timestamp - lastFrame);
+      const vsyncMs = vsyncsShown * vsyncPacer.intervalMs;
+      const shownMs = vsyncPaced && Math.abs(vsyncMs - frameMs) < vsyncPacer.intervalMs * 0.5 ? vsyncMs : frameMs;
+      const dt = Math.min(shownMs / 1000, 0.035);
+      lastFrame = timestamp;
       if (flyingRef.current) {
         maxFrameMs = Math.max(maxFrameMs, frameMs);
         if (frameMs > 50) longFrames++;
@@ -1120,10 +1296,10 @@ export function useFlightScene({
             const cellX = baseCellX + ox;
             for (let oz = -1; oz <= 1; oz++) {
               const cellZ = baseCellZ + oz;
-              const packedKey = ((cellX + 32_768) << 16) | ((cellZ + 32_768) & 0xffff);
+              const packedKey = packCell(cellX, cellZ);
               if (visitedUpdraftCells.has(packedKey)) continue;
               visitedUpdraftCells.add(packedKey);
-              const cellColliders = buildingColliderGrid.get(`${cellX}:${cellZ}`);
+              const cellColliders = buildingColliderGrid.get(gridKey(packedKey, cellX, cellZ));
               if (!cellColliders) continue;
               for (const b of cellColliders) {
                 if (b.top <= highestRoof) continue;
@@ -1235,18 +1411,6 @@ export function useFlightScene({
       // Deliberately no title-screen drift or yaw wander. The camera orbit below
       // supplies all the motion, and moving the bird here would quietly walk a
       // shared ?lat/?lon/?yaw link off its spot while the map finished loading.
-      const buildingAt = (x: number, y: number, z: number) => {
-        for (const building of collisionCandidates(buildingColliderGrid, x, z)) {
-          if (
-            Math.abs(x - building.x) < building.halfWidth &&
-            Math.abs(z - building.z) < building.halfDepth &&
-            y < building.top + 5.5
-          ) {
-            return building;
-          }
-        }
-        return null;
-      };
       const struckBuilding = restingRef.current
         ? null
         : buildingAt(crow.position.x, crow.position.y, crow.position.z);
@@ -1273,8 +1437,10 @@ export function useFlightScene({
         verticalSpeed = Math.max(5.5, verticalSpeed);
         cameraKick = 0.12;
         // Clipping a facade used to *accelerate* the bird to 28 m/s, which fought
-        // every landing or slow glide. Keep the floor at brake speed.
-        speed = Math.max(approachPerch ? LANDING_FLARE_SPEED : BRAKE_SPEED, speed * 0.82);
+        // every landing or slow glide. Keep the floor at brake speed. The
+        // scrub was tuned per 60 Hz frame and compounds while the bird stays
+        // against the wall, so it is scaled to the frame's length.
+        speed = Math.max(approachPerch ? LANDING_FLARE_SPEED : BRAKE_SPEED, speed * Math.pow(0.82, dt * 60));
       }
       const floorAltitude = landingCommit
         ? Math.min(MIN_FLIGHT_ALTITUDE, Math.max(2.5, landingCommit.position.y - 0.5))
@@ -1383,7 +1549,10 @@ export function useFlightScene({
         const d = divePose * inFlight;
         const f = flarePose * (1 - divePose * 0.5) * inFlight;
         const c = climbPose * inFlight;
-        for (const [wing, side] of [[rigJoints.wingL, -1], [rigJoints.wingR, 1]] as const) {
+        // Index the two wings rather than building [wing, side] tuples each frame.
+        for (let wingIndex = 0; wingIndex < 2; wingIndex++) {
+          const wing = wingIndex === 0 ? rigJoints.wingL : rigJoints.wingR;
+          const side = wingIndex === 0 ? -1 : 1;
           if (!wing) continue;
           const bankTrim = bankPose * side * inFlight;
           postureEuler.set(
@@ -1481,7 +1650,9 @@ export function useFlightScene({
           const cellZ = Math.floor(crow.position.z / TREE_PERCH_CELL_SIZE);
           for (let offsetX = -1; offsetX <= 1; offsetX++) {
             for (let offsetZ = -1; offsetZ <= 1; offsetZ++) {
-              for (const perch of treePerchGrid.get(`${cellX + offsetX}:${cellZ + offsetZ}`) ?? []) {
+              const treeCellX = cellX + offsetX;
+              const treeCellZ = cellZ + offsetZ;
+              for (const perch of treePerchGrid.get(gridKey(packCell(treeCellX, treeCellZ), treeCellX, treeCellZ)) ?? noPerches) {
                 const distance = crow.position.distanceTo(perch.position);
                 if (distance < TREE_LANDING_RADIUS && distance < nearestDistance) {
                   nearestPerch = perch;
@@ -1496,34 +1667,53 @@ export function useFlightScene({
       // current language through a ref instead of a render.
       const locale = localeRef.current;
       const strings = STRINGS[locale];
-      const perchName = (label: string) => placeName(locale, label);
       if (perchPromptRef.current && perchLabelRef.current) {
         const prompt = perchPromptRef.current;
         const range = perchRangeRef.current;
-        if (restingRef.current) {
-          prompt.dataset.visible = "true";
-          prompt.dataset.state = "rest";
-          perchLabelRef.current.textContent = strings.perchTakeOff;
-          if (range) range.textContent = strings.resting;
-        } else if (landingCommit) {
-          prompt.dataset.visible = "true";
-          prompt.dataset.state = "commit";
-          perchLabelRef.current.textContent = fill(strings.perchLanding, { name: perchName(landingCommit.label) });
-          if (range) range.textContent = fill(strings.perchRangeCancel, { distance: localDigits(locale, Math.round(approachDistance)) });
-        } else if (nearestPerch) {
-          prompt.dataset.visible = "true";
-          prompt.dataset.state = "ready";
-          perchLabelRef.current.textContent = fill(strings.perchLandAt, { name: perchName(nearestPerch.label) });
-          if (range) range.textContent = "";
-        } else if (approachPerch) {
-          // Showing the closing range turns the approach into something the
-          // player can fly deliberately instead of a prompt that blinks past.
-          prompt.dataset.visible = "true";
-          prompt.dataset.state = "approach";
-          perchLabelRef.current.textContent = fill(strings.perchLandAt, { name: perchName(approachPerch.label) });
-          if (range) range.textContent = fill(strings.perchRange, { distance: localDigits(locale, Math.round(approachDistance)) });
-        } else {
-          prompt.dataset.visible = "false";
+        // What the prompt should say, reduced to the few values it depends on;
+        // the DOM is touched only when one of them, or the language, changes.
+        const promptState = restingRef.current
+          ? "rest"
+          : landingCommit ? "commit" : nearestPerch ? "ready" : approachPerch ? "approach" : "hidden";
+        const promptPerch = promptState === "commit" ? landingCommit : promptState === "ready" ? nearestPerch : promptState === "approach" ? approachPerch : null;
+        const promptDistance = promptState === "commit" || promptState === "approach" ? Math.round(approachDistance) : 0;
+        if (
+          prompt !== perchPromptNode
+          || promptState !== perchPromptState
+          || promptPerch !== perchPromptPerch
+          || promptDistance !== perchPromptDistance
+          || locale !== perchPromptLocale
+        ) {
+          perchPromptNode = prompt;
+          perchPromptState = promptState;
+          perchPromptPerch = promptPerch;
+          perchPromptDistance = promptDistance;
+          perchPromptLocale = locale;
+          if (restingRef.current) {
+            prompt.dataset.visible = "true";
+            prompt.dataset.state = "rest";
+            perchLabelRef.current.textContent = strings.perchTakeOff;
+            if (range) range.textContent = strings.resting;
+          } else if (landingCommit) {
+            prompt.dataset.visible = "true";
+            prompt.dataset.state = "commit";
+            perchLabelRef.current.textContent = fill(strings.perchLanding, { name: placeName(locale, landingCommit.label) });
+            if (range) range.textContent = fill(strings.perchRangeCancel, { distance: localDigits(locale, promptDistance) });
+          } else if (nearestPerch) {
+            prompt.dataset.visible = "true";
+            prompt.dataset.state = "ready";
+            perchLabelRef.current.textContent = fill(strings.perchLandAt, { name: placeName(locale, nearestPerch.label) });
+            if (range) range.textContent = "";
+          } else if (approachPerch) {
+            // Showing the closing range turns the approach into something the
+            // player can fly deliberately instead of a prompt that blinks past.
+            prompt.dataset.visible = "true";
+            prompt.dataset.state = "approach";
+            perchLabelRef.current.textContent = fill(strings.perchLandAt, { name: placeName(locale, approachPerch.label) });
+            if (range) range.textContent = fill(strings.perchRange, { distance: localDigits(locale, promptDistance) });
+          } else {
+            prompt.dataset.visible = "false";
+          }
         }
       }
 
@@ -1583,7 +1773,8 @@ export function useFlightScene({
 
       // Fade floating world labels smoothly by proximity so only the places
       // right beneath your wings whisper their names, keeping the horizon clear.
-      if (hudFrame % 3 === 0) {
+      if (timestamp >= nextLabelFadeAt) {
+        nextLabelFadeAt = timestamp + LABEL_FADE_MS;
         const labelAnchor = inspectionTarget ?? crow.position;
         const labels = (scene.userData.worldLabels as WorldLabelEntry[] | undefined) ?? [];
         const isoLabelScale = smoothedOrthoSpan / 420;
@@ -1621,7 +1812,7 @@ export function useFlightScene({
         }
       }
 
-      // Reuse one scratch vector: this block runs 60 times a second, and fresh
+      // Reuse one scratch vector: this block runs every frame, and fresh
       // Vector3s here were the only per-frame garbage left in the hot loop.
       const rawHighAmount = THREE.MathUtils.smoothstep(crow.position.y, 35, 600);
       if (!pausedRef.current) {
@@ -1814,9 +2005,13 @@ export function useFlightScene({
       // edge so wrapping to the far side never pops.
       const cloudFieldSpan = CLOUD_FIELD_RADIUS * 2;
       for (const cloud of scene.userData.clouds as THREE.Group[]) {
-        const shouldShow = (cloud.userData.weatherVisible as boolean | undefined ?? cloud.visible) && !isIsometric;
-        cloud.visible = shouldShow;
-        if (!shouldShow) continue;
+        // The weather decides which clouds exist; `visible` is also switched
+        // off below for a cloud faded to nothing, so it cannot be read back.
+        const shouldShow = (cloud.userData.weatherVisible as boolean | undefined ?? true) && !isIsometric;
+        if (!shouldShow) {
+          cloud.visible = false;
+          continue;
+        }
         cloud.position.x = camera.position.x - CLOUD_FIELD_RADIUS
           + THREE.MathUtils.euclideanModulo(cloud.position.x - camera.position.x + CLOUD_FIELD_RADIUS, cloudFieldSpan);
         cloud.position.z = camera.position.z - CLOUD_FIELD_RADIUS
@@ -1846,6 +2041,10 @@ export function useFlightScene({
         }
         const material = (cloud.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>).material;
         material.opacity = (cloud.userData.weatherOpacity ?? 0.55) * edgeFade * nearFade;
+        // Five transparent puffs still cost five draws, and their sorting,
+        // when faded out at the field edge or around the camera. The cloud
+        // keeps drifting, wrapping and fading above, so it returns on cue.
+        cloud.visible = material.opacity >= 0.01;
       }
       const diveFovRush = clamp(-verticalSpeed / 22, 0, 1) * 2.2;
       const climbFovTighten = clamp(verticalSpeed / 20, 0, 1) * 0.8;
@@ -1887,36 +2086,112 @@ export function useFlightScene({
         }
       }
 
-      if (speedRef.current) speedRef.current.textContent = localDigits(locale, Math.round(speed));
-      if (altitudeRef.current) altitudeRef.current.textContent = localDigits(locale, Math.round(crow.position.y));
-      if (verticalSpeedRef.current) verticalSpeedRef.current.textContent = localDigits(locale, `${verticalSpeed >= 0 ? "+" : ""}${verticalSpeed.toFixed(1)}`);
+      const speedShown = Math.round(speed);
+      if (speedRef.current && hudSlotStale(speedSlot, speedRef.current, speedShown, locale)) {
+        speedRef.current.textContent = localDigits(locale, speedShown);
+      }
+      const altitudeShown = Math.round(crow.position.y);
+      if (altitudeRef.current && hudSlotStale(altitudeSlot, altitudeRef.current, altitudeShown, locale)) {
+        altitudeRef.current.textContent = localDigits(locale, altitudeShown);
+      }
+      if (verticalSpeedRef.current) {
+        const verticalSpeedShown = `${verticalSpeed >= 0 ? "+" : ""}${verticalSpeed.toFixed(1)}`;
+        if (hudSlotStale(verticalSpeedSlot, verticalSpeedRef.current, verticalSpeedShown, locale)) {
+          verticalSpeedRef.current.textContent = localDigits(locale, verticalSpeedShown);
+        }
+      }
       if (flightModeRef.current) {
         // `data-mode` drives styling and stays in English whatever is displayed.
         const mode = braking ? "braking" : boost ? "surge" : verticalSpeed > 3.5 ? "climb" : verticalSpeed < -3.5 ? "dive" : speed < 23 ? "slow-glide" : "cruise";
-        flightModeRef.current.textContent = strings[FLIGHT_MODE_KEYS[mode]];
-        flightModeRef.current.dataset.mode = mode;
+        if (hudSlotStale(flightModeSlot, flightModeRef.current, mode, locale)) {
+          flightModeRef.current.textContent = strings[FLIGHT_MODE_KEYS[mode]];
+          flightModeRef.current.dataset.mode = mode;
+        }
       }
       if (flightEffectRef.current) {
         const effectStrength = reducedMotion ? 0 : clamp((speedAmount - 0.72) * 0.65 + (boost ? 0.1 : 0), 0, 0.22);
-        flightEffectRef.current.style.opacity = effectStrength.toFixed(3);
-        flightEffectRef.current.style.transform = `scale(${1 + effectStrength * 0.012})`;
+        // Whole 1/200ths of opacity: invisible as steps on a faint vignette,
+        // and a steady speed then leaves the layer's style alone.
+        const effectStep = Math.round(effectStrength * 200);
+        if (hudSlotStale(flightEffectSlot, flightEffectRef.current, effectStep, null)) {
+          const effectShown = effectStep / 200;
+          flightEffectRef.current.style.opacity = effectShown.toFixed(3);
+          flightEffectRef.current.style.transform = `scale(${1 + effectShown * 0.012})`;
+          // At zero the full-screen layer is hidden outright, so cruising costs
+          // no compositing; the CSS keeps it visible through the fade-out.
+          flightEffectRef.current.dataset.active = effectStep > 0 ? "true" : "false";
+        }
       }
-      flightAudio.setFlight(restingRef.current ? 0 : speed, crow.position.y, restingRef.current ? 0 : verticalSpeed, restingRef.current);
+      // Nothing the sound follows moves while paused, and the paused mix is
+      // silent; the first frame after resuming is due at once. It is not
+      // gated on the sound being on: the engine has to track the bird's
+      // height before it starts, so a take-off above the clouds starts with
+      // the rain bed already quiet.
+      if (pausedRef.current) {
+        nextFlightAudioAt = 0;
+      } else if (timestamp >= nextFlightAudioAt) {
+        nextFlightAudioAt = timestamp + FLIGHT_AUDIO_MS;
+        flightAudio.setFlight(restingRef.current ? 0 : speed, crow.position.y, restingRef.current ? 0 : verticalSpeed, restingRef.current);
+      }
       if (compassRef.current) {
         // Forward is (-sin yaw, 0, -cos yaw), so the true compass bearing
         // (clockwise from north) is -yaw — using +yaw mirrors east and west.
-        const headings = strings.compassPoints.split(",");
+        if (locale !== compassLocale) {
+          compassLocale = locale;
+          compassHeadings = strings.compassPoints.split(",");
+        }
         const bearing = ((-yaw % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
         const headingIndex = Math.round(bearing / (Math.PI / 4)) % 8;
-        compassRef.current.textContent = headings[headingIndex];
+        if (hudSlotStale(compassSlot, compassRef.current, headingIndex, locale)) {
+          compassRef.current.textContent = compassHeadings[headingIndex];
+        }
       }
       if (mapBirdRef.current) {
-        mapBirdRef.current.style.left = `${50 + clamp(crow.position.x / FLIGHT_EXTENT.x, -1, 1) * 43}%`;
-        mapBirdRef.current.style.top = `${50 + clamp(crow.position.z / FLIGHT_EXTENT.z, -1, 1) * 43}%`;
-        mapBirdRef.current.style.transform = `translate(-50%, -50%) rotate(${-yaw}rad)`;
+        // The marker stays parked at the centre of the fixed 148 px map canvas
+        // and moves by transform alone, so following the bird never forces a
+        // layout. Tenth-of-a-pixel and half-degree steps are far below what
+        // the arrowhead can show, and a straight, level glide then writes
+        // nothing for frames at a time.
+        const mapX = Math.round(clamp(crow.position.x / FLIGHT_EXTENT.x, -1, 1) * 0.43 * MAP_CANVAS_PX * 10);
+        const mapY = Math.round(clamp(crow.position.z / FLIGHT_EXTENT.z, -1, 1) * 0.43 * MAP_CANVAS_PX * 10);
+        const mapTurn = Math.round(-yaw / MAP_BIRD_TURN_STEP);
+        if (mapBirdRef.current !== mapBirdNode || mapX !== mapBirdX || mapY !== mapBirdY || mapTurn !== mapBirdTurn) {
+          mapBirdNode = mapBirdRef.current;
+          mapBirdX = mapX;
+          mapBirdY = mapY;
+          mapBirdTurn = mapTurn;
+          mapBirdRef.current.style.transform = `translate(${mapX / 10}px, ${mapY / 10}px) translate(-50%, -50%) rotate(${mapTurn * MAP_BIRD_TURN_STEP}rad)`;
+        }
       }
-      hudFrame++;
-      if (hudFrame % 15 === 0) {
+      // Frames per second over the last half second of real, rendered frames,
+      // and the slowest frame among them. Nothing runs while it is switched off.
+      const fpsReadout = fpsRef.current;
+      if (!fpsReadout) {
+        fpsNode = null;
+      } else if (fpsReadout !== fpsNode) {
+        // Just switched on (or remounted): start a clean window from here.
+        fpsNode = fpsReadout;
+        fpsWindowStart = timestamp;
+        fpsWindowFrames = 0;
+        fpsWindowMs = 0;
+        fpsWindowWorst = 0;
+      } else {
+        fpsWindowFrames++;
+        fpsWindowMs += frameMs;
+        fpsWindowWorst = Math.max(fpsWindowWorst, frameMs);
+        if (timestamp - fpsWindowStart >= FPS_READOUT_WINDOW_MS && fpsWindowMs > 0) {
+          fpsReadout.textContent = fill(strings.fpsValue, {
+            fps: localDigits(locale, Math.round((fpsWindowFrames * 1000) / fpsWindowMs)),
+            ms: localDigits(locale, Math.round(fpsWindowWorst)),
+          });
+          fpsWindowStart = timestamp;
+          fpsWindowFrames = 0;
+          fpsWindowMs = 0;
+          fpsWindowWorst = 0;
+        }
+      }
+      if (timestamp >= nextPlaceLookupAt) {
+        nextPlaceLookupAt = timestamp + PLACE_LOOKUP_MS;
         let area = shownArea;
         let areaDistance = Infinity;
         for (const point of areaPoints) {
@@ -1968,31 +2243,116 @@ export function useFlightScene({
       const visibilityAnchor = inspectionTarget ?? crow.position;
       NIGHT_WINDOW_FOCUS.value.set(visibilityAnchor.x, visibilityAnchor.z);
       sky.position.copy(camera.position);
-      // Shadow casters do still change — the crow moves, and district tiles are
-      // shown and hidden below — so refresh on a slow cadence. At 1-in-12 frames
-      // this keeps the crow's shadow tracking while costing a twelfth of the
-      // shadow-pass fill of the default every-frame behaviour.
-      shadowFrame++;
-      if (!titleCovered && shadowFrame % SHADOW_REFRESH_FRAMES === 0) requestShadowUpdate();
-      renderer.render(scene, activeCamera);
       diagnosticFrame++;
-      if (diagnosticFrame % 12 === 0) {
+      // District tiles are shown, hidden and re-crowned here, before the
+      // render, about five times a second.
+      const tileDetailFrame = timestamp >= nextTileDetailAt;
+      if (tileDetailFrame) {
+        nextTileDetailAt = timestamp + TILE_DETAIL_MS;
         HORIZON_MASS_ANCHOR.value.set(visibilityAnchor.x, visibilityAnchor.z);
+        (scene.userData.cullImmediateCityMass as (() => void) | undefined)?.();
         const districtTiles = scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined;
         const baseTileRadius = scene.userData.proceduralTileVisibilityRadius as number | undefined;
         if (districtTiles && baseTileRadius) {
           let visibilityChanged = false;
           for (const tile of districtTiles) {
+            const previousDetail = tile.detail;
             const detail = proceduralTileDetailAt(tile, visibilityAnchor.x, visibilityAnchor.z, baseTileRadius);
-            if (tile.detail !== detail) {
+            if (previousDetail !== detail) {
               setProceduralTileDetail(scene, tile, detail);
               visibilityChanged = true;
             }
-            if (updateTileLeafCards(tile, visibilityAnchor.x, visibilityAnchor.z)) visibilityChanged = true;
+            // Leaf cards only ever show at full detail, and every path that
+            // drops a tile below it settles the crowns in the same step, so a
+            // tile that was and still is below full detail has nothing to swap.
+            if (
+              (detail === 2 || previousDetail === 2)
+              && updateTileLeafCards(tile, visibilityAnchor.x, visibilityAnchor.z)
+            ) visibilityChanged = true;
           }
           // A tile appearing or disappearing adds or removes shadow casters.
-          if (visibilityChanged) requestShadowUpdate();
+          if (visibilityChanged) requestWorldShadowUpdate();
         }
+      }
+      // The shadow map is redrawn only when something asks, and a full pass
+      // redraws every caster in the city, costing about as much as a whole
+      // frame. Three kinds of request reach this point:
+      // - one-off changes (take-off, landing, a camera or weather change, a
+      //   resize, the map or a bird loading, the reveal ending) are drawn on
+      //   this frame;
+      // - tile detail changes and streamed tiles are coalesced to one pass
+      //   per WORLD_SHADOW_COALESCE_MS since the last pass of any kind;
+      // - a timed refresh keeps a low-flying crow's shadow tracking it, about
+      //   five times a second and only once it has moved since the last pass,
+      //   so a paused, perched or title-screen world redraws nothing.
+      // The coalesced and timed passes step around the tile pass's frames so
+      // its CPU work never shares a frame with them (unless frames come so
+      // slowly that every one is a tile frame and the pass is overdue), and
+      // no two passes are ever drawn on consecutive frames: a request that
+      // lands right after one is held for a frame, never dropped.
+      const sinceShadowPass = timestamp - lastShadowPassAt;
+      let birdShadowDue = false;
+      let birdShadowChecked = false;
+      if (
+        !titleCovered
+        && !pausedRef.current
+        && (!tileDetailFrame || sinceShadowPass >= 2 * SHADOW_REFRESH_MS)
+        && timestamp >= nextBirdShadowCheckAt
+        && sinceShadowPass >= SHADOW_REFRESH_MS
+      ) {
+        nextBirdShadowCheckAt = timestamp + SHADOW_REFRESH_MS;
+        birdShadowChecked = true;
+        const castsNow = birdShadowFits();
+        if (castsNow !== birdCastsShadow) {
+          // Drawing the shadow in, or clearing the last one away, takes a pass.
+          setBirdCastsShadow(castsNow);
+          birdShadowDue = true;
+        } else if (castsNow) {
+          birdShadowDue = crow.position.distanceToSquared(shadowCrowPosition) > 1e-4
+            || 1 - Math.abs(crow.quaternion.dot(shadowCrowQuaternion)) > 1e-6
+            || Math.abs(crow.scale.x - shadowCrowScale) > 1e-3
+            || Math.abs((birdModel?.position.y ?? 0) - shadowBirdLift) > 1e-3;
+        }
+      }
+      // `needsUpdate` also carries requests set directly elsewhere (the
+      // weather moving the sun), so it is read here and then owned here.
+      const shadowRequested = renderer.shadowMap.needsUpdate || shadowPassHeld;
+      const shadowPassThisFrame = !shadowPassLastFrame && (
+        shadowRequested
+        || birdShadowDue
+        || (
+          worldShadowPending
+          && sinceShadowPass >= WORLD_SHADOW_COALESCE_MS
+          && (!tileDetailFrame || sinceShadowPass >= 2 * WORLD_SHADOW_COALESCE_MS)
+        )
+      );
+      shadowPassHeld = (shadowRequested || birdShadowDue) && !shadowPassThisFrame;
+      renderer.shadowMap.needsUpdate = shadowPassThisFrame;
+      shadowPassLastFrame = shadowPassThisFrame;
+      // A pass drawn for another reason applies the height rule too, so a
+      // take-off at cruise height never bakes in a shadow that a timed pass
+      // would have to come back and clear (nor a landing leave one out).
+      if (shadowPassThisFrame && !birdShadowChecked) {
+        const castsNow = birdShadowFits();
+        if (castsNow !== birdCastsShadow) setBirdCastsShadow(castsNow);
+      }
+      // The world culls its sectors against the camera about to draw, and
+      // keeps every shadow caster shown on a frame that redraws the map. The
+      // camera's matrices are refreshed first: the render would only do that
+      // itself after the cull, which would otherwise see last frame's view.
+      cullWorldSectors = scene.userData.cullWorldSectors as CullWorldSectors | undefined;
+      if (cullWorldSectors) {
+        activeCamera.updateMatrixWorld();
+        cullWorldSectors(activeCamera, shadowPassThisFrame);
+      }
+      renderer.render(scene, activeCamera);
+      if (shadowPassThisFrame) {
+        lastShadowPassAt = timestamp;
+        worldShadowPending = false;
+        shadowCrowPosition.copy(crow.position);
+        shadowCrowQuaternion.copy(crow.quaternion);
+        shadowCrowScale = crow.scale.x;
+        shadowBirdLift = birdModel?.position.y ?? 0;
       }
       if (diagnosticFrame % 30 === 0) {
         renderer.domElement.dataset.calls = renderer.info.render.calls.toString();
@@ -2006,7 +2366,7 @@ export function useFlightScene({
         renderer.domElement.dataset.trafficTickHz = (trafficSimulation?.tickHz ?? 0).toString();
       }
     };
-    animate();
+    animate(performance.now());
 
     return () => {
       disposed = true;
@@ -2058,7 +2418,7 @@ export function useFlightScene({
     };
   }, [
     mountRef, speedRef, altitudeRef, verticalSpeedRef, compassRef, flightModeRef, flightEffectRef,
-    mapBirdRef, perchPromptRef, perchLabelRef, perchRangeRef, landmarkRangeRef, sheetHoldRef, flyingRef,
+    mapBirdRef, perchPromptRef, perchLabelRef, perchRangeRef, landmarkRangeRef, fpsRef, sheetHoldRef, flyingRef,
     pausedRef, restingRef, driftRef, driftPickWaypointRef, hudHiddenRef, cameraModeRef, audioRef,
     focusLandmarkRef, flightActionsRef, setSkyHourRef, dismissOverlayRef, localeRef, relabelRef, birdRef,
     requestedBirdIdRef, mountedBirdIdRef, birdReadyWaitersRef, loadBirdRef, requestShadowUpdateRef,
