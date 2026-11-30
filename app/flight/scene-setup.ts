@@ -23,6 +23,10 @@ export function createFlightRenderer(mount: HTMLDivElement, lowPowerDevice: bool
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1;
+  // With checks on, the first draw with each program waits on the driver for
+  // its link status and info logs. Shaders here are fixed source, so only
+  // development builds pay for reporting a broken one.
+  renderer.debug.checkShaderErrors = import.meta.env.DEV;
   mount.appendChild(renderer.domElement);
   return renderer;
 }

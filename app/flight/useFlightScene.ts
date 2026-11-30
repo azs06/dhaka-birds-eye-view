@@ -23,6 +23,7 @@ import { HORIZON_MASS_ANCHOR, HORIZON_MASS_INNER_RADIUS, NIGHT_WINDOW_FOCUS } fr
 import { addOpenStreetMapWorld } from "../world/osm-world";
 import { type ProceduralDistrictTile, addProceduralDistrictTiles, proceduralTileDetailAt, setProceduralTileDetail, updateTileLeafCards } from "../world/procedural-districts";
 import { addRoadNetworkMeshes, proceduralFallbackRoads } from "../world/roads";
+import { createSectorUploadWarmer } from "../world/sector-uploads";
 import type { TrafficSimulation } from "../world/traffic";
 import type { MapPoint, MapStatus, OsmMapData, WaterRibbon, WorldLabelEntry } from "../world/types";
 import { type BirdRigJoints, buildWingChain, disposeBirdModel, emptyRigJoints, mergeRigidBirdParts } from "./bird-rig";
@@ -34,6 +35,7 @@ import { resolveBuildingCollision } from "./flight-collision.mjs";
 import { createVsyncPacer } from "./frame-pacer";
 import { addFlightLights, createFlightRenderer, createHazedSky, createIsoAltitudePin, createToonRamp, releaseSceneResources } from "./scene-setup";
 import type { BirdFlightWindow, FlightActions } from "./types";
+import { createShaderWarmUp } from "./warm-up";
 
 export type FlightSceneBindings = {
   mountRef: RefObject<HTMLDivElement | null>;
@@ -138,6 +140,13 @@ export function useFlightScene({
       5_200,
     );
     const renderer = createFlightRenderer(mount, lowPowerDevice);
+    // Shader programs and world buffers are prepared ahead of the frames
+    // that first need them (see warm-up.ts and sector-uploads.ts).
+    const shaderWarmUp = createShaderWarmUp(renderer, scene, camera);
+    const sectorUploads = createSectorUploadWarmer(renderer, scene);
+    // Before the reveal attaches the map and tiles, but not for long on a
+    // slow device: whatever is left keeps compiling in the background.
+    const MAP_WARM_UP_WAIT_MS = 900;
     // One-off changes (take-off, landing, a camera or weather change, a
     // resize, the map or a bird loading) ask for a shadow pass on the next
     // frame. Tile detail changes and streamed tiles go through the coalesced
@@ -233,6 +242,7 @@ export function useFlightScene({
         }
         const nextColliderGrid = await buildColliderGridAsync([...nextColliders, ...elevatedRoadColliders], () => disposed);
         await immediateRoadPromise.catch(() => {});
+        await shaderWarmUp.settle(proceduralTiles.warmUpSamples(), MAP_WARM_UP_WAIT_MS);
         if (disposed) {
           proceduralTiles.dispose();
           osmWorld.dispose();
@@ -282,6 +292,8 @@ export function useFlightScene({
           | undefined;
         if (rebuildMetro && data.metroLines?.length) rebuildMetro(data.metroLines, data.metroStations ?? []);
         (scene.userData.placeElevatedRoadPiers as ((water: OsmMapData["water"], roads: OsmMapData["roads"]) => void) | undefined)?.(data.water, data.roads);
+        // The metro and the piers were rebuilt just now.
+        void shaderWarmUp.run();
         renderer.domElement.dataset.mapRequestMs = (performance.now() - mapRequestStartedAt).toFixed(1);
         renderer.domElement.dataset.mapBuildMs = (performance.now() - mapBuildStartedAt).toFixed(1);
         requestShadowUpdate();
@@ -319,6 +331,7 @@ export function useFlightScene({
           const nextColliders = [...buildingColliders];
           for (const collider of proceduralTiles.colliders) nextColliders.push(collider);
           const nextColliderGrid = await buildColliderGridAsync([...nextColliders, ...elevatedRoadColliders], () => disposed);
+          await shaderWarmUp.settle(proceduralTiles.warmUpSamples(), MAP_WARM_UP_WAIT_MS);
           if (disposed) {
             proceduralTiles.dispose();
             pendingProceduralTiles = null;
@@ -479,6 +492,7 @@ export function useFlightScene({
         // Dispose the outgoing bird after the new MeshToonMaterials exist so
         // Three.js keeps the compiled toon program warm instead of recompiling.
         if (previousModel) disposeBirdModel(previousModel);
+        void shaderWarmUp.run();
         rigJoints = {
           body: model.getObjectByName("BodyJoint") ?? null,
           neck: model.getObjectByName("NeckJoint") ?? null,
@@ -525,6 +539,8 @@ export function useFlightScene({
     loadBirdRef.current = loadBird;
     requestShadowUpdateRef.current = requestShadowUpdate;
     loadBird(birdTraits, false);
+    // The city, sky, weather and airflow effects exist now, hidden ones too.
+    void shaderWarmUp.run();
 
     let maxFrameMs = 0;
     let longFrames = 0;
@@ -553,6 +569,7 @@ export function useFlightScene({
         landmarkModules: (scene.userData.landmarkModuleStats as Record<string, LandmarkModuleStats> | undefined) ?? {},
         trafficVehicles: trafficSimulation?.vehicleCount ?? 0,
         trafficTickHz: trafficSimulation?.tickHz ?? 0,
+        ...(import.meta.env.DEV ? { lateShaderPrograms: shaderWarmUp.lateLinks(), sectorUploads: sectorUploads.stats() } : {}),
         landing: {
           speed,
           perch: (landingCommit ?? approachPerch ?? nearestPerch)?.label ?? null,
@@ -1817,6 +1834,7 @@ export function useFlightScene({
         smoothedHighAmount = THREE.MathUtils.lerp(smoothedHighAmount, highStage1, highAlpha);
       }
       if (flyingRef.current && !wasFlying) {
+        if (import.meta.env.DEV) shaderWarmUp.markTakeoff();
         takeoffBlend = reducedMotion ? 1 : 0;
         if (!reducedMotion) {
           camera.position.copy(crow.position)
@@ -2350,6 +2368,8 @@ export function useFlightScene({
         shadowCrowScale = crow.scale.x;
         shadowBirdLift = birdModel?.position.y ?? 0;
       }
+      // Uploads nearby world buffers in whatever this frame has left.
+      sectorUploads.warm(timestamp, visibilityAnchor.x, visibilityAnchor.z, shadowPassThisFrame, vsyncPaced);
       if (diagnosticFrame % 30 === 0) {
         renderer.domElement.dataset.calls = renderer.info.render.calls.toString();
         renderer.domElement.dataset.triangles = renderer.info.render.triangles.toString();
@@ -2404,6 +2424,8 @@ export function useFlightScene({
       window.removeEventListener("orientationchange", applyViewportSize);
       reducedMotionQuery.removeEventListener("change", onReducedMotionChange);
       resizeObserver.disconnect();
+      shaderWarmUp.dispose();
+      sectorUploads.dispose();
       releaseSceneResources(scene);
       scene.clear();
       renderer.dispose();

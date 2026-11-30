@@ -163,6 +163,11 @@ function sectorListFor(scene: THREE.Scene) {
   return sectors;
 }
 
+/** The scene's registered sectors: a live list, for reading only. */
+export function registeredWorldSectors(scene: THREE.Scene): readonly WorldSector[] {
+  return sectorLists.get(scene) ?? [];
+}
+
 /** Start culling a fitted sector. Registering a registered sector does nothing. */
 export function registerWorldSector(scene: THREE.Scene, sector: WorldSector) {
   if (sector.slot >= 0) return;

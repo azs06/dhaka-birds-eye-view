@@ -259,9 +259,13 @@ export function createFoliageCardGeometry() {
  * A per-mesh view of a shared instanced geometry with per-instance tree data
  * added, such as `bevTreeRoot` (root x, ground y, z and the tree's full
  * height) and `bevLamp`. The shared vertex attributes are the same objects,
- * so their GPU buffers upload once.
+ * so their GPU buffers upload once. Per-instance data may be separate
+ * InstancedBufferAttributes or views into one InstancedInterleavedBuffer.
  */
-export function withTreeRoots(base: THREE.BufferGeometry, perInstance: Record<string, THREE.InstancedBufferAttribute>) {
+export function withTreeRoots(
+  base: THREE.BufferGeometry,
+  perInstance: Record<string, THREE.InstancedBufferAttribute | THREE.InterleavedBufferAttribute>,
+) {
   const geometry = new THREE.BufferGeometry();
   geometry.setIndex(base.index);
   for (const [name, attribute] of Object.entries(base.attributes)) geometry.setAttribute(name, attribute);

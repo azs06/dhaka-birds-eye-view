@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import type { BuildingCollider } from "../colliders";
+import { forgetSectorUploads } from "../sector-uploads";
 import { registerWorldSector, unregisterWorldSector, type WorldSector } from "../world-sectors";
 
 export type ProceduralDistrictTile = {
@@ -78,6 +79,8 @@ export function setProceduralTileDetail(scene: THREE.Scene, tile: ProceduralDist
     unregisterWorldSector(scene, tile.sector);
   }
   for (const child of tile.group.children) child.visible = detail === 2 || child === tile.buildings;
+  // Its trees join the buildings: their buffers still need uploading.
+  if (detail === 2) forgetSectorUploads(tile.sector);
   // The sector was fitted with the tile at full detail, when its buildings and
   // trees cast. In the far ring nothing in it casts, so it must not be held
   // visible for shadow passes: off-camera far tiles would be visited and

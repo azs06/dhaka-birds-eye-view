@@ -35,6 +35,17 @@ export type BirdFlightWindow = Window & {
     landmarkModules: Record<string, LandmarkModuleStats>;
     trafficVehicles: number;
     trafficTickHz: number;
+    /**
+     * Development builds only: shader programs a draw had to link since the
+     * last take-off, i.e. variants the warm-up missed (each one a hitch).
+     * Stays empty while warm-up covers everything the flight draws.
+     */
+    lateShaderPrograms?: { name: string; cacheKey: string }[];
+    /**
+     * Development builds only: bytes of world buffers uploaded ahead of
+     * their first draw, and sectors near the bird still queued for it.
+     */
+    sectorUploads?: { uploadedBytes: number; queuedSectors: number };
     /** Live landing-approach state, for tuning the flare without a debugger. */
     landing: {
       speed: number;

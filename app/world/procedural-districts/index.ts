@@ -89,6 +89,28 @@ export async function addProceduralDistrictTiles(
     scene.userData.proceduralTileVisibilityRadius = visibilityRadius;
     scene.userData.treePerchGrid = treePerchGrid;
   };
+  /**
+   * One never-drawn mesh per shape a tile mesh is drawn in, for shader
+   * warm-up: what three keys a program on (instanced, with per-instance
+   * colour, these materials and geometries, casting) matches buildTile's
+   * meshes, in both crown states, so every tile variant compiles before any
+   * tile is attached or wears leaf cards. Nothing here owns GPU resources.
+   */
+  const warmUpSamples = () => {
+    const sample = (geometry: THREE.BufferGeometry, material: THREE.Material) => {
+      const mesh = new THREE.InstancedMesh(geometry, material, 0);
+      mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(0), 3);
+      mesh.castShadow = true;
+      return mesh;
+    };
+    const samples = [
+      sample(unitBox, buildingMaterial),
+      sample(trunkGeometry, trunkMaterial),
+      sample(foliageGeometry, foliageMaterial),
+    ];
+    if (foliageCardGeometry && foliageCardMaterial) samples.push(sample(foliageCardGeometry, foliageCardMaterial));
+    return samples;
+  };
   const dispose = () => {
     outerDisposed = true;
     for (const tile of tiles) {
@@ -115,5 +137,5 @@ export async function addProceduralDistrictTiles(
     trunkMaterial.dispose();
     foliageMaterial.dispose();
   };
-  return { colliders, reveal, dispose, buildOuterTiles };
+  return { colliders, reveal, dispose, buildOuterTiles, warmUpSamples };
 }

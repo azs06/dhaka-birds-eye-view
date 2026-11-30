@@ -763,10 +763,23 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
     buildings.receiveShadow = true;
     group.add(buildings);
   }
-  const instanceData = (roots: number[], lamps: number[]) => ({
-    bevTreeRoot: new THREE.InstancedBufferAttribute(new Float32Array(roots), 4),
-    bevLamp: new THREE.InstancedBufferAttribute(new Float32Array(lamps), 4),
-  });
+  // A tree's root and lamp share one GPU buffer, eight floats per instance:
+  // one upload instead of two when the tile is first drawn, same values.
+  const instanceData = (roots: number[], lamps: number[]) => {
+    const count = roots.length / 4;
+    const packed = new Float32Array(count * 8);
+    for (let index = 0; index < count; index++) {
+      for (let k = 0; k < 4; k++) {
+        packed[index * 8 + k] = roots[index * 4 + k];
+        packed[index * 8 + 4 + k] = lamps[index * 4 + k];
+      }
+    }
+    const buffer = new THREE.InstancedInterleavedBuffer(packed, 8);
+    return {
+      bevTreeRoot: new THREE.InterleavedBufferAttribute(buffer, 4, 0),
+      bevLamp: new THREE.InterleavedBufferAttribute(buffer, 4, 4),
+    };
+  };
   const trunkCount = trunkMatrices.length / 16;
   if (trunkCount > 0) {
     const trunks = new THREE.InstancedMesh(withTreeRoots(trunkGeometry, instanceData(trunkRoots, trunkLamps)), trunkMaterial, trunkCount);
