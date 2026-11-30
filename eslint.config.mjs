@@ -12,6 +12,11 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Build output and local tooling scratch:
+    "dist/**",
+    ".vinext/**",
+    ".wrangler/**",
+    ".playwright-mcp/**",
   ]),
 ]);
 

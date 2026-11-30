@@ -2,9 +2,9 @@
 // ================================
 // One landmark = one file, app/landmarks/<key>.ts, default-exporting a
 // LandmarkModule. The registry (./index.ts) already imports every key, and
-// app/BirdFlight.tsx reads everything it needs from the module, so a new
+// the game reads everything it needs from the module, so a new
 // landmark is added by replacing the `null` stub in its own file and touching
-// NOTHING else (not index.ts, not BirdFlight.tsx, not i18n.ts).
+// NOTHING else (not index.ts, not app/world/, not i18n.ts).
 //
 //   import { headingFromBearing, type LandmarkModule } from "./kit";
 //   const landmark: LandmarkModule = {
@@ -23,7 +23,7 @@
 //   export default landmark;
 //
 // Import nothing but "./kit" (its types and the pure helper headingFromBearing).
-// Never import "three" or BirdFlight: THREE comes in as `kit.THREE`, and
+// Never import "three" or game code: THREE comes in as `kit.THREE`, and
 // build() is the only place THREE objects may be created (nothing at module
 // scope — the scene is rebuilt and its geometry disposed).
 //
@@ -152,7 +152,7 @@
 // colours, real proportions (OSM footprint, photo for heights and colours).
 // Offset coplanar faces by ≥ 0.05 m so they do not z-fight. Look at the
 // "shapla-chattar", "gulshan-central-mosque" and "kamalapur-station" branches
-// in BirdFlight.tsx (grep `landmark.kind === "…"`) and ./dhaka-gate.ts.
+// in app/world/dhaka-landmarks/builders/ (one file per kind) and ./dhaka-gate.ts.
 //
 // CHECK YOUR OWN FILE ONLY
 //   npx tsc --noEmit --incremental false -p . 2>&1 | grep "app/landmarks/<key>" ; npx eslint app/landmarks/<key>.ts

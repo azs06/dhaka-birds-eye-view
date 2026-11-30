@@ -2,7 +2,7 @@
  * GROUND INFRASTRUCTURE: the old Tejgaon airfield and the two intercity bus
  * terminals. Data only; the meshes are built by the "tejgaon-airport",
  * "sayedabad-bus-terminal" and "gabtoli-bus-terminal" landmark branches in
- * BirdFlight.tsx.
+ * dhaka-landmarks/builders/.
  *
  * Every chain is [lat, lon] read from OpenStreetMap (Overpass, 2026-11-26) and
  * simplified to about 1.5 m, so nothing here depends on which map source the

@@ -2,7 +2,7 @@
 // glyph works on the warm glass, on the paper selection and on brick.
 
 import type { ReactNode } from "react";
-import type { Bird } from "./birds";
+import type { Bird } from "../flight/birds";
 
 export type HudIconName =
   | "brand" | "sun" | "moon" | "rain" | "cloud" | "storm" | "fog"
