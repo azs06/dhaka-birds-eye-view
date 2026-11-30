@@ -300,7 +300,7 @@ type AirflowVfx = {
 };
 type WeatherVfx = {
   apply: (weather: WeatherSnapshot) => void;
-  update: (dt: number, anchor: THREE.Vector3, paused: boolean, isoSpan?: number) => void;
+  update: (dt: number, anchor: THREE.Vector3, paused: boolean, isoSpan?: number, altitude?: number) => void;
   /** Horizontal air movement in world units per second, for pushing the bird. */
   readWind: (target: THREE.Vector3) => THREE.Vector3;
   /** Local Dhaka hour to render the sky at, or null to follow the real clock. */
@@ -359,21 +359,56 @@ const CRUISE_SPEED = 29;
 const BOOST_SPEED = 54;
 const DEFAULT_FLIGHT_ALTITUDE = 130;
 const MIN_FLIGHT_ALTITUDE = 10;
-const MAX_FLIGHT_ALTITUDE = 650;
 // True isometric elevation arctan(1 / sqrt(2)) ≈ 35.264°: sin = 1/sqrt(3), cos = sqrt(2/3).
 const ISO_PITCH_SIN = 1 / Math.sqrt(3);
 const ISO_PITCH_COS = Math.sqrt(2 / 3);
 const ISO_CAMERA_DISTANCE = 1_650;
-// The lowest puff bottom sits about 30 m below a cloud's origin at full
-// weather scale, so this keeps about 100 m between the clouds and the bird at
-// the ceiling, and about 84 m above a level chase camera there.
-const CLOUD_BASE_ALTITUDE = MAX_FLIGHT_ALTITUDE + 130;
+// The cloud layer is pinned in the sky and the flight ceiling is worked out
+// from it, so the bird can climb through the clouds and level off above them.
+// Cloud origins fill the band from the base up through the layer depth; the
+// lowest puff bottom hangs about 30 m under an origin at full weather scale.
+const CLOUD_BASE_ALTITUDE = 780;
 const CLOUD_LAYER_DEPTH = 260;
+// How far a puff's top can stand above its cloud's origin: the builder lifts a
+// puff by up to 14 m and gives it a half-height of up to 24 m, and overcast
+// weather scales the whole cloud by up to 1.24.
+const CLOUD_PUFF_RISE = Math.ceil((14 + 24) * 1.24);
+// Clear air between the highest possible cloud top and the ceiling. It is
+// deeper than CEILING_EASE_DEPTH, so the climb only starts to ease once the
+// bird, and the chase camera riding above it, are out of the tops.
+const CLOUD_TOP_CLEARANCE = 112;
+const MAX_FLIGHT_ALTITUDE = CLOUD_BASE_ALTITUDE + CLOUD_LAYER_DEPTH + CLOUD_PUFF_RISE + CLOUD_TOP_CLEARANCE;
+// Rain falls out of the cloud layer: 1 below the base, 0 once above the
+// highest cloud origin. Rain streaks and the rain bed in the mix both use it.
+const rainBelowClouds = (altitude: number) =>
+  1 - THREE.MathUtils.smoothstep(altitude, CLOUD_BASE_ALTITUDE, CLOUD_BASE_ALTITUDE + CLOUD_LAYER_DEPTH);
 // Clouds wrap within this distance of the camera on both axes, so the sky
 // stays populated anywhere in the flight area.
 const CLOUD_FIELD_RADIUS = 2800;
 // Clouds fade to nothing over this outer band of the field before they wrap.
 const CLOUD_EDGE_FADE = 400;
+// A cloud also thins out as the camera closes on one of its puffs and is gone
+// just before the camera would touch it: the puffs are single-sided shells, so
+// from inside they would otherwise clip against the near plane and then vanish.
+const CLOUD_NEAR_FADE_START = 45;
+const CLOUD_NEAR_FADE_END = 6;
+// The haze was tuned for views from this height and below. Higher up it thins
+// in step with the longer sightline to the ground, so the city reads from the
+// ceiling as it does from here.
+const HAZE_REFERENCE_ALTITUDE = 650;
+// ...but never below this density, which on a clear day still veils the edge
+// of the ground plane beyond the flight bounds and hides the camera's 8 km far
+// plane. Weather whose own haze is already thinner, as at night, is left as is.
+const MIN_THINNED_HAZE_DENSITY = 0.0003;
+// The isometric camera's sightline to the ground at the haze reference
+// altitude; a longer one thins the haze to match in the same way.
+const ISO_HAZE_REFERENCE_REACH = 2_550;
+// Above this height the isometric view widens and its centre sinks toward the
+// midpoint between the bird and the street, reaching the ceiling span at the
+// ceiling, so the drop-pin's ground marker stays in frame under a high bird.
+// The ceiling span still keeps the frame's far corners inside the loaded tiles.
+const ISO_HIGH_FRAMING_START = 650;
+const ISO_CEILING_SPAN = 1_200;
 const CEILING_EASE_DEPTH = 90;
 // Descent eases out over the last stretch above the floor, so the bird levels
 // off into a skim instead of hitting the floor and being kicked back up.
@@ -2425,6 +2460,11 @@ function createWeatherVfx(
   scene.add(lightning);
 
   let activeDrops = 0;
+  // What the weather asks of the rain; update() dims both by how far the bird
+  // has climbed out of the cloud layer.
+  let raining = false;
+  let rainOpacity = 0;
+  let dropletOpacity = 0;
   let mode: WeatherMode = "cloudy";
   let windX = 0;
   let windZ = 0;
@@ -2451,7 +2491,7 @@ function createWeatherVfx(
     currentWeather = weather;
     mode = weather.mode;
     const cloudAmount = clamp(weather.cloudCover / 100, 0, 1);
-    const raining = mode === "drizzle" || mode === "rain" || mode === "storm";
+    raining = mode === "drizzle" || mode === "rain" || mode === "storm";
     const rainStrength = mode === "drizzle"
       ? 0.24
       : mode === "rain"
@@ -2462,11 +2502,9 @@ function createWeatherVfx(
     activeDrops = Math.round(maxDrops * rainStrength);
     rainGeometry.setDrawRange(0, activeDrops * 2);
     dropletGeometry.setDrawRange(0, activeDrops);
-    rain.visible = raining;
-    droplets.visible = raining;
-    rainMaterial.opacity = 0.14 + rainStrength * 0.32;
+    rainOpacity = 0.14 + rainStrength * 0.32;
     rainMaterial.color.set(mode === "storm" ? 0xc6e2ee : 0xb4d6de);
-    dropletMaterial.uniforms.uOpacity.value = 0.14 + rainStrength * 0.28;
+    dropletOpacity = 0.14 + rainStrength * 0.28;
     dropletMaterial.uniforms.uColor.value.set(mode === "storm" ? 0xd4eaf2 : 0xbcdde3);
     renderer.domElement.dataset.rainStrength = rainStrength.toFixed(2);
     renderer.domElement.dataset.rainDrops = activeDrops.toString();
@@ -2659,18 +2697,28 @@ function createWeatherVfx(
       skyHourOverride = hour;
       apply(currentWeather);
     },
-    update(dt, anchor, paused, isoSpan = 0) {
+    update(dt, anchor, paused, isoSpan = 0, altitude = anchor.y) {
       daylightRefreshClock -= dt;
       if (daylightRefreshClock <= 0) {
         daylightRefreshClock = 30;
         apply(currentWeather);
       }
+      // Above the clouds there is nothing overhead to rain: the streaks thin
+      // out as the bird climbs through the layer and stop at its top.
+      const rainFade = rainBelowClouds(altitude);
+      rain.visible = raining && rainFade > 0.002;
+      droplets.visible = rain.visible;
+      rainMaterial.opacity = rainOpacity * rainFade;
+      dropletMaterial.uniforms.uOpacity.value = dropletOpacity * rainFade;
       const rainScale = isoSpan > 0 ? Math.max(1, (isoSpan * 1.9) / 300) : 1;
       rain.scale.setScalar(rainScale);
       droplets.scale.setScalar(rainScale);
       rain.position.copy(anchor);
       droplets.position.copy(anchor);
-      stars.position.set(anchor.x, 0, anchor.z);
+      // The star dome rides at the viewer's height. Left on the ground, its
+      // lowest stars sink below eye level near the ceiling and show in front
+      // of the far city.
+      stars.position.copy(anchor);
       if (!paused && rain.visible) {
         for (let index = 0; index < activeDrops; index++) {
           const drop = drops[index];
@@ -5501,6 +5549,8 @@ function createFlightAudio(): FlightAudio {
   let harmonyTimer = 0;
   let harmonyStep = 0;
   let weatherRainStrength = 0;
+  // 1 under the clouds, 0 above them: rain is only heard where it falls.
+  let rainAltitudeFade = 1;
   let nearness = 0;
   let skyCalm = 0.65;
   let lastWingAt = 0;
@@ -5834,7 +5884,7 @@ function createFlightAudio(): FlightAudio {
     sway(context, windAirGain.gain, 0.09, 0.01);
 
     const rainSource = loop(context, 6.8, 0.68);
-    rainGain = level(context, weatherRainStrength * 0.36);
+    rainGain = level(context, weatherRainStrength * 0.36 * rainAltitudeFade);
     rainSource.connect(filter(context, "highpass", 420, 0.2)).connect(filter(context, "lowpass", 2_600, 0.25)).connect(rainGain).connect(mix);
 
     const waterSource = loop(context, 5.6, 0.84);
@@ -5997,6 +6047,14 @@ function createFlightAudio(): FlightAudio {
       rumble.stop(startAt + 6.8);
     },
     setFlight(speed, altitude, verticalSpeed, resting = false) {
+      // Climbing out of the top of the cloud layer leaves the rain behind.
+      // Tracked before the mix exists, so a take-off above the clouds starts
+      // with the rain bed already silent; the ends of the fade are always
+      // applied exactly so no trace of rain is left over the tops.
+      const rainFade = rainBelowClouds(altitude);
+      const rainFadeChanged = rainFade !== rainAltitudeFade
+        && (rainFade === 0 || rainFade === 1 || Math.abs(rainFade - rainAltitudeFade) > 0.004);
+      if (rainFadeChanged) rainAltitudeFade = rainFade;
       if (!context || !windLowGain || !windAirGain || !windAirFilter || !waterGain || !cityGain || !washGain || !natureGain || !streetGain) return;
       const now = context.currentTime;
       // Standing on a perch there is only a gentle breeze; in open flight the
@@ -6019,6 +6077,7 @@ function createFlightAudio(): FlightAudio {
       // city is duller as well as quieter from high up.
       cityFilter?.frequency.setTargetAtTime(170 + nearness * 190, now, 0.9);
       washFilter?.frequency.setTargetAtTime(340 + nearness * 260, now, 0.9);
+      if (rainFadeChanged) rainGain?.gain.setTargetAtTime(weatherRainStrength * 0.36 * rainAltitudeFade, now, 0.6);
     },
     setWeather(mode, precipitation) {
       weatherRainStrength = mode === "storm"
@@ -6029,7 +6088,7 @@ function createFlightAudio(): FlightAudio {
             ? 0.26
             : 0;
       if (!context || !rainGain) return;
-      rainGain.gain.setTargetAtTime(weatherRainStrength * 0.36, context.currentTime, 1.6);
+      rainGain.gain.setTargetAtTime(weatherRainStrength * 0.36 * rainAltitudeFade, context.currentTime, 1.6);
     },
     setRadioDucking(active) {
       radioDucking = active;
@@ -15650,9 +15709,10 @@ function addCity(scene: THREE.Scene) {
   scene.userData.perches = perches;
   scene.userData.perchMarkers = perchMarkers;
 
-  // Clouds float above the flight ceiling so the bird always sees them from
-  // below. Seen from above, the flattened puffs read as white patches painted
-  // on the ground that hide the buildings under them.
+  // Clouds float in a band the bird can climb through and fly above (see
+  // CLOUD_BASE_ALTITUDE). The perspective cameras give them parallax from any
+  // side. The isometric camera has none, so there the flattened puffs read as
+  // white patches painted on the ground and the frame loop hides them.
   const clouds: THREE.Group[] = [];
   const puffGeometry = new THREE.SphereGeometry(1, 18, 12);
   for (let i = 0; i < 14; i++) {
@@ -17101,8 +17161,14 @@ void main() {`,
     const spawnParams = new URLSearchParams(window.location.search);
     const spawnLat = Number(spawnParams.get("lat")) || 23.7595;
     const spawnLon = Number(spawnParams.get("lon")) || 90.4105;
-    // Clamped so a shared link can't start the bird above the ceiling, inside the clouds.
-    const spawnAlt = clamp(Number(spawnParams.get("alt")) || DEFAULT_FLIGHT_ALTITUDE, MIN_FLIGHT_ALTITUDE, MAX_FLIGHT_ALTITUDE);
+    // Clamped so a shared link can't start the bird above the ceiling.
+    // A missing or unreadable value takes the default; an explicit 0 is a number
+    // and clamps to the floor.
+    const spawnAltParam = spawnParams.get("alt")?.trim();
+    const spawnAltValue = spawnAltParam ? Number(spawnAltParam) : NaN;
+    const spawnAlt = Number.isFinite(spawnAltValue)
+      ? clamp(spawnAltValue, MIN_FLIGHT_ALTITUDE, MAX_FLIGHT_ALTITUDE)
+      : DEFAULT_FLIGHT_ALTITUDE;
     const spawnWorld = coordinatesToWorld(spawnLat, spawnLon);
     crow.position.set(spawnWorld.x, spawnAlt, spawnWorld.y);
     NIGHT_WINDOW_FOCUS.value.set(spawnWorld.x, spawnWorld.y);
@@ -18466,13 +18532,6 @@ void main() {`,
         highStage1 = THREE.MathUtils.lerp(highStage1, rawHighAmount, highAlpha);
         smoothedHighAmount = THREE.MathUtils.lerp(smoothedHighAmount, highStage1, highAlpha);
       }
-      if (scene.fog instanceof THREE.FogExp2 && typeof scene.userData.baseFogDensity === "number") {
-        // The isometric camera sits 1.65 km out so tall towers never clip its near
-        // plane; 0.3× keeps clear days crisp (~4% haze) while preserving fog and storm veils.
-        scene.fog.density = isIsometric
-          ? (scene.userData.baseFogDensity as number) * 0.3
-          : (scene.userData.baseFogDensity as number) * (1 - smoothedHighAmount * 0.22);
-      }
       if (flyingRef.current && !wasFlying) {
         takeoffBlend = reducedMotion ? 1 : 0;
         if (!reducedMotion) {
@@ -18565,7 +18624,11 @@ void main() {`,
           desiredTarget.copy(crow.position);
         } else {
           desiredTarget.copy(crow.position).addScaledVector(horizontalForward, 18 + speedAmount * 12);
-          desiredTarget.y = Math.max(crow.position.y * 0.52, crow.position.y - smoothedOrthoSpan * 0.18);
+          desiredTarget.y = THREE.MathUtils.lerp(
+            Math.max(crow.position.y * 0.52, crow.position.y - smoothedOrthoSpan * 0.18),
+            crow.position.y * 0.5,
+            THREE.MathUtils.smoothstep(crow.position.y, ISO_HIGH_FRAMING_START, MAX_FLIGHT_ALTITUDE),
+          );
         }
       }
       const camFollowAlpha = 1 - Math.pow(0.875, dt * 60);
@@ -18580,12 +18643,13 @@ void main() {`,
         const unitCos = Math.cos(smoothedIsoAzimuth);
         const unitSin = Math.sin(smoothedIsoAzimuth);
         const altZoom = THREE.MathUtils.smoothstep(crow.position.y, 24, 520);
-        const baseSpan = THREE.MathUtils.lerp(245, 720, Math.pow(altZoom, 0.82));
+        const highZoom = THREE.MathUtils.smoothstep(crow.position.y, ISO_HIGH_FRAMING_START, MAX_FLIGHT_ALTITUDE);
+        const baseSpan = THREE.MathUtils.lerp(245, 720, Math.pow(altZoom, 0.82)) + highZoom * (ISO_CEILING_SPAN - 720);
         const targetOrthoSpan = inspectionTarget
           ? clamp(inspectionCameraOffset * 1.45, 220, 1_150)
           : restingRef.current
             ? 215
-            : clamp(baseSpan - approachBlend * 75 - (braking ? 30 : 0) + (boost ? 45 : 0), 210, 780);
+            : clamp(baseSpan - approachBlend * 75 - (braking ? 30 : 0) + (boost ? 45 : 0), 210, THREE.MathUtils.lerp(780, ISO_CEILING_SPAN, highZoom));
         smoothedOrthoSpan = reducedMotion
           ? targetOrthoSpan
           : THREE.MathUtils.lerp(smoothedOrthoSpan, targetOrthoSpan, 1 - Math.exp(-3.2 * dt));
@@ -18662,8 +18726,29 @@ void main() {`,
           + THREE.MathUtils.euclideanModulo(cloud.position.z - camera.position.z + CLOUD_FIELD_RADIUS, cloudFieldSpan);
         const edgeDistance = Math.max(Math.abs(cloud.position.x - camera.position.x), Math.abs(cloud.position.z - camera.position.z));
         const edgeFade = 1 - THREE.MathUtils.smoothstep(edgeDistance, CLOUD_FIELD_RADIUS - CLOUD_EDGE_FADE, CLOUD_FIELD_RADIUS);
+        // Only a cloud the camera is right beside, inside or skimming needs the
+        // per-puff check: how much clear air is left between the camera and
+        // the nearest puff's surface.
+        let nearFade = 1;
+        const cloudDy = camera.position.y - cloud.position.y;
+        if (edgeDistance < 300 && Math.abs(cloudDy) < 140) {
+          const cloudScale = cloud.scale.x;
+          let clearAir = CLOUD_NEAR_FADE_START;
+          for (const puff of cloud.children) {
+            const dx = camera.position.x - (cloud.position.x + puff.position.x * cloudScale);
+            const dy = cloudDy - puff.position.y * cloudScale;
+            const dz = camera.position.z - (cloud.position.z + puff.position.z * cloudScale);
+            const shell = Math.hypot(
+              dx / (puff.scale.x * cloudScale),
+              dy / (puff.scale.y * cloudScale),
+              dz / (puff.scale.z * cloudScale),
+            );
+            clearAir = Math.min(clearAir, shell > 1 ? Math.hypot(dx, dy, dz) * (1 - 1 / shell) : 0);
+          }
+          nearFade = THREE.MathUtils.smoothstep(clearAir, CLOUD_NEAR_FADE_END, CLOUD_NEAR_FADE_START);
+        }
         const material = (cloud.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>).material;
-        material.opacity = (cloud.userData.weatherOpacity ?? 0.55) * edgeFade;
+        material.opacity = (cloud.userData.weatherOpacity ?? 0.55) * edgeFade * nearFade;
       }
       const diveFovRush = clamp(-verticalSpeed / 22, 0, 1) * 2.2;
       const climbFovTighten = clamp(verticalSpeed / 20, 0, 1) * 0.8;
@@ -18679,7 +18764,31 @@ void main() {`,
       crow.updateMatrixWorld(true);
       const activeCamera = isIsometric ? orthoCamera : camera;
       airflowVfx.update(dt, velocityVec, activeCamera.position, speedAmount, verticalSpeed, boost, active, reducedMotion);
-      weatherVfx.update(dt, isIsometric ? cameraTarget : crow.position, pausedRef.current, isIsometric ? smoothedOrthoSpan : 0);
+      // While a landmark is inspected the weather follows the view there, so the
+      // rain and the star dome sit round the camera, not round the distant bird.
+      const weatherAnchor = isIsometric ? cameraTarget : inspectionTarget ? camera.position : crow.position;
+      weatherVfx.update(dt, weatherAnchor, pausedRef.current, isIsometric ? smoothedOrthoSpan : 0, inspectionTarget ? inspectionTarget.y : crow.position.y);
+      // Set after the weather update, whose periodic refresh writes the plain
+      // weather density back, and after the camera has settled for this frame.
+      if (scene.fog instanceof THREE.FogExp2 && typeof scene.userData.baseFogDensity === "number") {
+        const baseFogDensity = scene.userData.baseFogDensity as number;
+        if (isIsometric) {
+          // The isometric camera sits 1.65 km out so tall towers never clip its near
+          // plane; 0.3× keeps clear days crisp (~4% haze) while preserving fog and storm veils.
+          // Its sightline to the ground keeps growing with the target's height.
+          const isoReach = ISO_CAMERA_DISTANCE + Math.max(0, cameraTarget.y) / ISO_PITCH_SIN;
+          scene.fog.density = baseFogDensity * 0.3 * Math.min(1, ISO_HAZE_REFERENCE_REACH / isoReach);
+        } else {
+          const highFogDensity = baseFogDensity * (1 - smoothedHighAmount * 0.22);
+          // The viewer's height, not the bird's: inspecting a landmark drops the
+          // camera to the city while the bird may still be above the clouds.
+          const sightlineThinning = Math.min(1, HAZE_REFERENCE_ALTITUDE / Math.max(MIN_FLIGHT_ALTITUDE, camera.position.y));
+          scene.fog.density = Math.max(
+            highFogDensity * sightlineThinning,
+            Math.min(highFogDensity, MIN_THINNED_HAZE_DENSITY),
+          );
+        }
+      }
 
       if (speedRef.current) speedRef.current.textContent = localDigits(locale, Math.round(speed));
       if (altitudeRef.current) altitudeRef.current.textContent = localDigits(locale, Math.round(crow.position.y));
