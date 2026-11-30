@@ -26,7 +26,10 @@ import { addRoadNetworkMeshes, proceduralFallbackRoads } from "../world/roads";
 import { createSectorUploadWarmer } from "../world/sector-uploads";
 import type { TrafficSimulation } from "../world/traffic";
 import type { MapPoint, MapStatus, OsmMapData, WaterRibbon, WorldLabelEntry } from "../world/types";
-import { type BirdRigJoints, buildWingChain, disposeBirdModel, emptyRigJoints, mergeRigidBirdParts } from "./bird-rig";
+import {
+  applyFlightPose, type BirdRigJoints, buildBirdRig, captureClipPose, disposeBirdModel, emptyRigJoints, type FlightPose,
+  mergeRigidBirdParts, restoreClipPose,
+} from "./bird-rig";
 import { type Bird, type BirdId, birdById, readBird } from "./birds";
 import { CAMERA_MODES, type CameraMode } from "./camera-mode";
 import { BIRD_SHADOW_HEIGHT_MARGIN, BIRD_SHADOW_MAX_HEIGHT, BOOST_SPEED, BRAKE_SPEED, CEILING_EASE_DEPTH, CLOUD_EDGE_FADE, CLOUD_FIELD_RADIUS, CLOUD_NEAR_FADE_END, CLOUD_NEAR_FADE_START, CRUISE_SPEED, DEFAULT_FLIGHT_ALTITUDE, FLIGHT_AUDIO_MS, FLOOR_EASE_DEPTH, FPS_READOUT_WINDOW_MS, FRAME_PACING_TOLERANCE, FRAME_RESYNC_MS, HAZE_REFERENCE_ALTITUDE, ISO_CAMERA_DISTANCE, ISO_CEILING_SPAN, ISO_HAZE_REFERENCE_REACH, ISO_HIGH_FRAMING_START, ISO_PITCH_COS, ISO_PITCH_SIN, LABEL_FADE_MS, LANDING_APPROACH_COS, LANDING_APPROACH_RADIUS, LANDING_APPROACH_SPEED, LANDING_CAPTURE_DISTANCE, LANDING_COMMIT_SPEED, LANDING_FLARE_RADIUS, LANDING_FLARE_SPEED, LANDMARK_LANDING_RADIUS, MAP_BIRD_TURN_STEP, MAP_CANVAS_PX, MAX_FLIGHT_ALTITUDE, MIN_CEILING_CLIMB_SPEED, MIN_FLIGHT_ALTITUDE, MIN_THINNED_HAZE_DENSITY, PAUSED_FRAME_MS, PLACE_LOOKUP_MS, SHADOW_REFRESH_MS, TILE_DETAIL_MS, TITLE_FRAME_MS, TREE_LANDING_RADIUS, TREE_PERCH_CELL_SIZE, UNFOCUSED_FRAME_MS, WIND_DRIFT_SCALE, WORLD_SHADOW_COALESCE_MS } from "./constants";
@@ -493,14 +496,7 @@ export function useFlightScene({
         // Three.js keeps the compiled toon program warm instead of recompiling.
         if (previousModel) disposeBirdModel(previousModel);
         void shaderWarmUp.run();
-        rigJoints = {
-          body: model.getObjectByName("BodyJoint") ?? null,
-          neck: model.getObjectByName("NeckJoint") ?? null,
-          head: model.getObjectByName("HeadJoint") ?? null,
-          tail: model.getObjectByName("TailJoint") ?? null,
-          wingL: buildWingChain(model, "L", -1),
-          wingR: buildWingChain(model, "R", 1),
-        };
+        rigJoints = buildBirdRig(model);
         airflowVfx.setWingtips(rigJoints.wingL?.tipAnchor ?? null, rigJoints.wingR?.tipAnchor ?? null);
         birdTraits = bird;
         flightAudio.setBird(bird.id);
@@ -624,6 +620,7 @@ export function useFlightScene({
     let climbPose = 0;
     let flarePose = 0;
     let bankPose = 0;
+    const flightPose: FlightPose = { dive: 0, flare: 0, climb: 0, bank: 0, inFlight: 0, flapWeight: 0, flapKick: 0, strokeWave: 0 };
     let smoothedFlapRate = 0.78;
     let strokeLiftSignal = 0;
     let flapKick = 0;
@@ -732,8 +729,6 @@ export function useFlightScene({
     const windDrift = new THREE.Vector3();
     const targetQuat = new THREE.Quaternion();
     const euler = new THREE.Euler(0, 0, 0, "YXZ");
-    const postureQuat = new THREE.Quaternion();
-    const postureEuler = new THREE.Euler(0, 0, 0, "YXZ");
     const cameraTarget = new THREE.Vector3();
     let inspectionTarget: THREE.Vector3 | null = null;
     let inspectionCameraOffset = 120;
@@ -1523,16 +1518,16 @@ export function useFlightScene({
         // Sound each wingbeat softly when actively flapping or climbing; steady
         // cruise gliding stays peaceful instead of clicking on every cycle.
         const flapPhaseBefore = flapAction.time;
+        restoreClipPose(rigJoints);
         mixer.update(dt);
+        captureClipPose(rigJoints);
         const flapPhase = flapAction.time;
         const crossedDownstroke = flapPhaseBefore <= flapPhase
           ? flapPhaseBefore < 0.42 && flapPhase >= 0.42
           : flapPhaseBefore < 0.42 || flapPhase >= 0.42;
         if (crossedDownstroke && flapWeight > 0.22 && restWeight < 0.5) flightAudio.wingbeat(0.12 + flapWeight * 0.32);
 
-        // Layer flight biomechanics over the freshly evaluated clip pose: swept
-        // M-wing stoop and furled tail in dives, cupped wings and fanned tail on
-        // flares/pull-outs, and visible downstroke body heave while climbing.
+        // Targets for the procedural layer (applyFlightPose) over the clip pose.
         const pullOut = active && verticalSpeed < -1 && verticalAccel > 3
           ? clamp((-verticalSpeed / 14) * ((verticalAccel - 3) / 18), 0, 1)
           : 0;
@@ -1551,68 +1546,15 @@ export function useFlightScene({
         const inFlight = clamp(1 - restWeight * 1.2, 0, 1);
         const strokeWave = Math.sin((flapPhase - 0.3) * Math.PI * 2);
         strokeLiftSignal = strokeWave * flapWeight * inFlight;
-
-        if (rigJoints.body) {
-          const heave = (0.09 + climbPose * 0.16 + flapKick * 0.1) * flapWeight * inFlight;
-          rigJoints.body.position.y += strokeWave * heave;
-          postureEuler.set(strokeWave * 0.038 * flapWeight * (0.4 + climbPose * 0.6) * inFlight, 0, 0, "YXZ");
-          rigJoints.body.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
-        }
-
-        const d = divePose * inFlight;
-        const f = flarePose * (1 - divePose * 0.5) * inFlight;
-        const c = climbPose * inFlight;
-        // Index the two wings rather than building [wing, side] tuples each frame.
-        for (let wingIndex = 0; wingIndex < 2; wingIndex++) {
-          const wing = wingIndex === 0 ? rigJoints.wingL : rigJoints.wingR;
-          const side = wingIndex === 0 ? -1 : 1;
-          if (!wing) continue;
-          const bankTrim = bankPose * side * inFlight;
-          postureEuler.set(
-            -0.1 * d + 0.16 * f + 0.06 * c,
-            -side * (0.28 * d - 0.08 * f - 0.04 * c),
-            side * (-0.18 * d + 0.14 * f + 0.05 * c),
-            "YXZ",
-          );
-          wing.shoulder.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
-          wing.shoulder.scale.x *= 1 - 0.16 * d + 0.04 * f;
-          wing.shoulder.scale.z *= 1 + 0.06 * d;
-
-          postureEuler.set(0.06 * f, -side * (-0.14 * d), side * (-0.06 * d + 0.06 * f), "YXZ");
-          wing.forearm.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
-
-          postureEuler.set(
-            -0.08 * d + 0.12 * f,
-            -side * (0.52 * d - 0.1 * f - bankTrim * 0.06),
-            side * (-0.12 * d + 0.08 * f),
-            "YXZ",
-          );
-          wing.hand.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
-        }
-
-        if (rigJoints.tail) {
-          rigJoints.tail.scale.set(clamp(1 - 0.28 * d + 0.3 * f + 0.16 * c, 0.68, 1.36), 1, 1);
-          postureEuler.set(
-            0.24 * f + 0.1 * c - 0.06 * d - strokeWave * 0.05 * flapWeight * inFlight,
-            -bankPose * 0.08 * inFlight,
-            -bankPose * 0.2 * inFlight,
-            "YXZ",
-          );
-          rigJoints.tail.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
-        }
-        if (rigJoints.neck) {
-          postureEuler.set(0.05 * c - 0.06 * d + 0.04 * f, 0, 0, "YXZ");
-          rigJoints.neck.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
-        }
-        if (rigJoints.head) {
-          postureEuler.set(
-            0.1 * c - 0.1 * d + 0.1 * f,
-            bankPose * 0.18 * inFlight,
-            -bankPose * 0.12 * inFlight,
-            "YXZ",
-          );
-          rigJoints.head.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
-        }
+        flightPose.dive = divePose;
+        flightPose.flare = flarePose;
+        flightPose.climb = climbPose;
+        flightPose.bank = bankPose;
+        flightPose.inFlight = inFlight;
+        flightPose.flapWeight = flapWeight;
+        flightPose.flapKick = flapKick;
+        flightPose.strokeWave = strokeWave;
+        applyFlightPose(rigJoints, flightPose);
       } else {
         strokeLiftSignal = 0;
       }

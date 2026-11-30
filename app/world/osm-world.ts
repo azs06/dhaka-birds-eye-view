@@ -422,8 +422,8 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     return null;
   }
   const trafficSimulation = createTrafficSimulation(root, data.roads);
-  // Nothing in the mapped city moves as an object (traffic moves through its
-  // instance matrices), so none of it needs its matrices re-derived per frame,
+  // Nothing in the mapped city moves as an object (traffic moves in its vertex
+  // shader, from per-vehicle poses), so none of it needs its matrices re-derived per frame,
   // nor the renderer to walk its ~1,300 objects to find that out. Nothing is
   // added under the root after this point.
   sealStaticSubtree(root);

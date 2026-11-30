@@ -7,6 +7,7 @@ type WingChain = {
   hand: THREE.Object3D;
   tipAnchor: THREE.Object3D;
 };
+type JointPose = { joint: THREE.Object3D; position: THREE.Vector3; quaternion: THREE.Quaternion; scale: THREE.Vector3 };
 type BirdRigJoints = {
   body: THREE.Object3D | null;
   neck: THREE.Object3D | null;
@@ -14,6 +15,8 @@ type BirdRigJoints = {
   tail: THREE.Object3D | null;
   wingL: WingChain | null;
   wingR: WingChain | null;
+  // The clip pose of every joint applyFlightPose writes, as of the last mixer update.
+  clipPose: JointPose[];
 };
 const emptyRigJoints = (): BirdRigJoints => ({
   body: null,
@@ -22,11 +25,21 @@ const emptyRigJoints = (): BirdRigJoints => ({
   tail: null,
   wingL: null,
   wingR: null,
+  clipPose: [],
 });
+
+// The generator names side joints "WingJoint.L" and so on, but GLTFLoader passes
+// every node name through PropertyBinding.sanitizeNodeName, which strips dots
+// (they separate node from property in a track name), so the loaded joint is
+// "WingJointL". Looking up the authored name through the same filter finds it
+// whichever form the asset uses. The clips bind through that filter too.
+const findBirdJoint = (model: THREE.Object3D, authoredName: string) =>
+  model.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(authoredName)) ?? null;
+
 const buildWingChain = (model: THREE.Object3D, suffix: "L" | "R", side: -1 | 1): WingChain | null => {
-  const shoulder = model.getObjectByName(`WingJoint.${suffix}`);
-  const forearm = model.getObjectByName(`ForearmJoint.${suffix}`);
-  const hand = model.getObjectByName(`HandJoint.${suffix}`);
+  const shoulder = findBirdJoint(model, `WingJoint.${suffix}`);
+  const forearm = findBirdJoint(model, `ForearmJoint.${suffix}`);
+  const hand = findBirdJoint(model, `HandJoint.${suffix}`);
   if (!shoulder || !forearm || !hand) return null;
   // Find the outermost primary feather tip in HandJoint space so wingtip
   // trails sit right on each species' actual wingtip regardless of span.
@@ -49,6 +62,133 @@ const buildWingChain = (model: THREE.Object3D, suffix: "L" | "R", side: -1 | 1):
   tipAnchor.position.copy(tipPos);
   hand.add(tipAnchor);
   return { shoulder, forearm, hand, tipAnchor };
+};
+
+// Call after mergeRigidBirdParts, so the tip search reads the merged hand meshes.
+const buildBirdRig = (model: THREE.Object3D): BirdRigJoints => {
+  const rig: BirdRigJoints = {
+    body: findBirdJoint(model, "BodyJoint"),
+    neck: findBirdJoint(model, "NeckJoint"),
+    head: findBirdJoint(model, "HeadJoint"),
+    tail: findBirdJoint(model, "TailJoint"),
+    wingL: buildWingChain(model, "L", -1),
+    wingR: buildWingChain(model, "R", 1),
+    clipPose: [],
+  };
+  const joints = [rig.body, rig.neck, rig.head, rig.tail];
+  for (const wing of [rig.wingL, rig.wingR]) if (wing) joints.push(wing.shoulder, wing.forearm, wing.hand);
+  for (const joint of joints) {
+    if (!joint) continue;
+    rig.clipPose.push({ joint, position: joint.position.clone(), quaternion: joint.quaternion.clone(), scale: joint.scale.clone() });
+  }
+  return rig;
+};
+
+// applyFlightPose multiplies onto whatever the mixer left in each joint, but the
+// mixer only writes a property when its blended value differs from the frame
+// before. Shoulder scale is constant in every clip, the forearm in Glide and
+// Rest, the body in Glide, so without this the offsets compound frame after
+// frame (a held dive would shrink the span 16% a frame and spin the forearm).
+// Putting back the clip pose before mixer.update means an unwritten property
+// still holds the clip's value, and a written one is overwritten anyway.
+const restoreClipPose = (rig: BirdRigJoints) => {
+  for (const pose of rig.clipPose) {
+    pose.joint.position.copy(pose.position);
+    pose.joint.quaternion.copy(pose.quaternion);
+    pose.joint.scale.copy(pose.scale);
+  }
+};
+const captureClipPose = (rig: BirdRigJoints) => {
+  for (const pose of rig.clipPose) {
+    pose.position.copy(pose.joint.position);
+    pose.quaternion.copy(pose.joint.quaternion);
+    pose.scale.copy(pose.joint.scale);
+  }
+};
+
+// Smoothed 0–1 pose blends from the frame loop (bank is -1–1); the loop keeps
+// one of these and refills it each frame.
+type FlightPose = {
+  dive: number;
+  flare: number;
+  climb: number;
+  bank: number;
+  inFlight: number;
+  flapWeight: number;
+  flapKick: number;
+  strokeWave: number;
+};
+const postureQuat = new THREE.Quaternion();
+const postureEuler = new THREE.Euler(0, 0, 0, "YXZ");
+
+// Layer flight biomechanics over the freshly evaluated clip pose: swept M-wing
+// stoop and furled tail in dives, cupped wings and fanned tail on flares and
+// pull-outs, and visible downstroke body heave while climbing. Offsets are local
+// to each joint and mirrored by `side` (left -1, right +1). Must run between
+// captureClipPose and the next restoreClipPose.
+const applyFlightPose = (rig: BirdRigJoints, pose: FlightPose) => {
+  const { dive, flare, climb, bank, inFlight, flapWeight, flapKick, strokeWave } = pose;
+  if (rig.body) {
+    const heave = (0.09 + climb * 0.16 + flapKick * 0.1) * flapWeight * inFlight;
+    rig.body.position.y += strokeWave * heave;
+    postureEuler.set(strokeWave * 0.038 * flapWeight * (0.4 + climb * 0.6) * inFlight, 0, 0, "YXZ");
+    rig.body.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
+  }
+
+  const d = dive * inFlight;
+  const f = flare * (1 - dive * 0.5) * inFlight;
+  const c = climb * inFlight;
+  // Index the two wings rather than building [wing, side] tuples each frame.
+  for (let wingIndex = 0; wingIndex < 2; wingIndex++) {
+    const wing = wingIndex === 0 ? rig.wingL : rig.wingR;
+    const side = wingIndex === 0 ? -1 : 1;
+    if (!wing) continue;
+    const bankTrim = bank * side * inFlight;
+    postureEuler.set(
+      -0.1 * d + 0.16 * f + 0.06 * c,
+      -side * (0.28 * d - 0.08 * f - 0.04 * c),
+      side * (-0.18 * d + 0.14 * f + 0.05 * c),
+      "YXZ",
+    );
+    wing.shoulder.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
+    wing.shoulder.scale.x *= 1 - 0.16 * d + 0.04 * f;
+    wing.shoulder.scale.z *= 1 + 0.06 * d;
+
+    postureEuler.set(0.06 * f, -side * (-0.14 * d), side * (-0.06 * d + 0.06 * f), "YXZ");
+    wing.forearm.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
+
+    postureEuler.set(
+      -0.08 * d + 0.12 * f,
+      -side * (0.52 * d - 0.1 * f - bankTrim * 0.06),
+      side * (-0.12 * d + 0.08 * f),
+      "YXZ",
+    );
+    wing.hand.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
+  }
+
+  if (rig.tail) {
+    rig.tail.scale.set(THREE.MathUtils.clamp(1 - 0.28 * d + 0.3 * f + 0.16 * c, 0.68, 1.36), 1, 1);
+    postureEuler.set(
+      0.24 * f + 0.1 * c - 0.06 * d - strokeWave * 0.05 * flapWeight * inFlight,
+      -bank * 0.08 * inFlight,
+      -bank * 0.2 * inFlight,
+      "YXZ",
+    );
+    rig.tail.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
+  }
+  if (rig.neck) {
+    postureEuler.set(0.05 * c - 0.06 * d + 0.04 * f, 0, 0, "YXZ");
+    rig.neck.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
+  }
+  if (rig.head) {
+    postureEuler.set(
+      0.1 * c - 0.1 * d + 0.1 * f,
+      bank * 0.18 * inFlight,
+      -bank * 0.12 * inFlight,
+      "YXZ",
+    );
+    rig.head.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
+  }
 };
 
 type BirdPartMaterial = THREE.Material & { color?: THREE.Color; map?: THREE.Texture | null };
@@ -169,5 +309,8 @@ const disposeBirdModel = (model: THREE.Object3D) => {
   for (const material of materials) material.dispose();
 };
 
-export { buildWingChain, disposeBirdModel, emptyRigJoints, mergeRigidBirdParts };
-export type { BirdPartMaterial, BirdRigJoints, WingChain };
+export {
+  applyFlightPose, buildBirdRig, captureClipPose, disposeBirdModel, emptyRigJoints, findBirdJoint, mergeRigidBirdParts,
+  restoreClipPose,
+};
+export type { BirdPartMaterial, BirdRigJoints, FlightPose, WingChain };
