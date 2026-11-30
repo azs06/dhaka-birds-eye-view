@@ -712,8 +712,81 @@ export function createLandmarkToolkit(scene: THREE.Scene, root: THREE.Group) {
     buildSpeciesTree("palm", x, 0, z, { canopyRadius: 3.8, height, lean, leanAzimuth: Math.PI / 2 - turn, fronds: 7 }, seededRandom(treeSeed(x, z)), landmarkTreeSink(parent, landmarkLightCanopy));
   };
 
-  // Collapse a finished detail group to one mesh per material. Landmark detail
-  // is static, so hundreds of small parts should not cost hundreds of draw calls.
+  // Most landmark materials are a plain MeshStandardMaterial that differs from
+  // the next only in colour, roughness and metalness, so one mesh per material
+  // still left a landmark ten-odd draw calls (and as many shadow-map draws).
+  // Those parts share one material instead and carry their surface per vertex.
+  // A plain material is one whose whole serialised state, defines and shader
+  // hooks match a fresh MeshStandardMaterial once those three are set aside;
+  // glass, lit openings, foliage, water and anything with its own render state
+  // keep their own meshes.
+  const surfaceSignature = (material: THREE.Material) => {
+    const json = material.toJSON() as unknown as Record<string, unknown>;
+    for (const key of ["uuid", "name", "color", "roughness", "metalness"]) delete json[key];
+    return JSON.stringify(json);
+  };
+  const freshSurface = new THREE.MeshStandardMaterial();
+  const plainSignature = surfaceSignature(freshSurface);
+  const plainDefines = JSON.stringify(freshSurface.defines);
+  freshSurface.dispose();
+  const plainSurfaces = new WeakMap<THREE.Material, boolean>();
+  const isPlainSurface = (material: THREE.Material): material is THREE.MeshStandardMaterial => {
+    let plain = plainSurfaces.get(material);
+    if (plain === undefined) {
+      plain = material instanceof THREE.MeshStandardMaterial
+        && Object.getPrototypeOf(material) === THREE.MeshStandardMaterial.prototype
+        && material.onBeforeCompile === THREE.Material.prototype.onBeforeCompile
+        && material.customProgramCacheKey === THREE.Material.prototype.customProgramCacheKey
+        && material.clippingPlanes === null
+        && JSON.stringify(material.defines) === plainDefines
+        && surfaceSignature(material) === plainSignature;
+      plainSurfaces.set(material, plain);
+    }
+    return plain;
+  };
+  // The shared material is white, so `diffuse * albedo` is the part's own
+  // linear colour bit for bit, and the roughness and metalness factors are
+  // overwritten with the part's values (no maps, so nothing else feeds them).
+  // The varyings are flat: every triangle comes from one part, so the
+  // provoking vertex's value is exactly what the part's uniform used to be.
+  const bakedSurface = new THREE.MeshStandardMaterial({ color: 0xffffff });
+  bakedSurface.name = "Landmark baked surface";
+  bakedSurface.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace("#include <common>", "#include <common>\nattribute vec3 bevAlbedo;\nattribute vec2 bevSurface;\nflat varying vec3 vBevAlbedo;\nflat varying vec2 vBevSurface;")
+      .replace("#include <begin_vertex>", "#include <begin_vertex>\nvBevAlbedo = bevAlbedo;\nvBevSurface = bevSurface;");
+    shader.fragmentShader = shader.fragmentShader
+      .replace("#include <common>", "#include <common>\nflat varying vec3 vBevAlbedo;\nflat varying vec2 vBevSurface;")
+      .replace("#include <color_fragment>", "#include <color_fragment>\ndiffuseColor.rgb *= vBevAlbedo;")
+      .replace("#include <metalnessmap_fragment>", "#include <metalnessmap_fragment>\nroughnessFactor = vBevSurface.x;\nmetalnessFactor = vBevSurface.y;");
+  };
+  bakedSurface.customProgramCacheKey = () => "bev-baked-surface";
+  // three numbers materials in creation order (the opaque sort key), but its
+  // typings leave `id` out.
+  const materialId = (material: THREE.Material) => (material as unknown as { id: number }).id;
+  const surfaceGeometry = (material: THREE.MeshStandardMaterial, source: THREE.BufferGeometry) => {
+    const count = source.getAttribute("position").count;
+    const albedo = new Float32Array(count * 3);
+    const surface = new Float32Array(count * 2);
+    for (let index = 0; index < count; index++) {
+      albedo[index * 3] = material.color.r;
+      albedo[index * 3 + 1] = material.color.g;
+      albedo[index * 3 + 2] = material.color.b;
+      surface[index * 2] = material.roughness;
+      surface[index * 2 + 1] = material.metalness;
+    }
+    // Only what the plain shader reads: no maps, so no uv.
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", source.getAttribute("position"));
+    geometry.setAttribute("normal", source.getAttribute("normal"));
+    geometry.setAttribute("bevAlbedo", new THREE.BufferAttribute(albedo, 3));
+    geometry.setAttribute("bevSurface", new THREE.BufferAttribute(surface, 2));
+    return geometry;
+  };
+
+  // Collapse a finished detail group to one mesh per material, then fold the
+  // plain materials' meshes into one. Landmark detail is static, so hundreds of
+  // small parts should not cost hundreds of draw calls.
   const bakeGroup = (group: THREE.Group) => {
     group.updateMatrixWorld(true);
     const toGroup = group.matrixWorld.clone().invert();
@@ -738,15 +811,33 @@ export function createLandmarkToolkit(scene: THREE.Scene, root: THREE.Group) {
       source.removeFromParent();
       if (source.geometry !== unitBox && source.geometry !== treeCrownGeo && source.geometry !== treeWoodGeo && source.geometry !== treePadGeo) source.geometry.dispose();
     }
+    const addBaked = (geometry: THREE.BufferGeometry, material: THREE.Material) => {
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      group.add(mesh);
+    };
+    const plain: Array<{ material: THREE.MeshStandardMaterial; geometry: THREE.BufferGeometry }> = [];
     for (const [material, geometries] of buckets) {
       const merged = mergeGeometries(geometries, false);
       geometries.forEach((geometry) => geometry.dispose());
       if (!merged) continue;
-      const mesh = new THREE.Mesh(merged, material);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      group.add(mesh);
+      if (isPlainSurface(material) && merged.getAttribute("normal")) plain.push({ material, geometry: merged });
+      else addBaked(merged, material);
     }
+    if (plain.length === 1) addBaked(plain[0].geometry, plain[0].material);
+    if (plain.length < 2) return;
+    // The renderer used to draw these parts in material-id order, so they are
+    // laid into the buffer in that order: a coplanar tie still resolves to the
+    // part drawn last before.
+    plain.sort((a, b) => materialId(a.material) - materialId(b.material));
+    const merged = mergeGeometries(plain.map(({ material, geometry }) => surfaceGeometry(material, geometry)), false);
+    if (!merged) {
+      for (const part of plain) addBaked(part.geometry, part.material);
+      return;
+    }
+    plain.forEach((part) => part.geometry.dispose());
+    addBaked(merged, bakedSurface);
   };
 
   // Floating name labels are soft, warm kohl-glass pills that whisper nearby

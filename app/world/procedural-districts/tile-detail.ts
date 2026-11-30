@@ -78,6 +78,13 @@ export function setProceduralTileDetail(scene: THREE.Scene, tile: ProceduralDist
     unregisterWorldSector(scene, tile.sector);
   }
   for (const child of tile.group.children) child.visible = detail === 2 || child === tile.buildings;
+  // The sector was fitted with the tile at full detail, when its buildings and
+  // trees cast. In the far ring nothing in it casts, so it must not be held
+  // visible for shadow passes: off-camera far tiles would be visited and
+  // their buildings drawn into the main view's list for nothing.
+  const sectorData = tile.sector.object.userData as { castsAtFullDetail?: boolean };
+  sectorData.castsAtFullDetail ??= tile.sector.castsShadow;
+  tile.sector.castsShadow = detail === 2 && sectorData.castsAtFullDetail;
   if (tile.buildings) {
     tile.buildings.castShadow = detail === 2;
     // Stair heads, tanks and tin sheets follow the buildings in the instance list.

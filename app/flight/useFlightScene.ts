@@ -25,7 +25,7 @@ import { type ProceduralDistrictTile, addProceduralDistrictTiles, proceduralTile
 import { addRoadNetworkMeshes, proceduralFallbackRoads } from "../world/roads";
 import type { TrafficSimulation } from "../world/traffic";
 import type { MapPoint, MapStatus, OsmMapData, WaterRibbon, WorldLabelEntry } from "../world/types";
-import { type BirdRigJoints, buildWingChain, disposeBirdModel, emptyRigJoints } from "./bird-rig";
+import { type BirdRigJoints, buildWingChain, disposeBirdModel, emptyRigJoints, mergeRigidBirdParts } from "./bird-rig";
 import { type Bird, type BirdId, birdById, readBird } from "./birds";
 import { CAMERA_MODES, type CameraMode } from "./camera-mode";
 import { BIRD_SHADOW_HEIGHT_MARGIN, BIRD_SHADOW_MAX_HEIGHT, BOOST_SPEED, BRAKE_SPEED, CEILING_EASE_DEPTH, CLOUD_EDGE_FADE, CLOUD_FIELD_RADIUS, CLOUD_NEAR_FADE_END, CLOUD_NEAR_FADE_START, CRUISE_SPEED, DEFAULT_FLIGHT_ALTITUDE, FLIGHT_AUDIO_MS, FLOOR_EASE_DEPTH, FPS_READOUT_WINDOW_MS, FRAME_PACING_TOLERANCE, FRAME_RESYNC_MS, HAZE_REFERENCE_ALTITUDE, ISO_CAMERA_DISTANCE, ISO_CEILING_SPAN, ISO_HAZE_REFERENCE_REACH, ISO_HIGH_FRAMING_START, ISO_PITCH_COS, ISO_PITCH_SIN, LABEL_FADE_MS, LANDING_APPROACH_COS, LANDING_APPROACH_RADIUS, LANDING_APPROACH_SPEED, LANDING_CAPTURE_DISTANCE, LANDING_COMMIT_SPEED, LANDING_FLARE_RADIUS, LANDING_FLARE_SPEED, LANDMARK_LANDING_RADIUS, MAP_BIRD_TURN_STEP, MAP_CANVAS_PX, MAX_FLIGHT_ALTITUDE, MIN_CEILING_CLIMB_SPEED, MIN_FLIGHT_ALTITUDE, MIN_THINNED_HAZE_DENSITY, PAUSED_FRAME_MS, PLACE_LOOKUP_MS, SHADOW_REFRESH_MS, TILE_DETAIL_MS, TITLE_FRAME_MS, TREE_LANDING_RADIUS, TREE_PERCH_CELL_SIZE, UNFOCUSED_FRAME_MS, WIND_DRIFT_SCALE, WORLD_SHADOW_COALESCE_MS } from "./constants";
@@ -454,6 +454,15 @@ export function useFlightScene({
           airflowVfx.setWingtips(null, null);
         }
         model.scale.setScalar(bird.scale);
+        // One mesh per animated joint, colours baked into its vertices.
+        mergeRigidBirdParts(model, (source, color) => new THREE.MeshToonMaterial({
+          color: color?.clone() ?? 0xffffff,
+          vertexColors: color === null,
+          map: source.map ?? null,
+          // Feathers are thin blades seen from above and below.
+          side: source.side,
+          gradientMap: crowToonRamp,
+        }));
         model.traverse((object) => {
           if (object instanceof THREE.Mesh) {
             // Only near the roofs (BIRD_SHADOW_MAX_HEIGHT); the frame loop
@@ -462,19 +471,6 @@ export function useFlightScene({
             // The citywide shadow map has ~3.5 m texels and refreshes at ~5 Hz;
             // receiving it on a 2 m moving bird causes 5 Hz self-shadow flicker.
             object.receiveShadow = false;
-            const sourceMaterials = Array.isArray(object.material) ? object.material : [object.material];
-            const toonMaterials = sourceMaterials.map((material) => {
-              const toon = new THREE.MeshToonMaterial({
-                color: material.color?.clone() ?? new THREE.Color(0x1b2b2a),
-                map: material.map ?? null,
-                // Feathers are thin blades seen from above and below.
-                side: material.side,
-                gradientMap: crowToonRamp,
-              });
-              material.dispose();
-              return toon;
-            });
-            object.material = Array.isArray(object.material) ? toonMaterials : toonMaterials[0];
           }
         });
         crow.add(model);
