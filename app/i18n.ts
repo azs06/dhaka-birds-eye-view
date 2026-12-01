@@ -1,6 +1,6 @@
 // Interface text in English and Bengali.
 //
-// Place and landmark names stay as data in BirdFlight.tsx, keyed by their English
+// Place and landmark names stay as data in world/landmark-data.ts, keyed by their English
 // label; `placeName` looks up the established Bengali spelling here. Key caps
 // (W, Ctrl, Enter) and the three-letter minimap codes are deliberately left in
 // Latin script in both languages.
@@ -762,7 +762,7 @@ export const PLACE_NAMES_BN: Record<string, string> = {
   "Treetop": "গাছের মাথা",
 };
 
-// Radio stations are data in BirdFlight.tsx; these are their Bengali names.
+// Radio stations are data in audio/flight-radio.ts; these are their Bengali names.
 export const STATION_TEXT_BN: Record<string, { name: string; tagline: string }> = {
   "monsoon": { name: "বর্ষার আমেজ", tagline: "ঝিরিঝিরি বৃষ্টি · দূরের ঘণ্টাধ্বনি · বিরতিহীন" },
   "foorti": { name: "রেডিও ফুর্তি", tagline: "বাংলাদেশ থেকে সরাসরি" },

@@ -1,7 +1,7 @@
 // The landmark registry: every landmark that lives in its own file. Each file
 // default-exports a LandmarkModule, or `null` while it is still a stub; this
 // list is complete, so building a landmark means editing its own file only.
-// app/BirdFlight.tsx turns every non-null module into a landmark.
+// app/world/landmark-data.ts turns every non-null module into a landmark.
 import type { LandmarkModule } from "./kit";
 import dhakaGate from "./dhaka-gate";
 import bangabhaban from "./bangabhaban";

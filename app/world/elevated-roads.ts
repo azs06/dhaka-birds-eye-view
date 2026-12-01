@@ -4,7 +4,7 @@ import type { MetroCorridorIndex, MetroPoint } from "./metro-corridor";
  * ELEVATED ROADS: flyovers, expressway viaducts and river bridges that are too
  * long for a point landmark with a clearing radius. This file is the data
  * table plus the pure (three.js-free) layout and clearance maths; the meshes
- * are built by `buildElevatedRoads` in BirdFlight.tsx.
+ * are built by `buildElevatedRoads` in dhaka-landmarks/elevated-roads.ts.
  *
  * TABLE FORMAT (one entry per structure)
  *   key            stable id, also the mesh name prefix.

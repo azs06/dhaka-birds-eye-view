@@ -57,7 +57,7 @@ function ffmpegReport(args) {
   return spawnSync("ffmpeg", ["-hide_banner", "-nostdin", ...args], { encoding: "utf8" }).stderr ?? "";
 }
 
-await writeFile("app/sound-clips.json", `${JSON.stringify(clips, null, 2)}\n`);
+await writeFile("app/audio/sound-clips.json", `${JSON.stringify(clips, null, 2)}\n`);
 await writeFile("public/audio/CREDITS.txt", [
   "Bird's Eye View: sound recording credits",
   "",
@@ -69,4 +69,4 @@ await writeFile("public/audio/CREDITS.txt", [
   credits.join("\n\n"),
   "",
 ].join("\n"));
-console.log(`Wrote app/sound-clips.json and public/audio/CREDITS.txt for ${Object.values(clips).flat().length} clips`);
+console.log(`Wrote app/audio/sound-clips.json and public/audio/CREDITS.txt for ${Object.values(clips).flat().length} clips`);

@@ -2,7 +2,7 @@
 // scripts/create-birds.mjs on one shared skeleton, so they differ here only in
 // size and in how busily they flap; the flight physics is the same for all.
 
-import type { Strings } from "./i18n";
+import type { Strings } from "../i18n";
 
 export type BirdId = "crow" | "doel" | "shalik" | "chil" | "tiya" | "machhranga";
 

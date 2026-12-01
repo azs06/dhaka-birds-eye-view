@@ -1,11 +1,56 @@
 import assert from "node:assert/strict";
-import { access, readFile } from "node:fs/promises";
+import { access, readdir, readFile } from "node:fs/promises";
 import test from "node:test";
-import { resolveBuildingCollision } from "../app/flight-collision.mjs";
-import { buildMetroCorridor, metroGirderSampleCount } from "../app/metro-corridor.ts";
-import { BIRDS } from "../app/birds.ts";
-import { CAMERA_MODES, cameraModeQueryValue, parseCameraModeParam } from "../app/camera-mode.ts";
+import { resolveBuildingCollision } from "../app/flight/flight-collision.mjs";
+import { buildMetroCorridor, metroGirderSampleCount } from "../app/world/metro-corridor.ts";
+import { BIRDS } from "../app/flight/birds.ts";
+import { CAMERA_MODES, cameraModeQueryValue, parseCameraModeParam } from "../app/flight/camera-mode.ts";
 import { PLACE_NAMES_BN, STATION_TEXT_BN, STRINGS } from "../app/i18n.ts";
+
+// The flight experience is split across modules, with app/BirdFlight.tsx as
+// the entry. Source-text assertions read the entry plus every game module it
+// reaches through its imports as one text, so a check holds wherever the code
+// lives, a "must not appear" check covers every module, and a module nothing
+// imports any more cannot keep a check green.
+const GAME_SOURCE_DIRS = ["atmosphere", "audio", "flight", "lib", "ui", "world"];
+const GAME_ENTRY = "BirdFlight.tsx";
+const APP_URL = new URL("../app/", import.meta.url);
+
+async function listGameSourceFiles() {
+  const paths = [];
+  for (const dir of GAME_SOURCE_DIRS) {
+    const entries = await readdir(new URL(`${dir}/`, APP_URL), { recursive: true });
+    paths.push(...entries.filter((entry) => /\.tsx?$/.test(entry)).map((entry) => `${dir}/${entry}`));
+  }
+  return paths.sort();
+}
+
+let gameSourceCache = null;
+function readGameSourceFiles() {
+  gameSourceCache ??= (async () => {
+    const known = new Set([GAME_ENTRY, ...(await listGameSourceFiles())]);
+    const sources = new Map();
+    const queue = [GAME_ENTRY];
+    while (queue.length) {
+      const path = queue.pop();
+      if (sources.has(path)) continue;
+      const source = await readFile(new URL(path, APP_URL), "utf8");
+      sources.set(path, source);
+      for (const [, specifier] of source.matchAll(/\bfrom\s+"(\.{1,2}\/[^"]+)"/g)) {
+        const base = new URL(specifier, new URL(path, "file:///app/")).pathname.slice("/app/".length);
+        const target = [`${base}.ts`, `${base}.tsx`, `${base}/index.ts`, base].find((candidate) => known.has(candidate));
+        if (target) queue.push(target);
+      }
+    }
+    return sources;
+  })();
+  return gameSourceCache;
+}
+
+async function readGameSource() {
+  const sources = await readGameSourceFiles();
+  return [...sources.keys()].sort().map((path) => sources.get(path)).join("\n");
+}
 
 async function render() {
   const workerUrl = new URL("../dist/server/index.js", import.meta.url);
@@ -35,8 +80,8 @@ test("keeps the finished flight experience free of starter preview code", async 
   const [page, layout, component, landmarkFootprints, mapRoute, weatherRoute, css, packageJson] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/layout.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../app/BirdFlight.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../app/dhaka-landmark-footprints.ts", import.meta.url), "utf8"),
+    readGameSource(),
+    readFile(new URL("../app/world/dhaka-landmark-footprints.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/api/osm/route.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/api/weather/route.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
@@ -77,7 +122,7 @@ test("keeps the finished flight experience free of starter preview code", async 
     assert.match(component, new RegExp(`landmark\\.kind === "${landmarkKind}"`));
   }
   assert.match(component, /label: "Baitul Mukarram"[^\n]+minimap: true/);
-  assert.match(component, /DHAKA_LANDMARK_FOOTPRINTS/);
+  assert.match(component, /new Map\(DHAKA_LANDMARK_FOOTPRINTS\.map\(/);
   assert.match(component, /OpenStreetMap-accurate Dhaka landmarks/);
   assert.match(component, /landmarkOsmIds/);
   assert.match(component, /new THREE\.ExtrudeGeometry\(polygonShape\(points\)/);
@@ -314,7 +359,7 @@ test("keeps the finished flight experience free of starter preview code", async 
 });
 
 test("Bengali translations cover the whole interface", async () => {
-  const component = await readFile(new URL("../app/BirdFlight.tsx", import.meta.url), "utf8");
+  const component = await readGameSource();
   const bengali = /[\u0980-\u09FF]/;
 
   // Both languages must define exactly the same strings, with the same placeholders.
@@ -381,7 +426,7 @@ test("every playable bird ships a model the game can animate", async () => {
   assert.ok(BIRDS.length >= 6);
 
   // Recorded calls must exist, be credited, and be traceable to their source.
-  const clips = JSON.parse(await readFile(new URL("../app/sound-clips.json", import.meta.url), "utf8"));
+  const clips = JSON.parse(await readFile(new URL("../app/audio/sound-clips.json", import.meta.url), "utf8"));
   const sources = JSON.parse(await readFile(new URL("../scripts/audio-sources.json", import.meta.url), "utf8"));
   const credits = await readFile(new URL("../public/audio/CREDITS.txt", import.meta.url), "utf8");
   const allowed = /^(CC0|Public domain|CC BY(-SA)? \d\.\d)$/;
@@ -513,7 +558,7 @@ test("bundled Dhaka roads preserve connected major corridors", async () => {
 });
 
 test("metro corridor clearance keeps procedural and OSM buildings out of the viaduct and stations", async () => {
-  const component = await readFile(new URL("../app/BirdFlight.tsx", import.meta.url), "utf8");
+  const component = await readGameSource();
   assert.match(component, /metroCorridor\.blocksCircle\(buildingX, buildingZ, buildingRadius\)/);
   assert.match(component, /metroCorridor\.blocksCircle\(x, z, Math\.hypot\(halfWidth, halfDepth\)\)/);
   assert.match(component, /metroCorridor\.blocksPolygon\(building\.points\)/);
@@ -581,7 +626,7 @@ test("metro corridor clearance keeps procedural and OSM buildings out of the via
 
 test("climb and dive orientation pitches the bird nose-up on ascent and nose-down into stoops", async () => {
   const [component, THREE] = await Promise.all([
-    readFile(new URL("../app/BirdFlight.tsx", import.meta.url), "utf8"),
+    readGameSource(),
     import("three"),
   ]);
 
@@ -607,7 +652,7 @@ test("climb and dive orientation pitches the bird nose-up on ascent and nose-dow
 
 test("horizontal bird picker ships portrait cards, sky sprites and per-bird animations", async () => {
   const [component, layout, css] = await Promise.all([
-    readFile(new URL("../app/BirdFlight.tsx", import.meta.url), "utf8"),
+    readGameSource(),
     readFile(new URL("../app/layout.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
   ]);
@@ -649,7 +694,7 @@ test("horizontal bird picker ships portrait cards, sky sprites and per-bird anim
 
 test("keeps flight pacing, audio, world markers and scenic drift calm and relaxing", async () => {
   const [component, css] = await Promise.all([
-    readFile(new URL("../app/BirdFlight.tsx", import.meta.url), "utf8"),
+    readGameSource(),
     readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
   ]);
 
@@ -722,7 +767,7 @@ test("keeps flight pacing, audio, world markers and scenic drift calm and relaxi
 
 test("welcome boot loader and take-off menu keyboard accessibility are wired cleanly", async () => {
   const [component, css] = await Promise.all([
-    readFile(new URL("../app/BirdFlight.tsx", import.meta.url), "utf8"),
+    readGameSource(),
     readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
   ]);
 
@@ -746,4 +791,55 @@ test("welcome boot loader and take-off menu keyboard accessibility are wired cle
   assert.match(component, /takeOffTileRef\.current\?\.focus\(\)/);
   assert.match(css, /\.menu-tile:focus-visible\s*\{/);
   assert.match(css, /\.bird-card:focus-visible\s*\{/);
+});
+
+test("the welcome screen actually renders its boot progress bar and take-off menu", async () => {
+  // The source checks above pass as long as the JSX text exists, even if the
+  // components render nothing. This reads what React really produced.
+  const html = await (await render()).text();
+  const tags = (pattern) => [...html.matchAll(pattern)].map((match) => match[0]);
+
+  const [progressBar, ...extraBars] = tags(/<div\b[^>]*\brole="progressbar"[^>]*>/g);
+  assert.ok(progressBar, "the boot loader should render a progress bar");
+  assert.deepEqual(extraBars, []);
+  assert.match(progressBar, /\bclass="boot-progress-track"/);
+  assert.match(progressBar, /\baria-valuemin="0"/);
+  assert.match(progressBar, /\baria-valuemax="100"/);
+  assert.match(progressBar, /\baria-valuenow="\d+"/);
+  assert.match(progressBar, new RegExp(`aria-label="${STRINGS.en.bootLoadingLabel.replace("'", "&#x27;")}"`));
+  assert.match(html, /<div class="boot-loader"[^>]*\brole="status"[^>]*>\s*<div class="boot-progress-track"/);
+
+  const toolbars = tags(/<div\b[^>]*\brole="toolbar"[^>]*>/g);
+  assert.equal(toolbars.length, 1, "the take-off menu should render one toolbar");
+  assert.match(toolbars[0], new RegExp(`aria-label="${STRINGS.en.menuBarLabel}"`));
+  const menu = html.slice(html.indexOf(toolbars[0]));
+  assert.match(menu, /^<div[^>]*><button type="button" class="menu-tile go">/, "Take off should be the first tile in the toolbar");
+
+  // Bird, start point and sky each get a tile that owns a closed, inert listbox with options in it.
+  const popupTiles = tags(/<button\b[^>]*\baria-haspopup="listbox"[^>]*>/g);
+  assert.equal(popupTiles.length, 3);
+  for (const tile of popupTiles) {
+    assert.match(tile, /\bclass="menu-tile"/);
+    assert.match(tile, /\baria-expanded="false"/);
+    const listId = tile.match(/\baria-controls="([^"]+)"/)?.[1];
+    assert.ok(listId, "each setup tile should name the list it controls");
+    const [listbox] = tags(new RegExp(`<div\\b[^>]*\\bid="${listId}"[^>]*>`, "g"));
+    assert.ok(listbox, `${listId} should be rendered`);
+    assert.match(listbox, /\brole="listbox"/);
+    assert.match(listbox, /\binert=""/, `${listId} should be inert while closed`);
+  }
+  assert.ok(tags(/<[a-z]+\b[^>]*\brole="option"[^>]*>/g).length > BIRDS.length, "the listboxes should hold their options");
+});
+
+test("every game module is wired into the flight experience", async () => {
+  const [sources, files] = await Promise.all([readGameSourceFiles(), listGameSourceFiles()]);
+  // A module the entry no longer reaches is dead weight, and it would hide
+  // from the source checks above.
+  assert.deepEqual(files.filter((path) => !sources.has(path)), []);
+
+  const entry = sources.get(GAME_ENTRY);
+  for (const component of ["TitleSky", "BootLoader", "TakeOffMenu", "PlacePanel", "SettingsPanel", "ReadoutPanel", "MiniMap", "FlightTouchControls", "PauseOverlay"]) {
+    assert.match(entry, new RegExp(`<${component}\\b`), `BirdFlight should render <${component}>`);
+  }
+  assert.match(entry, /useFlightScene\(/);
 });

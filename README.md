@@ -70,7 +70,7 @@ parakeet and the robin flap almost constantly.
 
 The models are generated, not hand-made. `scripts/create-birds.mjs` describes
 each species as proportions, feather shapes, colours and markings, and
-`npm run assets:birds` rebuilds every file in `public/models/`. `app/birds.ts`
+`npm run assets:birds` rebuilds every file in `public/models/`. `app/flight/birds.ts`
 lists them for the game.
 
 ## Sound
@@ -187,19 +187,34 @@ Notes:
 
 ## Project Layout
 
-- `app/BirdFlight.tsx` holds the whole experience: world building, flight model,
-  render loop, audio, and HUD
+Game code lives under `app/`, grouped by what it does:
+
+- `app/BirdFlight.tsx` is the entry component: it owns the shared state and
+  composes the hooks and panels below
+- `app/flight/` is the flight itself: `useFlightScene.ts` (renderer, flight
+  model and render loop), tuning constants, bird list, camera modes, and
+  `flight-collision.mjs`, which is shared with the tests so collision behaviour
+  is verified directly rather than through the renderer
+- `app/world/` builds Dhaka: roads, traffic, foliage, the procedural districts
+  (`procedural-districts/`), the fallback city (`city/`), the live
+  OpenStreetMap world, and the built-in landmarks (`dhaka-landmarks/`, one file
+  per landmark under `builders/`)
+- `app/world/dhaka-landmark-footprints.ts` is a snapshot of real landmark
+  outlines from OpenStreetMap, so hero buildings stay stable when the live map
+  is unavailable
+- `app/landmarks/` holds the self-contained landmark modules; `kit.ts` is the
+  guide for adding one
+- `app/atmosphere/` is sky, weather, cloud shadows and airflow effects
+- `app/audio/` is the ambient sound engine and the radio
+- `app/ui/` is the title screen, take-off menu, HUD panels, touch controls and
+  their hooks
+- `app/lib/` holds small shared helpers (maths, scheduling, fetch progress)
 - `app/i18n.ts` holds the English and Bengali interface text and place names
-- `app/flight-collision.mjs` is shared with the tests so collision behaviour is
-  verified directly rather than through the renderer
-- `app/dhaka-landmark-footprints.ts` is a snapshot of real landmark outlines from
-  OpenStreetMap, so hero buildings stay stable when the live map is unavailable
 - `app/api/osm`, `app/api/weather`, `app/api/radio` proxy Overpass, Open-Meteo,
   and the live radio streams
 - `worker/index.ts` is the Cloudflare Worker entry point
 - `wrangler.jsonc` configures the Worker; `vite.config.ts` wires vinext to it
 - `scripts/create-birds.mjs` regenerates the bird models in `public/models/`
-- `app/birds.ts` lists the playable birds
 
 ## Useful Commands
 
