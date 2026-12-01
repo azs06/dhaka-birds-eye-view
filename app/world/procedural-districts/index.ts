@@ -29,12 +29,48 @@ export async function addProceduralDistrictTiles(
   } = ctx;
   const buildOneTile = (tileX: number, tileZ: number) => buildDistrictTile(ctx, tileX, tileZ);
 
-  for (const { tileX, tileZ } of coreTileCoordinates) {
-    buildOneTile(tileX, tileZ);
-    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
+  let outerDisposed = false;
+  const dispose = () => {
+    outerDisposed = true;
+    for (const tile of tiles) {
+      scene.remove(tile.sector.object);
+      unregisterWorldSector(scene, tile.sector);
+      // Each tile's tree meshes own a small root-attribute geometry.
+      for (const child of tile.group.children) {
+        if (!(child instanceof THREE.InstancedMesh) || !child.geometry.getAttribute("bevTreeRoot")) continue;
+        const leafCards = child.userData.leafCards as { plain: THREE.BufferGeometry; cards: THREE.BufferGeometry } | null | undefined;
+        if (leafCards) {
+          leafCards.plain.dispose();
+          leafCards.cards.dispose();
+        } else {
+          child.geometry.dispose();
+        }
+      }
+    }
+    unitBox.dispose();
+    foliageGeometry.dispose();
+    foliageCardGeometry?.dispose();
+    foliageCardMaterial?.dispose();
+    trunkGeometry.dispose();
+    buildingMaterial.dispose();
+    trunkMaterial.dispose();
+    foliageMaterial.dispose();
+  };
+
+  // Teardown can land while the context is still being built, and a yield in
+  // the loop below throws before the caller ever holds the disposer. Stop
+  // before building anything further and release what this call created.
+  try {
+    for (const { tileX, tileZ } of coreTileCoordinates) {
+      if (isCancelled()) throw new DOMException("Map build cancelled", "AbortError");
+      buildOneTile(tileX, tileZ);
+      if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
+    }
+  } catch (error) {
+    dispose();
+    throw error;
   }
 
-  let outerDisposed = false;
   const buildOuterTiles = async (
     onTileBuilt: (tile: ProceduralDistrictTile) => void,
     getAnchor: () => THREE.Vector3,
@@ -110,32 +146,6 @@ export async function addProceduralDistrictTiles(
     ];
     if (foliageCardGeometry && foliageCardMaterial) samples.push(sample(foliageCardGeometry, foliageCardMaterial));
     return samples;
-  };
-  const dispose = () => {
-    outerDisposed = true;
-    for (const tile of tiles) {
-      scene.remove(tile.sector.object);
-      unregisterWorldSector(scene, tile.sector);
-      // Each tile's tree meshes own a small root-attribute geometry.
-      for (const child of tile.group.children) {
-        if (!(child instanceof THREE.InstancedMesh) || !child.geometry.getAttribute("bevTreeRoot")) continue;
-        const leafCards = child.userData.leafCards as { plain: THREE.BufferGeometry; cards: THREE.BufferGeometry } | null | undefined;
-        if (leafCards) {
-          leafCards.plain.dispose();
-          leafCards.cards.dispose();
-        } else {
-          child.geometry.dispose();
-        }
-      }
-    }
-    unitBox.dispose();
-    foliageGeometry.dispose();
-    foliageCardGeometry?.dispose();
-    foliageCardMaterial?.dispose();
-    trunkGeometry.dispose();
-    buildingMaterial.dispose();
-    trunkMaterial.dispose();
-    foliageMaterial.dispose();
   };
   return { colliders, reveal, dispose, buildOuterTiles, warmUpSamples };
 }
