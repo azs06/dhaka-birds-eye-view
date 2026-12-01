@@ -167,7 +167,9 @@ function mirrorDepthMaterial(material: DepthSource) {
   return depth;
 }
 
-type WarmUpItem = { object: THREE.Object3D; depth: boolean };
+// `source` is the game's own material a main-pass stand-in compiles; depth
+// stand-ins compile a mirror material this warm-up owns.
+type WarmUpItem = { object: THREE.Object3D; depth: boolean; source: THREE.Material | null };
 
 export type ShaderWarmUp = ReturnType<typeof createShaderWarmUp>;
 
@@ -186,6 +188,15 @@ export function createShaderWarmUp(renderer: THREE.WebGLRenderer, scene: THREE.S
   let running: Promise<void> | null = null;
   let queuedRoots: THREE.Object3D[] | null = null;
   let queued: Promise<void> | null = null;
+
+  // Materials the game disposed while their stand-ins still waited to be
+  // compiled (a bird swap between two idle slices). Compiling one would hand
+  // a discarded material a fresh program that nothing ever releases.
+  const disposedSources = new WeakSet<THREE.Material>();
+  const onSourceDisposed = (event: { target: THREE.Material }) => {
+    disposedSources.add(event.target);
+    event.target.removeEventListener("dispose", onSourceDisposed);
+  };
 
   const programs = () => renderer.info.programs ?? [];
 
@@ -212,7 +223,10 @@ export function createShaderWarmUp(renderer: THREE.WebGLRenderer, scene: THREE.S
       const mainKey = `${material.uuid}|${facts}`;
       if (!seen.has(mainKey)) {
         seen.add(mainKey);
-        items.push({ object: standIn(object, material), depth: false });
+        // The same listener function every time, so three registers it once
+        // per material however many of its variants are collected.
+        material.addEventListener("dispose", onSourceDisposed);
+        items.push({ object: standIn(object, material), depth: false, source: material });
       }
       if (!casts) continue;
       const depthKey = `depth|${objectFacts(object, true)}|${depthFacts(material as DepthSource)}`;
@@ -220,7 +234,7 @@ export function createShaderWarmUp(renderer: THREE.WebGLRenderer, scene: THREE.S
         seen.add(depthKey);
         const depth = mirrorDepthMaterial(material as DepthSource);
         depthMaterials.push(depth);
-        items.push({ object: standIn(object as Drawable, depth), depth: true });
+        items.push({ object: standIn(object as Drawable, depth), depth: true, source: null });
       }
     }
   };
@@ -299,10 +313,13 @@ export function createShaderWarmUp(renderer: THREE.WebGLRenderer, scene: THREE.S
       const start = performance.now();
       while (index < items.length && performance.now() - start < budget) {
         const slice = items.slice(index, index + batch);
-        const batchStart = performance.now();
-        const linked = compileBatch(slice);
         index += slice.length;
-        const perItem = (performance.now() - batchStart) / slice.length;
+        // Checked here, with no yield before the compile: see disposedSources.
+        const live = slice.filter((item) => !item.source || !disposedSources.has(item.source));
+        if (live.length === 0) continue;
+        const batchStart = performance.now();
+        const linked = compileBatch(live);
+        const perItem = (performance.now() - batchStart) / live.length;
         batch = linked > 0 ? 1 : Math.max(1, Math.min(MAX_BATCH, Math.floor(budget / Math.max(perItem, 0.05))));
       }
     }

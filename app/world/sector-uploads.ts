@@ -55,6 +55,9 @@ const RENDER_OVERHEAD_MS = 0.15;
 const INITIAL_MS_PER_KB = 0.01;
 const MIN_MS_PER_KB = 0.002;
 const MAX_BYTES_PER_FRAME = 1.5 * 1024 * 1024;
+// Sectors left waiting for a roomier frame are looked past for smaller work,
+// this many per frame at most: walking a sector is not free either.
+const MAX_WAITING_SECTORS_PER_FRAME = 4;
 
 // Sectors whose visible contents have all been uploaded. Shared by every
 // warmer, as buffers belong to the one renderer the world is drawn with.
@@ -262,23 +265,27 @@ export function createSectorUploadWarmer(renderer: THREE.WebGLRenderer, scene: T
       const batch: Pending[] = [];
       let predicted = RENDER_OVERHEAD_MS;
       let bytes = 0;
-      let full = false;
-      while (queue.length > 0 && !full) {
-        const sector = queue[0];
+      // Nearest first, so a sector's objects are always offered an empty
+      // batch before anything farther away. One that does not fit this frame
+      // waits for a later one without holding up what is queued behind it.
+      let index = 0;
+      let waitingSectors = 0;
+      while (index < queue.length && waitingSectors < MAX_WAITING_SECTORS_PER_FRAME) {
+        const sector = queue[index];
         if (warmSectors.has(sector) || !attachedAndShown(sector)) {
           // Hidden or detached for now; the next refresh looks again.
-          queue.shift();
+          queue.splice(index, 1);
           continue;
         }
-        const pending = pendingIn(sector);
-        let taken = 0;
-        for (const item of pending) {
+        let waiting = false;
+        for (const item of pendingIn(sector)) {
           const cost = (item.bytes / 1024) * msPerKb;
-          const oversize = cost > ceiling || item.bytes > MAX_BYTES_PER_FRAME;
+          // Judged as the frame will pay for it, fixed render cost included:
+          // an object under the ceiling by less than that could never fit.
+          const oversize = RENDER_OVERHEAD_MS + cost > ceiling || item.bytes > MAX_BYTES_PER_FRAME;
           if (oversize && !slowCadence) {
             // More than a flight frame can spare: left to its first real
             // draw (or uploaded here on the title screen or while paused).
-            taken++;
             continue;
           }
           // On the slow cadences one oversized object still goes through
@@ -286,17 +293,19 @@ export function createSectorUploadWarmer(renderer: THREE.WebGLRenderer, scene: T
           const fits = (predicted + cost <= allowance && bytes + item.bytes <= MAX_BYTES_PER_FRAME)
             || (oversize && batch.length === 0 && allowance >= ceiling);
           if (!fits) {
-            full = true;
-            break;
+            waiting = true;
+            continue;
           }
           batch.push(item);
           predicted += cost;
           bytes += item.bytes;
-          taken++;
         }
-        if (taken === pending.length) {
+        if (waiting) {
+          waitingSectors++;
+          index++;
+        } else {
           warmSectors.add(sector);
-          queue.shift();
+          queue.splice(index, 1);
         }
       }
       if (batch.length === 0) return;
