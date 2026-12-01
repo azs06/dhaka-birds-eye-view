@@ -793,6 +793,44 @@ test("welcome boot loader and take-off menu keyboard accessibility are wired cle
   assert.match(css, /\.bird-card:focus-visible\s*\{/);
 });
 
+test("the welcome screen actually renders its boot progress bar and take-off menu", async () => {
+  // The source checks above pass as long as the JSX text exists, even if the
+  // components render nothing. This reads what React really produced.
+  const html = await (await render()).text();
+  const tags = (pattern) => [...html.matchAll(pattern)].map((match) => match[0]);
+
+  const [progressBar, ...extraBars] = tags(/<div\b[^>]*\brole="progressbar"[^>]*>/g);
+  assert.ok(progressBar, "the boot loader should render a progress bar");
+  assert.deepEqual(extraBars, []);
+  assert.match(progressBar, /\bclass="boot-progress-track"/);
+  assert.match(progressBar, /\baria-valuemin="0"/);
+  assert.match(progressBar, /\baria-valuemax="100"/);
+  assert.match(progressBar, /\baria-valuenow="\d+"/);
+  assert.match(progressBar, new RegExp(`aria-label="${STRINGS.en.bootLoadingLabel.replace("'", "&#x27;")}"`));
+  assert.match(html, /<div class="boot-loader"[^>]*\brole="status"[^>]*>\s*<div class="boot-progress-track"/);
+
+  const toolbars = tags(/<div\b[^>]*\brole="toolbar"[^>]*>/g);
+  assert.equal(toolbars.length, 1, "the take-off menu should render one toolbar");
+  assert.match(toolbars[0], new RegExp(`aria-label="${STRINGS.en.menuBarLabel}"`));
+  const menu = html.slice(html.indexOf(toolbars[0]));
+  assert.match(menu, /^<div[^>]*><button type="button" class="menu-tile go">/, "Take off should be the first tile in the toolbar");
+
+  // Bird, start point and sky each get a tile that owns a closed, inert listbox with options in it.
+  const popupTiles = tags(/<button\b[^>]*\baria-haspopup="listbox"[^>]*>/g);
+  assert.equal(popupTiles.length, 3);
+  for (const tile of popupTiles) {
+    assert.match(tile, /\bclass="menu-tile"/);
+    assert.match(tile, /\baria-expanded="false"/);
+    const listId = tile.match(/\baria-controls="([^"]+)"/)?.[1];
+    assert.ok(listId, "each setup tile should name the list it controls");
+    const [listbox] = tags(new RegExp(`<div\\b[^>]*\\bid="${listId}"[^>]*>`, "g"));
+    assert.ok(listbox, `${listId} should be rendered`);
+    assert.match(listbox, /\brole="listbox"/);
+    assert.match(listbox, /\binert=""/, `${listId} should be inert while closed`);
+  }
+  assert.ok(tags(/<[a-z]+\b[^>]*\brole="option"[^>]*>/g).length > BIRDS.length, "the listboxes should hold their options");
+});
+
 test("every game module is wired into the flight experience", async () => {
   const [sources, files] = await Promise.all([readGameSourceFiles(), listGameSourceFiles()]);
   // A module the entry no longer reaches is dead weight, and it would hide
