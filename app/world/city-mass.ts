@@ -3,27 +3,35 @@ import { clamp, distanceToSegmentSquared, seededRandom } from "../lib/math";
 import { inAirportClearance } from "./airfields";
 import type { BuildingCollider } from "./colliders";
 import { applyFoliageWind, createFoliageCrownGeometry } from "./foliage";
+import { sealStaticSubtree } from "./freeze-transforms";
 import { coordinatesToWorld, FLIGHT_EXTENT } from "./geo";
 import { DHAKA_PARKS, dhakaGreenWeight, inDhakaOpenGround, inDhakaPark } from "./green-space";
 import { AREA_LANDMARKS, DHAKA_LANDMARKS, type DhakaLandmark, LANDMARK_MODULE_BY_KIND } from "./landmark-data";
-import { applyNightWindows, HORIZON_MASS_INNER_RADIUS } from "./night-windows";
+import { applyNightWindows, HORIZON_MASS_ANCHOR, HORIZON_MASS_INNER_RADIUS } from "./night-windows";
 import { createMetroCorridor } from "./transit-corridors";
 import type { OsmMapData } from "./types";
+
+// Side of the map cells the immediate city mass is split into for culling.
+const CITY_MASS_CELL_SIZE = 3_000;
 
 export function addImmediateCityMass(scene: THREE.Scene, roads: OsmMapData["roads"]) {
   const group = new THREE.Group();
   group.name = "Immediate Greater Dhaka city mass";
   const metroCorridor = createMetroCorridor();
   const geometry = new THREE.BoxGeometry(1, 1, 1);
-  const materials = [0xd2ccc1, 0xc1bbb1, 0xa39f97].map(
-    (color) => applyNightWindows(
-      new THREE.MeshStandardMaterial({ color, roughness: 0.92, metalness: 0.01 }),
-      0.45,
-      true,
-      HORIZON_MASS_INNER_RADIUS,
-    ),
+  // Three plaster shades, carried per instance on one white material: the
+  // shaded colour is the same (material colour × instance colour), and every
+  // map cell below then costs one draw call rather than three.
+  const material = applyNightWindows(
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.92, metalness: 0.01 }),
+    0.45,
+    true,
+    HORIZON_MASS_INNER_RADIUS,
   );
-  const transforms: THREE.Matrix4[][] = [[], [], []];
+  const shades = [0xd2ccc1, 0xc1bbb1, 0xa39f97].map((color) => new THREE.Color(color));
+  // Every box in placement order, with its shade.
+  const transforms: THREE.Matrix4[] = [];
+  const transformShades: number[] = [];
   const districtCenters = AREA_LANDMARKS.map((landmark) => {
     const world = coordinatesToWorld(landmark.lat, landmark.lon);
     return { x: world.x, z: world.y, intensity: clamp(landmark.altitude / 88, 0.42, 1.08) };
@@ -138,20 +146,73 @@ export function addImmediateCityMass(scene: THREE.Scene, roads: OsmMapData["road
       position.set(buildingX, height / 2 + 0.9, buildingZ);
       quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), (random() - 0.5) * 0.14);
       scale.set(width, height, depth);
-      transforms[bucket].push(matrix.compose(position, quaternion, scale).clone());
+      transforms.push(matrix.compose(position, quaternion, scale).clone());
+      transformShades.push(bucket);
     }
   }
 
-  transforms.forEach((bucketTransforms, bucket) => {
-    const mesh = new THREE.InstancedMesh(geometry, materials[bucket], bucketTransforms.length);
-    mesh.name = `Immediate city buildings ${bucket}`;
-    bucketTransforms.forEach((transform, index) => mesh.setMatrixAt(index, transform));
+  // The mass spans the whole map, so one mesh for it was submitted in full
+  // every frame, most of it behind the camera or off to the sides. The boxes
+  // are split instead into map cells of about 3 km, one frustum-culled
+  // InstancedMesh per cell sharing the box geometry and the material, each
+  // keeping its boxes in placement order. The bounding spheres come from the
+  // instances themselves: the vertex shader only ever lowers or clips a box
+  // (see night-windows.ts), so the full boxes bound everything it draws.
+  // (Cells, not materials, set the draw calls: about 100 meshes for the whole
+  // map, of which a typical view submits 15–20.)
+  const massCells: Array<{ mesh: THREE.InstancedMesh; x: number; z: number; reach: number }> = [];
+  const cells = new Map<number, { cellX: number; cellZ: number; boxes: number[] }>();
+  transforms.forEach((transform, box) => {
+    const cellX = Math.floor(transform.elements[12] / CITY_MASS_CELL_SIZE);
+    const cellZ = Math.floor(transform.elements[14] / CITY_MASS_CELL_SIZE);
+    const key = (cellX + 0x100000) * 0x200000 + (cellZ + 0x100000);
+    const cell = cells.get(key);
+    if (cell) cell.boxes.push(box);
+    else cells.set(key, { cellX, cellZ, boxes: [box] });
+  });
+  for (const { cellX, cellZ, boxes } of cells.values()) {
+    const mesh = new THREE.InstancedMesh(geometry, material, boxes.length);
+    mesh.name = `Immediate city buildings ${cellX}:${cellZ}`;
+    boxes.forEach((box, index) => {
+      mesh.setMatrixAt(index, transforms[box]);
+      mesh.setColorAt(index, shades[transformShades[box]]);
+    });
     mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     mesh.castShadow = false;
     mesh.receiveShadow = true;
-    mesh.frustumCulled = false;
+    mesh.computeBoundingSphere();
     group.add(mesh);
-  });
+    // The circle round every box centre in the cell, for the inner-clear
+    // test below (the shader clips a box by its centre).
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const box of boxes) {
+      minX = Math.min(minX, transforms[box].elements[12]);
+      maxX = Math.max(maxX, transforms[box].elements[12]);
+      minZ = Math.min(minZ, transforms[box].elements[14]);
+      maxZ = Math.max(maxZ, transforms[box].elements[14]);
+    }
+    const x = (minX + maxX) / 2;
+    const z = (minZ + maxZ) / 2;
+    let reach = 0;
+    for (const box of boxes) reach = Math.max(reach, Math.hypot(transforms[box].elements[12] - x, transforms[box].elements[14] - z));
+    massCells.push({ mesh, x, z, reach });
+  }
+  // Once the real city is revealed the shader clips every box whose centre
+  // lies within HORIZON_MASS_INNER_RADIUS of HORIZON_MASS_ANCHOR. A cell whose
+  // boxes all lie inside that circle draws nothing, so skip submitting it.
+  // Call after either uniform changes; a metre of slack keeps float rounding
+  // in the shader from ever disagreeing.
+  scene.userData.cullImmediateCityMass = () => {
+    const inner = HORIZON_MASS_INNER_RADIUS.value;
+    const anchor = HORIZON_MASS_ANCHOR.value;
+    for (const cell of massCells) {
+      cell.mesh.visible = !(inner > 0 && Math.hypot(cell.x - anchor.x, cell.z - anchor.y) + cell.reach + 1 < inner);
+    }
+  };
 
   // Immediate-load tree canopy layer (1 draw call, hidden on live reveal) so
   // Dhaka's parks and leafy avenues read green on frame 1 while OSM builds.
@@ -232,6 +293,9 @@ export function addImmediateCityMass(scene: THREE.Scene, roads: OsmMapData["road
     group.add(canopyMesh);
     group.userData.canopyMesh = canopyMesh;
   }
+  // Nothing in the mass moves (culling and the reveal only hide cells or drop
+  // the canopy), so the renderer need not walk its hundred meshes per frame.
+  sealStaticSubtree(group);
   scene.add(group);
   scene.userData.immediateCityMass = group;
   return group;

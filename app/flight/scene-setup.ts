@@ -23,6 +23,10 @@ export function createFlightRenderer(mount: HTMLDivElement, lowPowerDevice: bool
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1;
+  // With checks on, the first draw with each program waits on the driver for
+  // its link status and info logs. Shaders here are fixed source, so only
+  // development builds pay for reporting a broken one.
+  renderer.debug.checkShaderErrors = import.meta.env.DEV;
   mount.appendChild(renderer.domElement);
   return renderer;
 }
@@ -65,6 +69,13 @@ void main() {`,
 }
 
 export function addFlightLights(scene: THREE.Scene, lowPowerDevice: boolean) {
+  // The scene root never moves. Left auto-updating, it recomposes its matrix
+  // every frame and that forces a world-matrix multiply on every one of the
+  // city's thousands of objects, frozen or not. With it frozen, only objects
+  // that still auto-update (the bird, clouds, trains, labels, lights, sky)
+  // re-derive themselves and their own children.
+  scene.updateMatrix();
+  scene.matrixAutoUpdate = false;
   const hemisphere = new THREE.HemisphereLight(0xf1efe9, 0x7a7064, 1.8);
   scene.add(hemisphere);
   const sun = new THREE.DirectionalLight(0xffd6a0, 3.35);
@@ -141,7 +152,7 @@ export function releaseSceneResources(scene: THREE.Scene) {
   };
   // Detached district tiles still own GPU resources: reattach them so the
   // walk below releases those too.
-  for (const tile of (scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined) ?? []) scene.add(tile.group);
+  for (const tile of (scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined) ?? []) scene.add(tile.sector.object);
   scene.traverse((object) => {
     if (object instanceof THREE.Mesh || object instanceof THREE.Points || object instanceof THREE.Line) {
       object.geometry.dispose();

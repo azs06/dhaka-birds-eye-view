@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { markMovingTransform } from "../freeze-transforms";
 import type { WaterRibbon } from "../types";
 import type { CityContext } from "./context";
 
@@ -59,7 +60,8 @@ export function addHatirjheelLake(city: CityContext) {
     ribbon.scale.x = 0.45 + random() * 1.15;
     ribbon.position.set(x, 0.58 + random() * 0.025, center + (random() - 0.5) * 125);
     ribbon.userData.phase = random() * Math.PI * 2;
-    fallbackWorld.add(ribbon);
+    // The frame loop ripples each ribbon's scale while the fallback is shown.
+    fallbackWorld.add(markMovingTransform(ribbon));
     waterRibbons.push(ribbon);
   }
   scene.userData.waterRibbons = waterRibbons;

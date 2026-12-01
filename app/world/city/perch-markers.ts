@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import type { Perch } from "../colliders";
+import { freezeStaticTransforms, markMovingTransform, skipMatrixWhileHidden } from "../freeze-transforms";
 import type { CityContext } from "./context";
 
 export function addPerchMarkers(city: CityContext, perches: Perch[]) {
@@ -45,6 +46,10 @@ export function addPerchMarkers(city: CityContext, perches: Perch[]) {
     );
     shimmer.position.y = 2.2;
     marker.add(shimmer);
+    // The frame loop bobs, scales and turns a halo while the bird is near it;
+    // the three rings and the shimmer inside it never move on their own. It
+    // hides every halo beyond a few hundred metres, which is most of them.
+    freezeStaticTransforms(skipMatrixWhileHidden(markMovingTransform(marker)));
     scene.add(marker);
     perchMarkers.push(marker);
     perch.marker = marker;

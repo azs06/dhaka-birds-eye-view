@@ -36,16 +36,30 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .flight-shell[lang="bn"] .num { font-family: var(--font-bangla), sans-serif; }
 kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; padding: 0 6px; border-radius: 5px; border: 1px solid rgba(246,240,225,.5); font-size: 12px; font-weight: 600; line-height: 1; }
 .hud-icon { width: 18px; height: 18px; flex: none; display: block; }
-.flight-shell::before { content: ""; position: absolute; z-index: 2; inset: 0; pointer-events: none; opacity: .14; background-image: radial-gradient(circle at 24% 26%, rgba(255,238,204,.24), transparent 36%), radial-gradient(circle at 78% 72%, rgba(169,211,203,.12), transparent 32%); mix-blend-mode: soft-light; }
 .world { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
-.world canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: block; filter: saturate(1.03); }
-.atmosphere { position: absolute; inset: 0; pointer-events: none; background: linear-gradient(180deg, rgba(255,228,186,.08), transparent 34%, transparent 76%, rgba(34,28,24,.09)); mix-blend-mode: multiply; transition: background 1.4s ease, opacity 1.4s ease; }
-.atmosphere[data-weather="cloudy"] { background: linear-gradient(180deg, rgba(226,220,208,.07), transparent 56%, rgba(32,36,34,.11)); }
-.atmosphere[data-weather="rain"], .atmosphere[data-weather="drizzle"] { background: radial-gradient(circle at 50% 42%, transparent 32%, rgba(18,36,40,.14) 100%), linear-gradient(180deg, rgba(26,46,50,.15), rgba(12,28,30,.18)); }
-.atmosphere[data-weather="storm"] { background: radial-gradient(circle at 50% 40%, transparent 24%, rgba(8,22,28,.22) 100%), linear-gradient(180deg, rgba(12,28,34,.24), rgba(6,18,22,.28)); }
-.atmosphere[data-weather="fog"] { background: linear-gradient(180deg, rgba(234,230,220,.14), rgba(196,200,192,.16)); mix-blend-mode: screen; }
-.atmosphere[data-daylight="night"] { background: radial-gradient(circle at 50% 44%, transparent 38%, rgba(2,10,18,.1) 100%), linear-gradient(180deg, rgba(4,14,24,.03), rgba(2,8,14,.08)); }
-.flight-dynamics { position: absolute; z-index: 2; inset: -4%; pointer-events: none; opacity: 0; background: radial-gradient(circle at 50% 47%, transparent 42%, rgba(215,255,244,.03) 68%, rgba(16,32,30,.16) 100%); mix-blend-mode: screen; will-change: opacity, transform; transition: opacity .35s ease; }
+/* Nothing over the canvas filters or blends with it. A CSS filter or a
+   mix-blend-mode layer above WebGL makes the browser re-composite the whole
+   canvas through an extra pass every frame, which at 4K alone cost a steady
+   60 fps. The tints below are plain alpha overlays retuned to land where the
+   old multiply or screen blend did. Multiplying by a pale tint is a faint dark
+   veil weighted toward the channels the tint lacks, and screening a dark tint
+   a fainter pale one; the deep tints are pre-mixed for a typical pixel, the sky
+   for the top stops and the city for the bottom ones. */
+.world canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: block; }
+.atmosphere { position: absolute; inset: 0; pointer-events: none; background: linear-gradient(180deg, rgba(60,40,0,.02), transparent 34%, transparent 76%, rgba(15,13,11,.09)); transition: background 1.4s ease, opacity 1.4s ease; }
+.atmosphere[data-weather="cloudy"] { background: linear-gradient(180deg, rgba(40,30,15,.012), transparent 56%, rgba(14,16,15,.11)); }
+.atmosphere[data-weather="rain"], .atmosphere[data-weather="drizzle"] { background: radial-gradient(circle at 50% 42%, transparent 32%, rgba(11,22,24,.14) 100%), linear-gradient(180deg, rgba(21,37,40,.15), rgba(5,13,14,.18)); }
+.atmosphere[data-weather="storm"] { background: radial-gradient(circle at 50% 40%, transparent 24%, rgba(5,13,17,.22) 100%), linear-gradient(180deg, rgba(10,22,27,.24), rgba(3,8,10,.28)); }
+.atmosphere[data-weather="fog"] { background: linear-gradient(180deg, rgba(249,247,245,.14), rgba(237,238,236,.16)); }
+.atmosphere[data-daylight="night"] { background: radial-gradient(circle at 50% 44%, transparent 38%, rgba(1,5,9,.1) 100%), linear-gradient(180deg, rgba(2,8,14,.03), rgba(1,4,6,.08)); }
+/* Fog at night used to screen the night shading, which left it all but
+   invisible; keep it that way rather than darkening a foggy night. */
+.atmosphere[data-weather="fog"][data-daylight="night"] { background: none; }
+/* The speed vignette is hidden outright at rest; the frame loop flags it
+   active only while it has any opacity. It turns visible at once and stays
+   visible through its fade-out before hiding again. */
+.flight-dynamics { position: absolute; z-index: 2; inset: -4%; pointer-events: none; opacity: 0; visibility: hidden; background: radial-gradient(circle at 50% 47%, transparent 42%, rgba(241,255,251,.03) 68%, rgba(191,255,250,.02) 100%); will-change: opacity, transform; transition: opacity .35s ease, visibility 0s .35s; }
+.flight-dynamics[data-active="true"] { visibility: visible; transition: opacity .35s ease; }
 
 /* ---------- the one surface ---------- */
 .hud { position: absolute; inset: 0; z-index: 4; pointer-events: none; transition: opacity .45s ease; }
@@ -135,7 +149,13 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
 .hud-more .hud-panel { top: 52px; right: 0; width: 316px; max-height: calc(100vh - 96px); overflow-y: auto; transform-origin: calc(100% - 22px) -10px; }
 
 /* ---------- bottom left: the flight readout ---------- */
-.hud-readout { left: 16px; bottom: 16px; }
+.hud-readout { left: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; }
+/* The frame-rate readout rides just above the speed chip. Near-opaque glass
+   and no backdrop blur, so the readout adds no compositing work of its own. */
+.fps-chip { align-self: flex-start; height: 26px; display: inline-flex; align-items: center; padding: 0 11px; border-radius: 13px; background: var(--glass-solid); box-shadow: inset 0 0 0 1px var(--line); color: var(--paper); font-size: 12.5px; font-weight: 600; white-space: nowrap; pointer-events: none; }
+/* A wide touch screen keeps the steering stick in this corner, so lift the
+   readout clear of it. */
+.hud-readout.touch:not(.open) .fps-chip { margin-bottom: calc(90px + env(safe-area-inset-bottom)); }
 .readout-card { border-radius: 26px; transition: background .2s, box-shadow .2s, padding .2s; }
 .readout-chip { height: 52px; display: flex; align-items: center; gap: 12px; padding: 0 18px 0 20px; border-radius: 26px; background: var(--glass); -webkit-backdrop-filter: blur(14px) saturate(1.15); backdrop-filter: blur(14px) saturate(1.15); box-shadow: inset 0 0 0 1px var(--line), 0 6px 18px rgba(22,12,8,.16); color: var(--paper); white-space: nowrap; transition: opacity .4s; }
 .tele { display: inline-flex; align-items: baseline; gap: 5px; }
@@ -704,6 +724,10 @@ html:not([data-js="1"]) .sky-bird.initial { animation: sky-bird-initial 2.7s cub
   .hud-chip { padding: 0 13px; font-size: 14.5px; }
   .hud-readout { top: calc(max(12px, env(safe-area-inset-top)) + 52px); left: 12px; bottom: auto; }
   .readout-chip { height: 44px; gap: 9px; padding: 0 14px; border-radius: 22px; }
+  /* On a phone the speed chip sits up top, under the place chip, so the
+     frame-rate readout hangs below it, well away from the thumb controls. */
+  .hud-readout { flex-direction: column-reverse; }
+  .hud-readout.touch:not(.open) .fps-chip { margin-bottom: 0; }
   .tele b { font-size: 17px; }
   .hud-map { top: calc(max(12px, env(safe-area-inset-top)) + 52px); right: 12px; bottom: auto; --map-size: 64px; }
   .hud-credit { display: none; }
@@ -723,7 +747,7 @@ html:not([data-js="1"]) .sky-bird.initial { animation: sky-bird-initial 2.7s cub
   .sheet-paused { display: flex; align-items: center; gap: 6px; margin: -2px 0 4px; color: var(--soft); font-size: 13px; }
   .sheet-paused .hud-icon { width: 14px; height: 14px; }
   .sheet-open::after { content: ""; position: absolute; inset: 0; z-index: 3; background: rgba(24,16,12,.45); pointer-events: none; }
-  .has-open .hud-w:not(.open) :is(.readout-chip, .minimap) { opacity: 0; pointer-events: none; }
+  .has-open .hud-w:not(.open) :is(.readout-chip, .minimap, .fps-chip) { opacity: 0; pointer-events: none; }
   .perch-prompt { bottom: calc(220px + env(safe-area-inset-bottom)); height: 44px; font-size: 14.5px; }
   .pause-overlay { padding: 22px 18px 14px; }
 

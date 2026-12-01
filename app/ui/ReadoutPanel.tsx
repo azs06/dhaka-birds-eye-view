@@ -1,7 +1,7 @@
 import { type Dispatch, type RefObject, type SetStateAction } from "react";
 import type { Bird } from "../flight/birds";
 import { CRUISE_SPEED, DEFAULT_FLIGHT_ALTITUDE } from "../flight/constants";
-import { type Strings, type Locale, localDigits } from "../i18n";
+import { type Strings, type Locale, fill, localDigits } from "../i18n";
 import { HudIcon } from "./HudIcon";
 import type { HudOpen, HudPanel } from "./panel-types";
 
@@ -11,6 +11,8 @@ type ReadoutPanelProps = {
   verticalSpeedRef: RefObject<HTMLSpanElement | null>;
   compassRef: RefObject<HTMLSpanElement | null>;
   flightModeRef: RefObject<HTMLSpanElement | null>;
+  fpsRef: RefObject<HTMLSpanElement | null>;
+  fpsOn: boolean;
   locale: Locale;
   t: Strings;
   hudOpen: HudOpen;
@@ -21,11 +23,11 @@ type ReadoutPanelProps = {
 };
 
 export function ReadoutPanel({
-  speedRef, altitudeRef, verticalSpeedRef, compassRef, flightModeRef, locale, t, hudOpen, setHudOpen,
-  touchDevice, toggleHud, selectedBird,
+  speedRef, altitudeRef, verticalSpeedRef, compassRef, flightModeRef, fpsRef, fpsOn, locale, t, hudOpen,
+  setHudOpen, touchDevice, toggleHud, selectedBird,
 }: ReadoutPanelProps) {
   const flightKeys: Array<[string[], string]> = [[["W", "S"], t.hintClimbDive], [["A", "D"], t.hintBank], [["Space"], t.hintFlap], [["Ctrl", "Q"], t.hintBrakeKey], [["Shift"], t.hintBoostKey], [["E"], t.hintLand]];
-  const hudKeys: Array<[string[], string]> = [[["G"], t.keyDrift], [["I"], t.keyPlace], [["M"], t.keyMap], [["C"], t.keyCamera], [["L"], t.keyLandmarks], [["R", "[", "]"], t.keyRadio], [["H"], t.keyHide], [["Esc"], t.keyEsc]];
+  const hudKeys: Array<[string[], string]> = [[["G"], t.keyDrift], [["I"], t.keyPlace], [["M"], t.keyMap], [["C"], t.keyCamera], [["L"], t.keyLandmarks], [["R", "[", "]"], t.keyRadio], [["H"], t.keyHide], [["F"], t.keyFps], [["Esc"], t.keyEsc]];
   const keyRow = (list: Array<[string[], string]>) => (
     <div className="hud-keys">
       {list.map(([caps, label]) => (
@@ -35,7 +37,10 @@ export function ReadoutPanel({
   );
 
   return (
-    <div className={`hud-w hud-readout${hudOpen === "readout" ? " open" : ""}`}>
+    <div className={`hud-w hud-readout${hudOpen === "readout" ? " open" : ""}${touchDevice ? " touch" : ""}`}>
+      {/* Sits just above the readout chip. The frame loop writes the numbers;
+          until its first half-second window closes it shows dashes. */}
+      {fpsOn && <span ref={fpsRef} className="fps-chip num" aria-hidden="true">{fill(t.fpsValue, { fps: "–", ms: "–" })}</span>}
       <div className="readout-card" role={hudOpen === "readout" ? "dialog" : undefined} aria-label={t.telemetry}>
         {hudOpen === "readout" && (
           <div className="hud-head">

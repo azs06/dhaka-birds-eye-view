@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { CLOUD_BASE_ALTITUDE, CLOUD_FIELD_RADIUS, CLOUD_LAYER_DEPTH } from "../../flight/constants";
+import { freezeStaticTransforms, markMovingTransform, skipMatrixWhileHidden } from "../freeze-transforms";
 import type { CityContext } from "./context";
 
 export function addClouds(city: CityContext) {
@@ -27,6 +28,11 @@ export function addClouds(city: CityContext) {
       (random() * 2 - 1) * CLOUD_FIELD_RADIUS,
     );
     cloud.userData.speed = 1.2 + random() * 1.8;
+    // The frame loop drifts and wraps each cloud and the weather rescales it;
+    // the puffs only ever ride along. Hidden (isometric view, weather, faded
+    // out) a cloud draws nothing, so its matrices wait until it is shown,
+    // when it recomposes from wherever it has drifted to.
+    freezeStaticTransforms(skipMatrixWhileHidden(markMovingTransform(cloud)));
     scene.add(cloud);
     clouds.push(cloud);
   }

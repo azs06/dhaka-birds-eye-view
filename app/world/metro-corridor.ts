@@ -181,11 +181,13 @@ export function buildMetroCorridor(
   stations: MetroStationFootprint[],
   cellSize = 180,
 ): MetroCorridorIndex {
-  const segmentGrid = new Map<string, MetroSegment[]>();
-  const stationGrid = new Map<string, MetroStationFootprint[]>();
-  const keyFor = (cellX: number, cellZ: number) => `${cellX}:${cellZ}`;
+  const segmentGrid = new Map<number, MetroSegment[]>();
+  const stationGrid = new Map<number, MetroStationFootprint[]>();
+  // Numeric keys, exact for cell indices within ±2²⁰: every procedural plot
+  // and tree asks this index, and a string key per lookup was measurable.
+  const keyFor = (cellX: number, cellZ: number) => (cellX + 0x100000) * 0x200000 + (cellZ + 0x100000);
 
-  const addToGrid = <T,>(grid: Map<string, T[]>, item: T, minX: number, maxX: number, minZ: number, maxZ: number) => {
+  const addToGrid = <T,>(grid: Map<number, T[]>, item: T, minX: number, maxX: number, minZ: number, maxZ: number) => {
     const startX = Math.floor(minX / cellSize);
     const endX = Math.floor(maxX / cellSize);
     const startZ = Math.floor(minZ / cellSize);

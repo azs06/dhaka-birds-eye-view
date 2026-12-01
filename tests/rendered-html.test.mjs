@@ -3,6 +3,9 @@ import { access, readdir, readFile } from "node:fs/promises";
 import test from "node:test";
 import { resolveBuildingCollision } from "../app/flight/flight-collision.mjs";
 import { buildMetroCorridor, metroGirderSampleCount } from "../app/world/metro-corridor.ts";
+import * as THREE from "three";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { buildBirdRig, mergeRigidBirdParts } from "../app/flight/bird-rig.ts";
 import { BIRDS } from "../app/flight/birds.ts";
 import { CAMERA_MODES, cameraModeQueryValue, parseCameraModeParam } from "../app/flight/camera-mode.ts";
 import { PLACE_NAMES_BN, STATION_TEXT_BN, STRINGS } from "../app/i18n.ts";
@@ -418,6 +421,23 @@ test("every playable bird ships a model the game can animate", async () => {
       assert.deepEqual(channels, expected, `${bird.id} ${clip.name} drives different joints from the crow`);
     }
     assert.ok(gltf.meshes.length <= 60, `${bird.id} has ${gltf.meshes.length} meshes; parts should be merged`);
+    // The procedural wing poses and the wingtip trails find their joints by
+    // name, and GLTFLoader renames nodes on the way in ("WingJoint.L" arrives as
+    // "WingJointL"), so the authored names in the JSON prove nothing. Load the
+    // model as the game does, merge its parts, then build the rig the frame loop
+    // poses: every joint must be found, with each wingtip on its own side.
+    const loaded = await new Promise((resolve, reject) => {
+      new GLTFLoader().parse(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength), "", resolve, reject);
+    });
+    mergeRigidBirdParts(loaded.scene, () => new THREE.MeshBasicMaterial());
+    const rig = buildBirdRig(loaded.scene);
+    for (const joint of ["body", "neck", "head", "tail"]) assert.ok(rig[joint], `${bird.id} has no ${joint} joint the rig can find`);
+    loaded.scene.updateMatrixWorld(true);
+    for (const [wing, side] of [["wingL", -1], ["wingR", 1]]) {
+      assert.ok(rig[wing], `${bird.id} has no ${wing} chain the rig can find`);
+      const tip = rig[wing].tipAnchor.getWorldPosition(new THREE.Vector3());
+      assert.ok(tip.x * side > 1, `${bird.id} ${wing} tip sits at x=${tip.x.toFixed(2)}, not out on its own side`);
+    }
     // Names and notes must exist in both languages.
     for (const key of [bird.name, bird.note]) {
       assert.ok(STRINGS.en[key] && STRINGS.bn[key], `${bird.id} is missing ${key}`);

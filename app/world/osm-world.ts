@@ -3,15 +3,17 @@ import { clamp, distanceToSegmentSquared, pointInPolygon, polygonArea2D, seededR
 import { createMainThreadYielder } from "../lib/scheduling";
 import { inAirportClearance } from "./airfields";
 import type { BuildingCollider } from "./colliders";
+import { sealStaticSubtree } from "./freeze-transforms";
 import { applyFoliageWind, createFoliageCrownGeometry } from "./foliage";
 import { coordinatesToWorld, FLIGHT_EXTENT } from "./geo";
 import { DHAKA_PARKS, inDhakaPark } from "./green-space";
-import { mergeIntoMeshBatches } from "./mesh-batches";
+import { MeshBatchCells, mergeIntoMeshBatches } from "./mesh-batches";
 import { applyNightWindows } from "./night-windows";
 import { addRoadNetworkMeshes, waterLineWidth } from "./roads";
 import { createTrafficSimulation, type TrafficSimulation } from "./traffic";
 import { createMetroCorridor } from "./transit-corridors";
 import type { MapPoint, OsmMapData } from "./types";
+import { fitWorldSector, registerWorldSector, unregisterWorldSector } from "./world-sectors";
 
 export function polygonShape(points: MapPoint[]) {
   const shape = new THREE.Shape();
@@ -77,6 +79,9 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
   // overlaps and z-fights with the fallback world mid-load.
   root.visible = false;
   scene.add(root);
+  // Every layer of a map cell (water, roads, buildings) shares one culling
+  // sector, so a cell out of view is skipped with a single test.
+  const cells = new MeshBatchCells(root, "OSM cell");
   const colliders: BuildingCollider[] = [];
   const yieldIfNeeded = createMainThreadYielder();
 
@@ -118,6 +123,8 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
       for (let index = 0; index < vertexCount; index++) waterTint.toArray(tints, index * 3);
       geometry.setAttribute("color", new THREE.BufferAttribute(tints, 3));
       waterAreas.push(geometry);
+      // Triangulating a big lake is the slow case, so it must not skip the yield.
+      if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
       continue;
     }
     const ribbonWidth = waterLineWidth(feature.points);
@@ -157,11 +164,13 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
   });
-  await mergeIntoMeshBatches(root, waterAreas, waterAreaMaterial, "OSM water areas", isCancelled);
-  await mergeIntoMeshBatches(root, waterLines, waterLineMaterial, "OSM waterways", isCancelled);
+  await mergeIntoMeshBatches(cells, waterAreas, waterAreaMaterial, "OSM water areas", isCancelled);
+  await mergeIntoMeshBatches(cells, waterLines, waterLineMaterial, "OSM waterways", isCancelled);
 
-  await addRoadNetworkMeshes(root, data.roads, "OSM", isCancelled, scene);
+  await addRoadNetworkMeshes(cells, data.roads, "OSM", isCancelled, scene);
 
+  // The citywide horizon canopy. The building batches themselves live in
+  // their map cells' sectors beside the roads and water of the same cell.
   const verticalGroup = new THREE.Group();
   verticalGroup.name = "OSM vertical skyline";
   root.add(verticalGroup);
@@ -232,6 +241,13 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
   };
 
   const metroCorridor = createMetroCorridor(data.metroLines, data.metroStations);
+  // Five plaster and concrete shades, picked per building by id. Each shade
+  // is baked into its building's vertex colours under one white material:
+  // three multiplies the (linear) vertex colour into the (linear) material
+  // colour, so white × shade is the same diffuse colour the five separate
+  // materials gave, and the window shader reads it after that multiply. A
+  // cell then draws its buildings in one call instead of five.
+  const buildingShades = [0xd2ccc1, 0xc4beb4, 0xa39f97, 0xcbbfa8, 0x9a958c].map((color) => new THREE.Color(color));
   const buildingBuckets: THREE.BufferGeometry[][] = [[], [], [], [], []];
   const landmarkOsmIds = scene.userData.landmarkOsmIds as Set<number> | undefined;
   const landmarkColliders = (scene.userData.landmarkColliders as BuildingCollider[] | undefined) ?? [];
@@ -271,7 +287,12 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
       curveSegments: 1,
     });
     geometry.rotateX(-Math.PI / 2);
-    buildingBuckets[Math.abs(building.id) % buildingBuckets.length].push(geometry);
+    const bucket = Math.abs(building.id) % buildingBuckets.length;
+    const vertexCount = geometry.getAttribute("position").count;
+    const shades = new Float32Array(vertexCount * 3);
+    for (let index = 0; index < vertexCount; index++) buildingShades[bucket].toArray(shades, index * 3);
+    geometry.setAttribute("color", new THREE.BufferAttribute(shades, 3));
+    buildingBuckets[bucket].push(geometry);
     colliders.push({
       x: centerX,
       z: centerZ,
@@ -281,17 +302,19 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     });
     if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
-  // These five merged batches are the real Dhaka the player flies over, so they
-  // carry the window lighting that makes the city legible after dark.
-  const buildingMaterials = [0xd2ccc1, 0xc4beb4, 0xa39f97, 0xcbbfa8, 0x9a958c].map(
-    (color) => applyNightWindows(new THREE.MeshStandardMaterial({ color, roughness: 0.88, metalness: 0.01 }), 0.54, true),
+  // These merged batches are the real Dhaka the player flies over, so they
+  // carry the window lighting that makes the city legible after dark. One
+  // white material: the shades are in the vertex colours (see above).
+  const buildingMaterials = [0xffffff].map(
+    (color) => applyNightWindows(new THREE.MeshStandardMaterial({ color, vertexColors: true, roughness: 0.88, metalness: 0.01 }), 0.54, true),
   );
   // Nearby procedural towers and landmarks provide local shadows. Keeping the
-  // four citywide merged meshes out of the shadow pass avoids redrawing the
+  // citywide merged meshes out of the shadow pass avoids redrawing the
   // entire map into the large directional-light shadow camera every frame.
-  for (let index = 0; index < buildingBuckets.length; index++) {
-    await mergeIntoMeshBatches(verticalGroup, buildingBuckets[index], buildingMaterials[index], `OSM buildings ${index}`, isCancelled);
-  }
+  // The shades go in bucket by bucket, so within a cell the buildings draw in
+  // the order the five materials used to (lowest material id first), and a
+  // coplanar roof tie between neighbours resolves the same way.
+  await mergeIntoMeshBatches(cells, buildingBuckets.flat(), buildingMaterials[0], "OSM buildings", isCancelled);
 
   // Static 1-draw-call horizon canopy across Dhaka's 20 parks and major lake
   // shorelines so green landmarks stay visibly wooded beyond the 2,250 m
@@ -399,7 +422,18 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     return null;
   }
   const trafficSimulation = createTrafficSimulation(root, data.roads);
+  // Nothing in the mapped city moves as an object (traffic moves in its vertex
+  // shader, from per-vehicle poses), so none of it needs its matrices re-derived per frame,
+  // nor the renderer to walk its ~1,300 objects to find that out. Nothing is
+  // added under the root after this point.
+  sealStaticSubtree(root);
+  const sectors = [...cells.sectors.values()];
+  for (const sector of sectors) {
+    fitWorldSector(sector);
+    registerWorldSector(scene, sector);
+  }
   const dispose = () => {
+    for (const sector of sectors) unregisterWorldSector(scene, sector);
     trafficSimulation?.dispose();
     root.traverse((object) => {
       if (object instanceof THREE.Mesh) {

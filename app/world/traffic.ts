@@ -51,6 +51,44 @@ const TRAFFIC_MAX_CATCH_UP_STEPS = 2;
 const TRAFFIC_ELEVATED_METERS_PER_VEHICLE = 90;
 const TRAFFIC_ELEVATED_MAX_VEHICLES = 320;
 const TRAFFIC_GROUND_Y = 2.25;
+// Cabin centre above the body centre, in vehicle units (scaled with the vehicle).
+const TRAFFIC_CABIN_LIFT = 1.12;
+// Floats per vehicle in the shared pose buffer: the pose at the previous tick
+// (x, y, z, heading), the pose at the latest tick (x, y, z, heading, the
+// heading unwrapped onto the shortest arc from the previous one) and the size
+// scale.
+const TRAFFIC_POSE_STRIDE = 9;
+
+// The vehicle transform renderVehicles used to compose on the CPU every frame,
+// rebuilt per vertex from the two tick poses: position blended linearly,
+// heading blended along the arc the CPU already unwrapped, then
+// translate(position + lift·scale up) · rotateY(−heading) · scale. The same
+// rotation turns the normal (a uniform scale only changes its length, which
+// three normalises away), and instanceMatrix stays identity, so three's own
+// instancing, lighting and fog chunks run on unchanged. The depth materials
+// are not patched: neither mesh casts or receives shadows.
+const TRAFFIC_VERTEX_PARS = /* glsl */ `
+attribute vec4 trafficFrom;
+attribute vec4 trafficTo;
+attribute float trafficScale;
+uniform float trafficBlend;
+uniform float trafficLift;
+`;
+const TRAFFIC_BEGINNORMAL_VERTEX = /* glsl */ `
+#include <beginnormal_vertex>
+float trafficAngle = -( trafficFrom.w + ( trafficTo.w - trafficFrom.w ) * trafficBlend );
+float trafficCos = cos( trafficAngle );
+float trafficSin = sin( trafficAngle );
+// Matrix4.makeRotationY, column by column.
+mat3 trafficRotation = mat3( trafficCos, 0.0, -trafficSin, 0.0, 1.0, 0.0, trafficSin, 0.0, trafficCos );
+objectNormal = trafficRotation * objectNormal;
+`;
+const TRAFFIC_BEGIN_VERTEX = /* glsl */ `
+#include <begin_vertex>
+vec3 trafficPosition = trafficFrom.xyz + ( trafficTo.xyz - trafficFrom.xyz ) * trafficBlend;
+trafficPosition.y += trafficLift * trafficScale;
+transformed = trafficRotation * ( transformed * trafficScale ) + trafficPosition;
+`;
 
 function selectTrafficRoads(roads: OsmMapData["roads"]) {
   const majorKinds = new Set(["motorway", "trunk", "primary", "secondary"]);
@@ -220,12 +258,46 @@ export function createTrafficSimulation(
   const cabinGeometry = new THREE.BoxGeometry(3.15, 1.15, 2.55);
   const bodyMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.42, metalness: 0.18 });
   const cabinMaterial = new THREE.MeshStandardMaterial({ color: 0x6f898b, roughness: 0.23, metalness: 0.16 });
+  // Vehicles move only on simulation ticks, so the GPU gets their poses only
+  // then: one buffer, shared by both geometries so a single upload serves
+  // bodies and cabins. Between ticks the frames only move `blend.value`.
+  const poses = new Float32Array(instanceTotal * TRAFFIC_POSE_STRIDE);
+  const poseBuffer = new THREE.InstancedInterleavedBuffer(poses, TRAFFIC_POSE_STRIDE, 1);
+  poseBuffer.setUsage(THREE.DynamicDrawUsage);
+  const poseAttributes = {
+    trafficFrom: new THREE.InterleavedBufferAttribute(poseBuffer, 4, 0),
+    trafficTo: new THREE.InterleavedBufferAttribute(poseBuffer, 4, 4),
+    trafficScale: new THREE.InterleavedBufferAttribute(poseBuffer, 1, 8),
+  };
+  for (const [name, attribute] of Object.entries(poseAttributes)) {
+    bodyGeometry.setAttribute(name, attribute);
+    cabinGeometry.setAttribute(name, attribute);
+  }
+  // Shared by both materials (and each simulation has its own: the lakeside
+  // fallback and the mapped city keep separate clocks).
+  const blend = { value: 1 };
+  const placeOnGpu = (material: THREE.MeshStandardMaterial, lift: number) => {
+    const liftUniform = { value: lift };
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.trafficBlend = blend;
+      shader.uniforms.trafficLift = liftUniform;
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", `#include <common>\n${TRAFFIC_VERTEX_PARS}`)
+        .replace("#include <beginnormal_vertex>", TRAFFIC_BEGINNORMAL_VERTEX)
+        .replace("#include <begin_vertex>", TRAFFIC_BEGIN_VERTEX);
+    };
+    // The lift is a uniform, so bodies and cabins compile the same source.
+    material.customProgramCacheKey = () => "bev-traffic-poses-v1";
+  };
+  placeOnGpu(bodyMaterial, 0);
+  placeOnGpu(cabinMaterial, TRAFFIC_CABIN_LIFT);
+  // instanceMatrix keeps the identity the constructor wrote and is never
+  // re-uploaded: the shader places every vertex. That also leaves nothing
+  // to cull by, so culling stays off.
   const bodies = new THREE.InstancedMesh(bodyGeometry, bodyMaterial, instanceTotal);
   const cabins = new THREE.InstancedMesh(cabinGeometry, cabinMaterial, instanceTotal);
   bodies.name = "Traffic vehicle bodies";
   cabins.name = "Traffic vehicle cabins";
-  bodies.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  cabins.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   bodies.frustumCulled = false;
   cabins.frustumCulled = false;
   trafficRoot.add(bodies, cabins);
@@ -329,11 +401,6 @@ export function createTrafficSimulation(
   let overloadCooldown = 0;
   let currentTickHz = TRAFFIC_BASE_TICK_HZ;
   let visibleVehicles = elevatedTotal + Math.min(vehicleTotal, Math.max(8, Math.floor(vehicleTotal * 0.18)));
-  const matrix = new THREE.Matrix4();
-  const quaternion = new THREE.Quaternion();
-  const scale = new THREE.Vector3(1, 1, 1);
-  const renderPosition = new THREE.Vector3();
-  const up = new THREE.Vector3(0, 1, 0);
 
   // Put a deck vehicle onto an elevated route at a given point.
   const enterRoute = (vehicle: TrafficVehicle, next: { route: number; index: number; progress: number; direction: 1 | -1 }, visitor: boolean) => {
@@ -425,27 +492,38 @@ export function createTrafficSimulation(
     }
   };
 
-  const renderVehicles = (alpha: number) => {
+  // After a tick (vehicle state changes nowhere else): hand the GPU both tick
+  // poses of every vehicle in view. A vehicle snapped to a new place (a deck
+  // respawn, a roaming recall) has its previous pose set equal to its current
+  // one, so every blend draws it there, never part-way across the map.
+  const uploadPoses = () => {
+    // Only the simulation clock grows the count, so it is settled per tick.
     visibleVehicles = Math.min(instanceTotal, Math.max(visibleVehicles, elevatedTotal + Math.floor(12 + simulationTime * 120)));
     bodies.count = visibleVehicles;
     cabins.count = visibleVehicles;
     for (let index = 0; index < visibleVehicles; index++) {
       const vehicle = vehicles[index];
-      renderPosition.lerpVectors(vehicle.previousPosition, vehicle.position, alpha);
+      // The turn goes the short way round; unwrapping it here leaves the
+      // shader a plain blend, exactly previousHeading + headingDelta · blend.
       const headingDelta = Math.atan2(
         Math.sin(vehicle.heading - vehicle.previousHeading),
         Math.cos(vehicle.heading - vehicle.previousHeading),
       );
-      quaternion.setFromAxisAngle(up, -(vehicle.previousHeading + headingDelta * alpha));
-      scale.setScalar(vehicle.sizeScale);
-      matrix.compose(renderPosition, quaternion, scale);
-      bodies.setMatrixAt(index, matrix);
-      renderPosition.y += 1.12 * vehicle.sizeScale;
-      matrix.compose(renderPosition, quaternion, scale);
-      cabins.setMatrixAt(index, matrix);
+      const offset = index * TRAFFIC_POSE_STRIDE;
+      poses[offset] = vehicle.previousPosition.x;
+      poses[offset + 1] = vehicle.previousPosition.y;
+      poses[offset + 2] = vehicle.previousPosition.z;
+      poses[offset + 3] = vehicle.previousHeading;
+      poses[offset + 4] = vehicle.position.x;
+      poses[offset + 5] = vehicle.position.y;
+      poses[offset + 6] = vehicle.position.z;
+      poses[offset + 7] = vehicle.previousHeading + headingDelta;
+      // Joining a narrower deck can shrink a vehicle (enterRoute).
+      poses[offset + 8] = vehicle.sizeScale;
     }
-    bodies.instanceMatrix.needsUpdate = true;
-    cabins.instanceMatrix.needsUpdate = true;
+    poseBuffer.clearUpdateRanges();
+    poseBuffer.addUpdateRange(0, visibleVehicles * TRAFFIC_POSE_STRIDE);
+    poseBuffer.needsUpdate = true;
   };
 
   // A city-wide spread leaves only a handful of vehicles in view, so every
@@ -510,7 +588,8 @@ export function createTrafficSimulation(
     vehicle.previousPosition.copy(vehicle.position);
     vehicle.previousHeading = vehicle.heading;
   }
-  renderVehicles(1);
+  // Drawn at the latest poses (blend starts at 1) until the first update.
+  uploadPoses();
   return {
     follow(anchor) {
       anchorX = anchor.x;
@@ -529,10 +608,17 @@ export function createTrafficSimulation(
         accumulator -= step;
         steps++;
       }
-      renderVehicles(clamp(accumulator / step, 0, 1));
+      if (steps > 0) uploadPoses();
+      // The only per-frame change. While paused this is not called at all,
+      // so the blend, like the poses, stays where the last frame left it.
+      blend.value = clamp(accumulator / step, 0, 1);
     },
     dispose() {
       parent.remove(trafficRoot);
+      // Releases the instance matrix and colour buffers; the geometries
+      // release the shared pose buffer.
+      bodies.dispose();
+      cabins.dispose();
       bodyGeometry.dispose();
       cabinGeometry.dispose();
       bodyMaterial.dispose();

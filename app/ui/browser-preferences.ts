@@ -39,6 +39,21 @@ export function readSavedSoundVolume() {
   }
 }
 
+export const FPS_READOUT_KEY = "bev-fps-readout";
+export function readFpsReadoutPreference() {
+  // `?fps=1` turns the frame-rate readout on for this visit (handy when sending
+  // someone a link to measure with), `?fps=0` forces it off; otherwise the
+  // player's own saved choice holds, and it starts off.
+  const override = new URLSearchParams(window.location.search).get("fps");
+  if (override === "1") return true;
+  if (override === "0") return false;
+  try {
+    return window.localStorage.getItem(FPS_READOUT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
 export function readSkyPresetFromUrl() {
   const requested = new URLSearchParams(window.location.search).get("sky");
   return SKY_PRESETS.some((preset) => preset.id === requested) ? requested as string : "live";
