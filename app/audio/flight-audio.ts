@@ -643,7 +643,7 @@ export function createFlightAudio(initiallyMuted = false): FlightAudio {
     setSoundscape(next) {
       if (place === next) return;
       place = next;
-      if (enabled && context && next !== "city") scheduleStreetSound(3500 + Math.random() * 4000);
+      if (!paused && enabled && context && next !== "city") scheduleStreetSound(3500 + Math.random() * 4000);
     },
     setFlight(speed, altitude, verticalSpeed, resting = false, waterNearby = 0, wooded = false) {
       // Climbing out of the top of the cloud layer leaves the rain behind.

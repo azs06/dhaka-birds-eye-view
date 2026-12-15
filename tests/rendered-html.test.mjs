@@ -908,8 +908,8 @@ test("local sounds follow metro platforms, the river, parks, Old Dhaka and lakes
 
 test("the independent photo lens resets without moving the flight camera", async () => {
   const { photoCamera, initialLens } = await import("../app/flight/photography.ts");
-  const { PerspectiveCamera } = await import("three");
-  const camera = new PerspectiveCamera();
+  const { OrthographicCamera, PerspectiveCamera, Vector3 } = await import("three");
+  const camera = new PerspectiveCamera(58, 16 / 9, 2, 8000);
   camera.position.set(15, 35, 100);
   const studio = photoCamera();
   studio.start(camera);
@@ -918,6 +918,15 @@ test("the independent photo lens resets without moving the flight camera", async
   assert.equal(shot.zoom, 2);
   assert.deepEqual(camera.position.toArray(), [15, 35, 100]);
   assert.deepEqual(studio.frame(initialLens, 1).position.toArray(), camera.position.toArray());
+  const ortho = new OrthographicCamera(-200, 200, 200, -200, 20, 5200);
+  const target = new Vector3(100, 40, -50);
+  ortho.position.set(100 + 1000, 40 + 1000, -50 + 1000);
+  studio.startIsometric(camera, ortho, target, 400);
+  const isoShot = studio.frame(initialLens, 16 / 9);
+  const expectedDist = 200 / Math.tan(29 * Math.PI / 180);
+  assert.ok(Math.abs(isoShot.position.distanceTo(target) - expectedDist) < 1e-4);
+  assert.deepEqual(camera.position.toArray(), [15, 35, 100]);
+  assert.deepEqual(ortho.position.toArray(), [1100, 1040, 950]);
 });
 
 test("frame samples exclude pauses and preserve late frames in the rolling window", async () => {

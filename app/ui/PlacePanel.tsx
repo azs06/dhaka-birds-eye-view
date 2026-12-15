@@ -43,7 +43,7 @@ export function PlacePanel({
   const [rate, setRate] = useState(5);
   const [liveMinute, setLiveMinute] = useState(dhakaMinute);
   const hour = resolveSky(skyPresetId).hour;
-  const minute = hour === null ? liveMinute : Math.round(hour * 60);
+  const minute = hour === null ? (hudOpen === "place" ? dhakaMinute() : liveMinute) : Math.round(hour * 60);
   const time = localDigits(locale, clockSky(minute).label);
 
   useEffect(() => {
@@ -88,7 +88,7 @@ export function PlacePanel({
       </button>
       <div className="hud-panel" id="hud-place" role="dialog" aria-label={fill(t.placeOver, { place: areaName })}>
         {panelHead(studio ? t.studio : fill(t.placeOver, { place: areaName }))}
-        {studio && hudOpen === "place" ? <PhotoStudio t={t} setLens={setLens} save={savePhoto}
+        {studio && hudOpen === "place" ? <PhotoStudio locale={locale} t={t} setLens={setLens} save={savePhoto}
           busy={photoState === "saving"} failed={photoState === "failed"} area={areaName}
           close={() => toggleHud("place")} /> : <>
         <div className="wx-line">

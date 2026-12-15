@@ -69,8 +69,8 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
 .hud-idle .hud:not(:has(:focus-visible))::before,
 .is-drifting.hud-idle .touch-controls:not(:has(:focus-visible, [data-active="true"], [data-held="true"])) { opacity: 0; pointer-events: none; }
 .is-drifting.hud-idle .touch-controls:not(:has(:focus-visible, [data-active="true"], [data-held="true"])) > * { pointer-events: none; }
-.hud-hidden .hud > :not(.perch-prompt), .hud-hidden .hud::before { opacity: 0; pointer-events: none; }
-.is-paused .hud { opacity: 0; pointer-events: none; }
+.hud-hidden .hud > *, .hud-hidden .hud::before { opacity: 0; pointer-events: none; }
+.is-paused .hud, .is-paused .perch-prompt { opacity: 0; pointer-events: none; }
 .is-paused .hud > * { pointer-events: none; }
 
 .hud-head { display: flex; align-items: center; gap: 10px; min-height: 44px; margin: -6px -6px 8px -4px; }

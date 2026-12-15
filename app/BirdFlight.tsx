@@ -52,6 +52,7 @@ export function BirdFlight() {
   // On a phone the map and the settings open as sheets that hold the flight
   // still without raising the pause dialog. This records that hold.
   const sheetHoldRef = useRef(false);
+  const startingFlightRef = useRef(false);
   const flyingRef = useRef(false);
   const pausedRef = useRef(false);
   const restingRef = useRef(false);
@@ -261,49 +262,55 @@ export function BirdFlight() {
   const { shareState, sharedLink, shareView, savePhoto, photoState } = useShareView({ flightActionsRef, cameraMode, skyPresetId, conditions });
 
   const beginFlight = useCallback(async () => {
-    // Unlock Web Audio inside the gesture, before waiting on the bird model.
-    const startingAudio = audioRef.current?.start();
-    const wantedBird = birdRef.current;
-    if (mountedBirdIdRef.current !== wantedBird) {
-      if (requestedBirdIdRef.current !== wantedBird) {
-        loadBirdRef.current(birdById(wantedBird), false);
-      }
-      await new Promise<void>((resolve) => {
-        if (mountedBirdIdRef.current === wantedBird) {
-          resolve();
-          return;
+    if (startingFlightRef.current || flyingRef.current) return;
+    startingFlightRef.current = true;
+    try {
+      // Unlock Web Audio inside the gesture, before waiting on the bird model.
+      const startingAudio = audioRef.current?.start();
+      const wantedBird = birdRef.current;
+      if (mountedBirdIdRef.current !== wantedBird) {
+        if (requestedBirdIdRef.current !== wantedBird) {
+          loadBirdRef.current(birdById(wantedBird), false);
         }
-        const cap = window.setTimeout(resolve, 350);
-        birdReadyWaitersRef.current.push(() => {
-          window.clearTimeout(cap);
-          resolve();
+        await new Promise<void>((resolve) => {
+          if (mountedBirdIdRef.current === wantedBird) {
+            resolve();
+            return;
+          }
+          const cap = window.setTimeout(resolve, 350);
+          birdReadyWaitersRef.current.push(() => {
+            window.clearTimeout(cap);
+            resolve();
+          });
         });
-      });
+      }
+      if (titleLeavingTimerRef.current !== null) {
+        window.clearTimeout(titleLeavingTimerRef.current);
+        titleLeavingTimerRef.current = null;
+      }
+      flyingRef.current = true;
+      pausedRef.current = false;
+      restingRef.current = false;
+      titleLeavingRef.current = true;
+      wakeRenderLoopRef.current();
+      requestShadowUpdateRef.current();
+      setFlying(true);
+      setPaused(false);
+      setResting(false);
+      setMenuOpen("");
+      setHudOpen("");
+      setTitleReturning(false);
+      // The painted sky fades out over the swoop down into the chase camera.
+      setTitleLeaving(true);
+      titleLeavingTimerRef.current = window.setTimeout(() => {
+        titleLeavingTimerRef.current = null;
+        titleLeavingRef.current = false;
+        setTitleLeaving(false);
+      }, 1_400);
+      setSoundOn(await startingAudio ?? false);
+    } finally {
+      startingFlightRef.current = false;
     }
-    if (titleLeavingTimerRef.current !== null) {
-      window.clearTimeout(titleLeavingTimerRef.current);
-      titleLeavingTimerRef.current = null;
-    }
-    flyingRef.current = true;
-    pausedRef.current = false;
-    restingRef.current = false;
-    titleLeavingRef.current = true;
-    wakeRenderLoopRef.current();
-    requestShadowUpdateRef.current();
-    setFlying(true);
-    setPaused(false);
-    setResting(false);
-    setMenuOpen("");
-    setHudOpen("");
-    setTitleReturning(false);
-    // The painted sky fades out over the swoop down into the chase camera.
-    setTitleLeaving(true);
-    titleLeavingTimerRef.current = window.setTimeout(() => {
-      titleLeavingTimerRef.current = null;
-      titleLeavingRef.current = false;
-      setTitleLeaving(false);
-    }, 1_400);
-    setSoundOn(await startingAudio ?? false);
   }, []);
 
   const chooseLaunchSite = useCallback((site: (typeof LAUNCH_SITES)[number]) => {
@@ -408,7 +415,7 @@ export function BirdFlight() {
   });
   const { bootProgress, bootPhaseLabel } = useBootSequence({
     t, prefersReducedMotion, hydrated, mapStatus, birdModelReady, mapDownloadProgress, mapBuildStage,
-    bootLeaving, setBootLeaving, bootDismissed, setBootDismissed, stageReady: stageReady && sceneReady,
+    bootLeaving, setBootLeaving, bootDismissed, setBootDismissed, stageReady, sceneReady,
   });
   const titleSky = useTitleSky({
     flyingRef, birdId, openingBird, openingArt, titleLeavingRef, flying, titleLeaving, portraitPhone,
@@ -528,7 +535,7 @@ export function BirdFlight() {
             {...menuFocus}
             locale={locale} t={t} birdId={birdId} titleBeat={titleBeat} menuOpen={menuOpen}
             setMenuOpen={setMenuOpen} touchDevice={touchDevice} launchSiteId={launchSiteId}
-            skyPresetId={skyPresetId} chooseSkyPreset={chooseSkyPreset} beginFlight={beginFlight} watchDhaka={() => { toggleDrift(); void beginFlight(); }}
+            skyPresetId={skyPresetId} chooseSkyPreset={chooseSkyPreset} beginFlight={beginFlight} watchDhaka={() => { if (!driftRef.current) toggleDrift(); void beginFlight(); }}
             chooseLaunchSite={chooseLaunchSite} bootBlocking={bootBlocking} selectedBird={selectedBird}
             otherLocale={otherLocale} selectedSite={selectedSite} selectedSky={selectedSky}
             skyName={skyName} skyNote={skyNote} weatherIconKey={weatherIconKey}
@@ -538,7 +545,8 @@ export function BirdFlight() {
       )}
 
       {flying && (
-        <div className="hud" aria-hidden={paused || hudHidden} inert={paused || hudHidden}>
+        <>
+          <div className="hud" aria-hidden={paused || hudHidden} inert={paused || hudHidden}>
           {/* Top left: where you are, the weather, the sky and the radio. */}
           <PlacePanel
             conditions={conditions} setLens={setLens} chooseConditions={next => {
@@ -595,9 +603,6 @@ export function BirdFlight() {
             skyIsDay={skyIsDay} panelHead={panelHead} sheetNote={sheetNote}
           />
 
-          <div ref={perchPromptRef} className="perch-prompt" data-visible="false" data-state="approach" role="status">
-            <kbd lang="en">E</kbd><span ref={perchLabelRef}>{t.perchLand}</span><i ref={perchRangeRef} className="perch-range num" />
-          </div>
           {inspecting && (
             <button type="button" className="inspect-exit hud-chip" onClick={releaseInspectionCamera}>
               <span>{t.inspecting}</span><b>{t.inspectReturn}</b>
@@ -610,7 +615,11 @@ export function BirdFlight() {
               holdFlightKey={holdFlightKey}
             />
           )}
-        </div>
+          </div>
+          <div ref={perchPromptRef} className="perch-prompt" data-visible="false" data-state="approach" role="status" aria-hidden={paused}>
+            <kbd lang="en">E</kbd><span ref={perchLabelRef}>{t.perchLand}</span><i ref={perchRangeRef} className="perch-range num" />
+          </div>
+        </>
       )}
 
       {flying && paused && (

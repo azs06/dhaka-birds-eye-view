@@ -861,7 +861,13 @@ export function useFlightScene({
         applyConditions();
       },
       setLens(next) {
-        if (!lens && next) studio.start(camera);
+        if (!lens && next) {
+          if (flyingRef.current && cameraModeRef.current === "ISOMETRIC") {
+            studio.startIsometric(camera, orthoCamera, cameraTarget, smoothedOrthoSpan);
+          } else {
+            studio.start(camera);
+          }
+        }
         lens = next;
       },
       capturePhoto: (postcard) => new Promise(resolve => {
@@ -1888,7 +1894,7 @@ export function useFlightScene({
       const targetCrowScale = isIsometric && !inspectionTarget
         ? clamp(smoothedOrthoSpan / 118, 2.2, 4.2)
         : 1;
-      smoothedCrowScale = reducedMotion
+      smoothedCrowScale = reducedMotion || lens
         ? targetCrowScale
         : THREE.MathUtils.lerp(smoothedCrowScale, targetCrowScale, 1 - Math.exp(-8 * dt));
       if (Math.abs(crow.scale.x - smoothedCrowScale) > 0.002) {
@@ -1930,32 +1936,42 @@ export function useFlightScene({
         isoStemPositions[4] = Math.max(0.1, crow.position.y - surfaceY - 0.75);
         isoStemGeometry.attributes.position.needsUpdate = true;
       }
+      const diveFovRush = clamp(-verticalSpeed / 22, 0, 1) * 2.2;
+      const climbFovTighten = clamp(verticalSpeed / 20, 0, 1) * 0.8;
+      const targetFov = reducedMotion ? 58 : 55 + speedAmount * 4.2 + (boost ? 2.4 : 0) + diveFovRush - climbFovTighten;
+      const nextFov = THREE.MathUtils.lerp(camera.fov, targetFov, 1 - Math.exp(-1.9 * dt));
+      if (Math.abs(nextFov - camera.fov) > 0.01) {
+        camera.fov = nextFov;
+        camera.updateProjectionMatrix();
+      }
+      const activeCamera = lens ? studio.frame(lens, camera.aspect) : isIsometric ? orthoCamera : camera;
       // Keep every cloud within the field around this frame's camera, even while
       // paused or after a jump to a far landmark, and fade it out over the outer
       // edge so wrapping to the far side never pops.
       const cloudFieldSpan = CLOUD_FIELD_RADIUS * 2;
+      const cloudAnchor = lens ? activeCamera.position : camera.position;
       for (const cloud of scene.userData.clouds as THREE.Group[]) {
         const shouldShow = (cloud.userData.weatherVisible as boolean | undefined ?? cloud.visible) && !isIsometric;
         cloud.visible = shouldShow;
         if (!shouldShow) continue;
-        cloud.position.x = camera.position.x - CLOUD_FIELD_RADIUS
-          + THREE.MathUtils.euclideanModulo(cloud.position.x - camera.position.x + CLOUD_FIELD_RADIUS, cloudFieldSpan);
-        cloud.position.z = camera.position.z - CLOUD_FIELD_RADIUS
-          + THREE.MathUtils.euclideanModulo(cloud.position.z - camera.position.z + CLOUD_FIELD_RADIUS, cloudFieldSpan);
-        const edgeDistance = Math.max(Math.abs(cloud.position.x - camera.position.x), Math.abs(cloud.position.z - camera.position.z));
+        cloud.position.x = cloudAnchor.x - CLOUD_FIELD_RADIUS
+          + THREE.MathUtils.euclideanModulo(cloud.position.x - cloudAnchor.x + CLOUD_FIELD_RADIUS, cloudFieldSpan);
+        cloud.position.z = cloudAnchor.z - CLOUD_FIELD_RADIUS
+          + THREE.MathUtils.euclideanModulo(cloud.position.z - cloudAnchor.z + CLOUD_FIELD_RADIUS, cloudFieldSpan);
+        const edgeDistance = Math.max(Math.abs(cloud.position.x - cloudAnchor.x), Math.abs(cloud.position.z - cloudAnchor.z));
         const edgeFade = 1 - THREE.MathUtils.smoothstep(edgeDistance, CLOUD_FIELD_RADIUS - CLOUD_EDGE_FADE, CLOUD_FIELD_RADIUS);
         // Only a cloud the camera is right beside, inside or skimming needs the
         // per-puff check: how much clear air is left between the camera and
         // the nearest puff's surface.
         let nearFade = 1;
-        const cloudDy = camera.position.y - cloud.position.y;
+        const cloudDy = cloudAnchor.y - cloud.position.y;
         if (edgeDistance < 300 && Math.abs(cloudDy) < 140) {
           const cloudScale = cloud.scale.x;
           let clearAir = CLOUD_NEAR_FADE_START;
           for (const puff of cloud.children) {
-            const dx = camera.position.x - (cloud.position.x + puff.position.x * cloudScale);
+            const dx = cloudAnchor.x - (cloud.position.x + puff.position.x * cloudScale);
             const dy = cloudDy - puff.position.y * cloudScale;
-            const dz = camera.position.z - (cloud.position.z + puff.position.z * cloudScale);
+            const dz = cloudAnchor.z - (cloud.position.z + puff.position.z * cloudScale);
             const shell = Math.hypot(
               dx / (puff.scale.x * cloudScale),
               dy / (puff.scale.y * cloudScale),
@@ -1968,19 +1984,10 @@ export function useFlightScene({
         const material = (cloud.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>).material;
         material.opacity = (cloud.userData.weatherOpacity ?? 0.55) * edgeFade * nearFade;
       }
-      const diveFovRush = clamp(-verticalSpeed / 22, 0, 1) * 2.2;
-      const climbFovTighten = clamp(verticalSpeed / 20, 0, 1) * 0.8;
-      const targetFov = reducedMotion ? 58 : 55 + speedAmount * 4.2 + (boost ? 2.4 : 0) + diveFovRush - climbFovTighten;
-      const nextFov = THREE.MathUtils.lerp(camera.fov, targetFov, 1 - Math.exp(-1.9 * dt));
-      if (Math.abs(nextFov - camera.fov) > 0.01) {
-        camera.fov = nextFov;
-        camera.updateProjectionMatrix();
-      }
       velocityVec.set(horizontalForward.x * speed, verticalSpeed, horizontalForward.z * speed);
       // Refresh world matrices on the posed bird so wingtip ribbons start flush
       // on the feather tips rather than one frame behind.
       crow.updateMatrixWorld(true);
-      const activeCamera = lens ? studio.frame(lens, camera.aspect) : isIsometric ? orthoCamera : camera;
       airflowVfx.update(dt, velocityVec, activeCamera.position, speedAmount, verticalSpeed, boost, active, reducedMotion);
       // While a landmark is inspected the weather follows the view there, so the
       // rain and the star dome sit round the camera, not round the distant bird.

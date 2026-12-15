@@ -9,6 +9,15 @@ export function photoCamera() {
   const origin = new THREE.PerspectiveCamera();
   return {
     start(camera: THREE.PerspectiveCamera) { origin.copy(camera); },
+    startIsometric(camera: THREE.PerspectiveCamera, ortho: THREE.OrthographicCamera, target: THREE.Vector3, span: number) {
+      origin.copy(camera);
+      const distance = (span * 0.5) / Math.tan(THREE.MathUtils.degToRad(origin.fov * 0.5));
+      origin.position.copy(ortho.position).sub(target);
+      if (origin.position.lengthSq() === 0) origin.position.set(1, 1, 1);
+      origin.position.normalize().multiplyScalar(distance).add(target);
+      origin.position.y = Math.max(2, origin.position.y);
+      origin.lookAt(target);
+    },
     frame(settings: Lens, aspect: number) {
       lens.copy(origin);
       lens.aspect = aspect;
