@@ -311,6 +311,7 @@ type FoliageWindOptions = {
 };
 
 // How dark it is, 0 by day to 1 at night; the lamp glow fades in with it.
+export const LEAF_TINT = { value: new THREE.Vector3(1, 1, 1) };
 export const FOLIAGE_NIGHT = { value: 0 };
 
 /**
@@ -329,6 +330,7 @@ export function applyFoliageWind<T extends THREE.MeshStandardMaterial>(material:
     shader.uniforms.bevFoliageTime = FOLIAGE_TIME;
     shader.uniforms.bevFoliageFocus = FOLIAGE_FOCUS;
     shader.uniforms.bevFoliageSun = FOLIAGE_SUN;
+    shader.uniforms.bevLeafTint = LEAF_TINT;
     shader.uniforms.bevFoliageNight = FOLIAGE_NIGHT;
     const defines = [
       cards ? "#define BEV_CARDS" : "",
@@ -493,6 +495,7 @@ reflectedLight.indirectDiffuse += ( diffuseColor.rgb * 2.4 + vec3( 0.26, 0.13, 0
         "#include <common>",
         `#include <common>
 ${defines}
+uniform vec3 bevLeafTint;
 uniform vec4 bevFoliageSun;
 uniform vec4 bevFoliageWind;
 uniform float bevFoliageTime;
@@ -508,6 +511,7 @@ varying vec3 bevLampLight;
       .replace(
         "#include <color_fragment>",
         `#include <color_fragment>
+diffuseColor.rgb *= bevLeafTint;
 // Shaded underside, sunlit top, dark gaps between the cluster's lumps.
 float bevTop = smoothstep( -0.85, 0.75, bevCrownY );
 float bevShade = mix( 0.6, 1.12, bevTop ) * mix( 0.6, 1.0, bevLeafData.x );

@@ -12,6 +12,9 @@ Cloudflare Worker.
   alignment, fetched live from Overpass with a bundled snapshot
   (`public/dhaka-map.json`) as fallback. Procedural district tiles fill the gaps
   out to ±12 km, and sampled traffic runs on the real road network.
+- **City life** — pigeons cross between rooftops while black kites circle overhead.
+  Watch for laundry in the wind, paper kites over Old Dhaka, boats on Hatirjheel
+  and the Buriganga, and fireflies along Hatirjheel and Dhanmondi Lake at dusk.
 - **Sky** — driven by Dhaka's actual solar position and live Open-Meteo
   conditions, so rain, cloud, fog, and storms are whatever the city is having.
   After dark the whole city lights up: a procedural window grid evaluated in the
@@ -52,9 +55,45 @@ city under its Bengali name, পাখির চোখে ঢাকা. Pick whe
 the camera there before you start, then press `Take off` or just `Enter`. The
 status line reports whether the city came from the live map or the saved one.
 
-Touch controls appear automatically on devices with no mouse. Tap a pink diamond
-on the minimap to fly the camera to that landmark, and use `◐` to hold the sky at
-dawn, noon, golden hour, or night instead of following Dhaka's current time.
+Choose **Watch Dhaka** to start with Scenic Drift enabled. Press `G` to
+switch between this guided route and free flight. Touch controls appear on
+devices with no mouse.
+
+In **More → Scenic drift**, choose **City** for the full circuit, **Lakes**
+for Hatirjheel and the Gulshan approach, or **Old Dhaka** for Lalbagh,
+the Buriganga and Sadarghat. Each route joins from the current position.
+The chase camera eases sideways during hands-off flight. Steering takes
+priority, and reduced motion keeps the standard camera framing.
+
+Dawn brings low mist between the buildings. Look for sunbeams below clouds
+during the day and reflected skylines on the water. Night bloom is skipped
+on low-power devices.
+
+Tap the scene or press `H` to hide or restore the controls. The toolbar
+fades after four seconds of inactivity. Move the pointer or tap to bring
+it back. Open the map from the toolbar or press `M`. Tap the speed and
+altitude to see the flight readout and shortcuts.
+
+Open the location name (`I`) to scrub through Dhaka time. Play advances the
+sky by 1, 5 or 20 simulated minutes per second, even with the panel closed.
+Dragging or selecting a preset stops playback. Live restores the city clock.
+Dawn, golden hour and dusk track the solar arc for the current date. Share
+this spot preserves a custom time (for example `?sky=16:45`). Save photo
+downloads a PNG at the current render resolution without the flight controls.
+
+**Seasons & weather** in the same panel lets you preview Bangladesh's six seasons.
+Auto keeps observed weather and uses Dhaka's date for seasonal colour. Choosing
+a season sets a typical temperature and weather preview. A weather tile can
+override that preview. Wind speed and direction still follow the observation.
+Share this spot includes both selections, for example
+`?season=barsha&weather=drizzle&sky=dawn`.
+
+**Photo mode** holds the flight while you pan, tilt, move, zoom and adjust
+exposure. Save postcard adds a border, the neighbourhood name and a Dhaka
+signature to the PNG. Close the panel to return to the flight camera.
+
+Listen at low altitude for occasional station chimes, river horns, lake sounds,
+park birds and Old Dhaka rickshaw bells. These use the game sound control.
 
 ## Birds
 
@@ -75,12 +114,9 @@ lists them for the game.
 
 ## Sound
 
-The world has its own sound, on from take-off: a warm breeze that builds gently
-with speed and in a dive, soft wingbeats when climbing or flapping, a slow
-ambient sky harmony in open air (muted whenever the radio plays), distant city
-and street chimes when skimming low, monsoon rain and far-off thunder, and the
-calls of the city's birds. `♫` opens a panel with a volume slider (the setting
-is remembered) and a mute button.
+Game sound starts at 80% with wind at 60% of its own range. Open **…**
+to adjust the overall level, change wind sound, or mute the game. All three settings
+are remembered. The wind still affects flight even when its sound is off.
 
 The radio is separate and optional. Turn it on with `◉` or `R` and it plays
 over the world's sound, which drops back but does not stop. It has its own
@@ -134,7 +170,10 @@ In the browser console, `__birdFlightDiagnostics()` returns draw calls, triangle
 and geometry counts, procedural tile counts, frame timings, traffic state, and a
 `landing` block (current speed, targeted perch, range, and whether an approach is
 committed) for tuning the flare.
-The same values are mirrored onto the canvas element's `dataset` every 30 frames.
+Call `__birdFlightDiagnostics().frames` for the latest 300 focused flight intervals,
+including average FPS, median, 95th and 99th percentile frame times in milliseconds
+and the number over 25 ms. Pauses, photo mode and unfocused intervals are excluded.
+The canvas also reports draw calls, triangles, resources and traffic every 30 frames.
 
 ## Prerequisites
 

@@ -31,7 +31,8 @@ const TITLE_BOOT_SCRIPT = `(() => {
     const el = Math.asin(Math.sin(lat) * Math.sin(dec) + Math.cos(lat) * Math.cos(dec) * Math.cos(ha)) / r;
     const liveDay = el > -0.8;
     const sky = q.get("sky");
-    const art = sky === "dusk" || sky === "night" ? "dusk" : sky === "dawn" || sky === "noon" || sky === "golden" ? "dawn" : liveDay ? "dawn" : "dusk";
+    const minute = /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(sky) ? Number(sky.slice(0,2))*60 + Number(sky.slice(3)) : null;
+    const art = minute !== null ? (minute > 324 && minute < 1122 ? "dawn" : "dusk") : sky === "dusk" || sky === "night" ? "dusk" : sky === "dawn" || sky === "noon" || sky === "golden" ? "dawn" : liveDay ? "dawn" : "dusk";
     const root = document.documentElement;
     root.dataset.js = "1";
     root.dataset.initialLiveDay = liveDay ? "1" : "0";

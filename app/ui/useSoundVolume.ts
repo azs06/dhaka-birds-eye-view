@@ -1,25 +1,27 @@
-import { type RefObject, useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import type { FlightAudio } from "../audio/flight-audio";
-import { SOUND_VOLUME_KEY, noopSubscribe, readSavedSoundVolume } from "./browser-preferences";
+import { type RefObject, useEffect, useState, useSyncExternalStore } from "react";
+import { DEFAULT_SOUND_VOLUME, DEFAULT_WIND_VOLUME, type FlightAudio } from "../audio/flight-audio";
+import { SOUND_VOLUME_KEY, WIND_VOLUME_KEY, noopSubscribe, readSavedSoundVolume, readSavedWindVolume, saveSoundSetting } from "./browser-preferences";
+
+function useLevel(key: string, read: () => number, fallback: number) {
+  const saved = useSyncExternalStore(noopSubscribe, read, () => fallback);
+  const [chosen, setChosen] = useState<number | null>(null);
+  const change = (value: number) => {
+    setChosen(value);
+    saveSoundSetting(key, value);
+  };
+  return [chosen ?? saved, change] as const;
+}
 
 export function useSoundVolume(audioRef: RefObject<FlightAudio | null>) {
-  // The server renders the designed level; a saved setting swaps in on the client.
-  const savedSoundVolume = useSyncExternalStore(noopSubscribe, readSavedSoundVolume, () => 1);
-  const [chosenSoundVolume, setChosenSoundVolume] = useState<number | null>(null);
-  const soundVolume = chosenSoundVolume ?? savedSoundVolume;
+  const [soundVolume, changeSoundVolume] = useLevel(SOUND_VOLUME_KEY, readSavedSoundVolume, DEFAULT_SOUND_VOLUME);
+  const [windVolume, changeWindVolume] = useLevel(WIND_VOLUME_KEY, readSavedWindVolume, DEFAULT_WIND_VOLUME);
 
-  // Keep the engine at the chosen volume, including one restored from a past visit.
   useEffect(() => {
     audioRef.current?.setVolume(soundVolume);
   }, [audioRef, soundVolume]);
-  const changeSoundVolume = useCallback((next: number) => {
-    setChosenSoundVolume(next);
-    try {
-      window.localStorage.setItem(SOUND_VOLUME_KEY, String(next));
-    } catch {
-      // The setting still holds for this visit.
-    }
-  }, []);
+  useEffect(() => {
+    audioRef.current?.setWindVolume(windVolume);
+  }, [audioRef, windVolume]);
 
-  return { soundVolume, changeSoundVolume };
+  return { soundVolume, changeSoundVolume, windVolume, changeWindVolume };
 }

@@ -1,3 +1,4 @@
+import { createWaterMaterial } from "../water";
 import * as THREE from "three";
 import type { WaterRibbon } from "../types";
 import type { CityContext } from "./context";
@@ -19,7 +20,7 @@ export function addHatirjheelLake(city: CityContext) {
   waterShape.closePath();
   const water = new THREE.Mesh(
     new THREE.ShapeGeometry(waterShape),
-    new THREE.MeshPhysicalMaterial({
+    createWaterMaterial({
       color: 0x48665a,
       roughness: 0.24,
       metalness: 0.02,
@@ -29,7 +30,7 @@ export function addHatirjheelLake(city: CityContext) {
       polygonOffsetFactor: 2,
       polygonOffsetUnits: 2,
       alphaHash: true,
-    }),
+    }, [[...top, ...bottom].map(({ x, y }) => [x, -y])]),
   );
   water.rotation.x = -Math.PI / 2;
   water.position.y = 0.45;

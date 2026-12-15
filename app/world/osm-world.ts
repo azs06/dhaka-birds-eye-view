@@ -1,3 +1,4 @@
+import { createWaterMaterial } from "./water";
 import * as THREE from "three";
 import { clamp, distanceToSegmentSquared, pointInPolygon, polygonArea2D, seededRandom, smoothRange } from "../lib/math";
 import { createMainThreadYielder } from "../lib/scheduling";
@@ -78,6 +79,7 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
   root.visible = false;
   scene.add(root);
   const colliders: BuildingCollider[] = [];
+  const roofs: Array<Pick<BuildingCollider, "x" | "z" | "top">> = [];
   const yieldIfNeeded = createMainThreadYielder();
 
   const waterAreas: THREE.BufferGeometry[] = [];
@@ -94,6 +96,7 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
   const cityCoreSouthWest = coordinatesToWorld(23.7150, 90.3500);
   const cityCoreNorthEast = coordinatesToWorld(23.8800, 90.4560);
   for (const feature of data.water) {
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
     const waterJitter = (Math.abs(feature.id) % 7) * 0.008;
     if (feature.area && feature.points.length >= 3) {
       const geometry = new THREE.ShapeGeometry(polygonShape(feature.points));
@@ -134,9 +137,8 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
       geometry.translate((x1 + x2) / 2, 0.64 + waterJitter + (index & 1) * 0.004, (z1 + z2) / 2);
       waterLines.push(geometry);
     }
-    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
-  const waterAreaMaterial = new THREE.MeshPhysicalMaterial({
+  const waterAreaMaterial = createWaterMaterial({
     color: 0xffffff,
     vertexColors: true,
     roughness: 0.22,
@@ -146,7 +148,7 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     polygonOffset: true,
     polygonOffsetFactor: 0,
     polygonOffsetUnits: 0,
-  });
+  }, data.water.filter(feature => feature.area).map(feature => feature.points));
   const waterLineMaterial = new THREE.MeshPhysicalMaterial({
     color: 0x566355,
     roughness: 0.22,
@@ -272,6 +274,10 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     });
     geometry.rotateX(-Math.PI / 2);
     buildingBuckets[Math.abs(building.id) % buildingBuckets.length].push(geometry);
+    if (height >= 8 && pointInPolygon(centerX - 3.2, centerZ, building.points)
+      && pointInPolygon(centerX + 3.2, centerZ, building.points)) {
+      roofs.push({ x: centerX, z: centerZ, top: height });
+    }
     colliders.push({
       x: centerX,
       z: centerZ,
@@ -425,5 +431,5 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     }
     root.visible = true;
   };
-  return { colliders, reveal, dispose, hasRoads: data.roads.length > 0 };
+  return { colliders, roofs, mapRoofs: waterAreaMaterial.mapRoofs, reveal, dispose, hasRoads: data.roads.length > 0 };
 }

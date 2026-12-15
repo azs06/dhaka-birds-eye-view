@@ -5,7 +5,7 @@ import { FLIGHT_EXTENT, coordinatesToWorld } from "../world/geo";
 import { AREA_LANDMARKS, DHAKA_LANDMARKS, type DhakaLandmark, WATER_LANDMARKS } from "../world/landmark-data";
 import type { MapStatus } from "../world/types";
 import { HudIcon } from "./HudIcon";
-import type { HudOpen, HudPanel } from "./panel-types";
+import type { HudOpen } from "./panel-types";
 
 const mapPosition = (lat: number, lon: number) => {
   const world = coordinatesToWorld(lat, lon);
@@ -27,18 +27,17 @@ type MiniMapProps = {
   touchDevice: boolean;
   mapStatus: MapStatus;
   skyIsDay: boolean;
-  toggleHud: (panel: HudPanel) => void;
   panelHead: (title: string) => ReactNode;
   sheetNote: ReactNode;
 };
 
 export function MiniMap({
   mapBirdRef, landmarkRangeRef, focusLandmarkRef, locale, t, setInspecting, hudOpen, nearestLandmark,
-  touchDevice, mapStatus, skyIsDay, toggleHud, panelHead, sheetNote,
+  touchDevice, mapStatus, skyIsDay, panelHead, sheetNote,
 }: MiniMapProps) {
   return (
     <div className={`hud-w hud-map${hudOpen === "map" ? " open" : ""}`} data-daylight={skyIsDay ? "day" : "night"}>
-      <div className="map-card" role={hudOpen === "map" ? "dialog" : undefined} aria-label={t.mapTitle}>
+      <div id="flight-map" hidden={hudOpen !== "map"} className="map-card" role={hudOpen === "map" ? "dialog" : undefined} aria-label={t.mapTitle}>
         {hudOpen === "map" && (
           <>
             {touchDevice && <div className="sheet-grab" aria-hidden="true" />}
@@ -74,7 +73,6 @@ export function MiniMap({
             ))}
             <div ref={mapBirdRef} className="map-bird" />
           </div>
-          {hudOpen !== "map" && <button type="button" className="map-dial-hit" onClick={() => toggleHud("map")} aria-expanded={false} aria-label={t.mapOpen} />}
         </div>
         {hudOpen === "map" && (
           <>

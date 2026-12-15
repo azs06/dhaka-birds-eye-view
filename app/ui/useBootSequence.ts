@@ -6,7 +6,7 @@ import type { MapStatus } from "../world/types";
 // The leaving/dismissed flags stay with the caller, which needs them earlier.
 export function useBootSequence({
   t, prefersReducedMotion, hydrated, mapStatus, birdModelReady, mapDownloadProgress, mapBuildStage,
-  bootLeaving, setBootLeaving, bootDismissed, setBootDismissed, stageReady,
+  bootLeaving, setBootLeaving, bootDismissed, setBootDismissed, stageReady, sceneReady,
 }: {
   t: Strings;
   prefersReducedMotion: boolean;
@@ -20,6 +20,7 @@ export function useBootSequence({
   bootDismissed: boolean;
   setBootDismissed: Dispatch<SetStateAction<boolean>>;
   stageReady: boolean;
+  sceneReady: boolean;
 }) {
   const [bootTimedOut, setBootTimedOut] = useState(false);
 
@@ -30,7 +31,7 @@ export function useBootSequence({
     return () => window.clearTimeout(timer);
   }, [hydrated, bootDismissed, bootTimedOut]);
 
-  const bootReady = hydrated && stageReady && ((birdModelReady && mapStatus !== "loading") || bootTimedOut);
+  const bootReady = hydrated && stageReady && ((birdModelReady && mapStatus !== "loading" && sceneReady) || bootTimedOut);
   const bootProgress = bootReady || bootLeaving || bootDismissed
     ? 100
     : !hydrated
@@ -39,7 +40,8 @@ export function useBootSequence({
           98,
           Math.round(
             18
-            + (stageReady ? 20 : 0)
+            + (stageReady ? 14 : 0)
+            + (sceneReady ? 6 : 0)
             + (birdModelReady ? 14 : 0)
             + mapDownloadProgress * 24
             + (mapBuildStage === "osm" ? 6 : mapBuildStage === "tiles" ? 16 : mapBuildStage === "done" ? 24 : 0),
@@ -47,7 +49,7 @@ export function useBootSequence({
         );
   const bootPhaseLabel = bootProgress >= 100
     ? t.bootPhaseReady
-    : !stageReady
+    : !stageReady || !sceneReady
       ? t.bootPhaseSky
       : !birdModelReady
         ? t.bootPhaseBird

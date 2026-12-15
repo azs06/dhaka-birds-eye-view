@@ -73,7 +73,7 @@ import { buildRoseGardenPalace } from "./builders/rose-garden-palace";
 import { buildTejgaonAirport } from "./builders/tejgaon-airport";
 import { buildBusTerminal } from "./builders/bus-terminal";
 
-export function addPersistentDhakaLandmarks(scene: THREE.Scene) {
+export async function addPersistentDhakaLandmarks(scene: THREE.Scene, checkpoint: () => Promise<void>) {
   const root = new THREE.Group();
   root.name = "OpenStreetMap-accurate Dhaka landmarks";
   const colliders: BuildingCollider[] = [];
@@ -155,6 +155,7 @@ export function addPersistentDhakaLandmarks(scene: THREE.Scene) {
   const { detailGroup } = createDetailGroup({ ...toolkit, ...footprints, proceduralKinds, root });
 
   for (const landmark of DHAKA_LANDMARKS) {
+    await checkpoint();
     const colliderStart = colliders.length;
     const { group, anchor, outline: partOutline, walls, slab, frame, top } = detailGroup(landmark);
     const cosH = Math.cos(group.rotation.y);
@@ -511,8 +512,10 @@ export function addPersistentDhakaLandmarks(scene: THREE.Scene) {
   treeWoodGeo.dispose();
   treePadGeo.dispose();
 
+  await checkpoint();
   addMetroLine({ ...toolkit, root, scene });
 
+  await checkpoint();
   addElevatedRoads({ ...toolkit, root, scene });
 
   scene.add(root);

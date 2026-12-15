@@ -1,6 +1,5 @@
 import * as THREE from "three";
 import { Sky } from "three/examples/jsm/objects/Sky.js";
-import type { ProceduralDistrictTile } from "../world/procedural-districts";
 
 // Pieces of the one-off scene setup that close over nothing but their
 // arguments. useFlightScene calls each at the point its statements used to run.
@@ -8,16 +7,14 @@ import type { ProceduralDistrictTile } from "../world/procedural-districts";
 export function createFlightRenderer(mount: HTMLDivElement, lowPowerDevice: boolean) {
   // Phones pay for MSAA and a 2048² shadow map in both fill rate and memory, and
   // they are exactly the devices that cannot afford either. Detect them once.
-  const renderer = new THREE.WebGLRenderer({ antialias: !lowPowerDevice, powerPreference: "high-performance" });
+  const options = { antialias: !lowPowerDevice, powerPreference: "high-performance" } as const;
+  const renderer = new THREE.WebGLRenderer(options);
+  renderer.domElement.dataset.renderer = "webgl";
   renderer.setSize(mount.clientWidth, mount.clientHeight);
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, lowPowerDevice ? 1.25 : 1.5));
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
-  // The city never moves and the sun steps only every 30s, so re-rendering ~2M
-  // triangles into the shadow map at 60Hz buys almost nothing. It is not fully
-  // static though — the crow casts a shadow and district tiles stream in and
-  // out of visibility — so refresh on demand plus a low steady cadence rather
-  // than freezing it outright.
+  // The flight loop coordinates moving casters, light changes and tile swaps.
   renderer.shadowMap.autoUpdate = false;
   renderer.shadowMap.needsUpdate = true;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -133,18 +130,24 @@ export function releaseSceneResources(scene: THREE.Scene) {
   // Materials hold GPU textures (canvas ground, sprite labels, window atlases)
   // that survive material.dispose() unless released explicitly, and Sprites are
   // not Meshes so the old Mesh-only walk skipped every label in the scene.
+  const materials = new Set<THREE.Material>();
+  const geometries = new Set<THREE.BufferGeometry>();
   const releaseMaterial = (material: THREE.Material) => {
+    if (materials.has(material)) return;
+    materials.add(material);
     for (const value of Object.values(material)) {
       if (value instanceof THREE.Texture) value.dispose();
     }
     material.dispose();
   };
-  // Detached district tiles still own GPU resources: reattach them so the
-  // walk below releases those too.
-  for (const tile of (scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined) ?? []) scene.add(tile.group);
+  // The district disposer has already released its attached and detached tiles.
   scene.traverse((object) => {
     if (object instanceof THREE.Mesh || object instanceof THREE.Points || object instanceof THREE.Line) {
-      object.geometry.dispose();
+      if (object instanceof THREE.InstancedMesh) object.dispose();
+      if (!geometries.has(object.geometry)) {
+        geometries.add(object.geometry);
+        object.geometry.dispose();
+      }
     }
     const material = (object as Partial<THREE.Mesh>).material;
     if (!material) return;

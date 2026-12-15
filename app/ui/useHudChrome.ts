@@ -48,13 +48,14 @@ export function useHudIdle(flying: boolean) {
   // closed controls fade, and any movement brings them back.
   useEffect(() => {
     if (!flying) return;
-    let timer = window.setTimeout(() => setHudIdle(true), 4_000);
+    let timer: number;
     const wake = () => {
       setHudIdle(false);
       window.clearTimeout(timer);
       timer = window.setTimeout(() => setHudIdle(true), 4_000);
     };
-    const events = ["pointermove", "pointerdown", "keydown"] as const;
+    wake();
+    const events = ["pointermove", "pointerdown", "keydown", "focusin"] as const;
     for (const name of events) window.addEventListener(name, wake, { passive: true });
     return () => {
       window.clearTimeout(timer);

@@ -3,7 +3,7 @@ import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js
 import { createMainThreadYielder } from "../lib/scheduling";
 
 // Side of the square map cells that static world geometry is merged into.
-const WORLD_MESH_CELL_SIZE = 2400;
+export const WORLD_MESH_CELL_SIZE = 2400;
 
 // Merge static world geometry into one mesh per map cell. Merging by cell rather
 // than by arrival order is what lets the renderer cull: each mesh's bounds are a
@@ -21,6 +21,7 @@ export async function mergeIntoMeshBatches(
   const yieldIfNeeded = createMainThreadYielder();
   const cells = new Map<string, THREE.BufferGeometry[]>();
   for (const geometry of geometries) {
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
     geometry.computeBoundingBox();
     const box = geometry.boundingBox!;
     const key = `${Math.floor((box.min.x + box.max.x) / 2 / WORLD_MESH_CELL_SIZE)}:${Math.floor((box.min.z + box.max.z) / 2 / WORLD_MESH_CELL_SIZE)}`;

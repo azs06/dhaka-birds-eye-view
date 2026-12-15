@@ -1,7 +1,8 @@
+import { DEFAULT_SOUND_VOLUME, DEFAULT_WIND_VOLUME } from "../audio/flight-audio";
 import * as THREE from "three";
 import { type BirdId, readBird } from "../flight/birds";
 import { type CameraMode, parseCameraModeParam } from "../flight/camera-mode";
-import { SKY_PRESETS, solarPosition } from "../atmosphere/sky";
+import { duskPainting, resolveSky, solarPosition } from "../atmosphere/sky";
 import { clamp } from "../lib/math";
 
 // Both of these read browser-only state that must not differ between the server
@@ -30,18 +31,33 @@ export function noopSubscribe() {
 }
 
 export const SOUND_VOLUME_KEY = "bev-sound-volume";
-export function readSavedSoundVolume() {
+export const WIND_VOLUME_KEY = "bev-wind-volume";
+export const MUTED_KEY = "bev-sound-muted";
+
+function readLevel(key: string, fallback: number, max: number) {
   try {
-    const saved = Number(window.localStorage.getItem(SOUND_VOLUME_KEY) ?? "1");
-    return Number.isFinite(saved) ? clamp(saved, 0, 1.5) : 1;
+    const saved = Number(window.localStorage.getItem(key) ?? fallback);
+    return Number.isFinite(saved) ? clamp(saved, 0, max) : fallback;
   } catch {
-    return 1;
+    return fallback;
+  }
+}
+
+export const readSavedSoundVolume = () => readLevel(SOUND_VOLUME_KEY, DEFAULT_SOUND_VOLUME, 1.5);
+export const readSavedWindVolume = () => readLevel(WIND_VOLUME_KEY, DEFAULT_WIND_VOLUME, 1);
+export const readSavedMute = () => readLevel(MUTED_KEY, 0, 1) === 1;
+
+export function saveSoundSetting(key: string, value: number) {
+  try {
+    window.localStorage.setItem(key, String(value));
+  } catch {
+    // Storage can be unavailable in private browsing. Keep the session setting.
   }
 }
 
 export function readSkyPresetFromUrl() {
   const requested = new URLSearchParams(window.location.search).get("sky");
-  return SKY_PRESETS.some((preset) => preset.id === requested) ? requested as string : "live";
+  return resolveSky(requested).id;
 }
 
 export function readCameraModeFromUrl(): CameraMode {
@@ -103,6 +119,6 @@ export function readOpeningTitleArt(): "dawn" | "dusk" {
     return latchedOpeningArt;
   }
   const sky = readSkyPresetFromUrl();
-  latchedOpeningArt = sky === "dusk" || sky === "night" || (sky === "live" && !readWelcomeLiveIsDay()) ? "dusk" : "dawn";
+  latchedOpeningArt = duskPainting(sky, readWelcomeLiveIsDay()) ? "dusk" : "dawn";
   return latchedOpeningArt;
 }

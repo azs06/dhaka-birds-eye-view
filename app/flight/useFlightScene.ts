@@ -1,27 +1,39 @@
+import { createShadowRefresh } from "./shadow-refresh";
+import { createMainThreadYielder } from "../lib/scheduling";
+import { createFrameSamples } from "./frame-samples";
+import { createViewFrustum } from "../world/view-culling";
+import { soundscapeAt } from "../audio/soundscape";
+import { drawPostcard, photoCamera, type Lens } from "./photography";
+import { previewWeather, readConditions } from "../atmosphere/seasons";
+import { waterSky } from "../world/water";
+import { createCinema } from "../atmosphere/cinema";
+import { journeys, journeyIds, type Journey } from "./journeys";
 import { type Dispatch, type RefObject, type SetStateAction, useEffect } from "react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { createAirflowVfx } from "../atmosphere/airflow-vfx";
 import { CLOUD_SHADOW, cloudShadowDriftSpeed } from "../atmosphere/cloud-shadows";
-import { SKY_PRESETS } from "../atmosphere/sky";
+import { resolveSky } from "../atmosphere/sky";
 import { DEFAULT_WEATHER, type WeatherSnapshot, type WeatherStatus } from "../atmosphere/weather-types";
 import { createWeatherVfx } from "../atmosphere/weather-vfx";
 import { type FlightAudio, createFlightAudio } from "../audio/flight-audio";
 import { type Locale, STRINGS, fill, localDigits, placeName } from "../i18n";
 import { readJsonWithProgress } from "../lib/fetch-progress";
 import { clamp } from "../lib/math";
-import { readSavedSoundVolume, readSkyPresetFromUrl } from "../ui/browser-preferences";
+import { readSavedMute, readSavedWindVolume, readSavedSoundVolume, readSkyPresetFromUrl } from "../ui/browser-preferences";
 import { focusedControlClaim, focusedControlClaimsKey } from "../ui/focus-claims";
 import { FLIGHT_MODE_KEYS } from "../ui/label-keys";
 import { addCity } from "../world/city";
+import { addCityLife } from "../world/city-life";
 import { addImmediateCityMass } from "../world/city-mass";
 import { type BuildingCollider, COLLISION_CELL_SIZE, type Perch, buildColliderGrid, buildColliderGridAsync, collisionCandidates, insertColliderIntoGrid } from "../world/colliders";
 import { FOLIAGE_FOCUS, FOLIAGE_TIME, FOLIAGE_WIND, FOLIAGE_WIND_TARGET, setFoliageLite } from "../world/foliage";
 import { FLIGHT_EXTENT, coordinatesToWorld, worldToCoordinates } from "../world/geo";
-import { AREA_LANDMARKS, DHAKA_LANDMARKS, type DhakaLandmark, LANDMARK_MODULE_BY_KIND, type LandmarkModuleStats } from "../world/landmark-data";
+import { inDhakaPark } from "../world/green-space";
+import { WATER_LANDMARKS, AREA_LANDMARKS, DHAKA_LANDMARKS, type DhakaLandmark, LANDMARK_MODULE_BY_KIND, type LandmarkModuleStats } from "../world/landmark-data";
 import { HORIZON_MASS_ANCHOR, HORIZON_MASS_INNER_RADIUS, NIGHT_WINDOW_FOCUS } from "../world/night-windows";
 import { addOpenStreetMapWorld } from "../world/osm-world";
-import { type ProceduralDistrictTile, addProceduralDistrictTiles, proceduralTileDetailAt, setProceduralTileDetail, updateTileLeafCards } from "../world/procedural-districts";
+import { type ProceduralDistrictTile, addProceduralDistrictTiles } from "../world/procedural-districts";
 import { addRoadNetworkMeshes, proceduralFallbackRoads } from "../world/roads";
 import type { TrafficSimulation } from "../world/traffic";
 import type { MapPoint, MapStatus, OsmMapData, WaterRibbon, WorldLabelEntry } from "../world/types";
@@ -51,6 +63,7 @@ export type FlightSceneBindings = {
   flyingRef: RefObject<boolean>;
   pausedRef: RefObject<boolean>;
   restingRef: RefObject<boolean>;
+  journeyRef: RefObject<Journey>;
   driftRef: RefObject<boolean>;
   driftPickWaypointRef: RefObject<boolean>;
   hudHiddenRef: RefObject<boolean>;
@@ -79,6 +92,7 @@ export type FlightSceneBindings = {
   setAreaLabel: Dispatch<SetStateAction<string>>;
   setNearestLandmark: Dispatch<SetStateAction<string>>;
   setMapStatus: Dispatch<SetStateAction<MapStatus>>;
+  setSceneReady: Dispatch<SetStateAction<boolean>>;
   setBirdModelReady: Dispatch<SetStateAction<boolean>>;
   setMapDownloadProgress: Dispatch<SetStateAction<number>>;
   setMapBuildStage: Dispatch<SetStateAction<"downloading" | "osm" | "tiles" | "done">>;
@@ -86,26 +100,42 @@ export type FlightSceneBindings = {
   setWeather: Dispatch<SetStateAction<WeatherSnapshot>>;
 };
 
+// React needs a synchronous teardown even when unmount interrupts a build slice.
+function mountScene(setup: (onCleanup: (release: () => void) => void) => Promise<void>) {
+  const releases: (() => void)[] = [];
+  const dispose = () => {
+    while (releases.length) releases.pop()!();
+  };
+  void setup((release) => releases.push(release)).catch((error) => {
+    if (!releases.length && error instanceof DOMException && error.name === "AbortError") return;
+    dispose();
+    reportError(error);
+  });
+  return dispose;
+}
+
 // The whole 3D world lives in one effect that never re-runs. Every binding is a
 // ref or a state setter, so the dependency list below is identity-stable and
 // the effect still fires exactly once per mount.
 export function useFlightScene({
   mountRef, speedRef, altitudeRef, verticalSpeedRef, compassRef, flightModeRef, flightEffectRef, mapBirdRef,
   perchPromptRef, perchLabelRef, perchRangeRef, landmarkRangeRef, sheetHoldRef, flyingRef, pausedRef,
-  restingRef, driftRef, driftPickWaypointRef, hudHiddenRef, cameraModeRef, audioRef, focusLandmarkRef,
+  restingRef, journeyRef, driftRef, driftPickWaypointRef, hudHiddenRef, cameraModeRef, audioRef, focusLandmarkRef,
   flightActionsRef, setSkyHourRef, dismissOverlayRef, localeRef, relabelRef, birdRef, requestedBirdIdRef,
   mountedBirdIdRef, birdReadyWaitersRef, loadBirdRef, requestShadowUpdateRef, wakeRenderLoopRef,
   titleLeavingRef, titleLeavingTimerRef, setPaused, setResting, setDriftOn, setChosenCameraMode,
-  setInspecting, setAreaLabel, setNearestLandmark, setMapStatus, setBirdModelReady, setMapDownloadProgress,
+  setInspecting, setAreaLabel, setNearestLandmark, setMapStatus, setSceneReady, setBirdModelReady, setMapDownloadProgress,
   setMapBuildStage, setWeatherStatus, setWeather,
 }: FlightSceneBindings) {
-  useEffect(() => {
+  useEffect(() => mountScene(async (onCleanup) => {
     const mount = mountRef.current;
     if (!mount) return;
     const birdReadyWaiters = birdReadyWaitersRef.current;
-    const flightAudio = createFlightAudio();
+    let stationPoints: MapPoint[] = [];
+    const flightAudio = createFlightAudio(readSavedMute());
     audioRef.current = flightAudio;
     flightAudio.setVolume(readSavedSoundVolume());
+    flightAudio.setWindVolume(readSavedWindVolume());
     const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
     // Read live: a player can flip the OS setting without reloading the flight.
     let reducedMotion = reducedMotionQuery.matches;
@@ -118,6 +148,9 @@ export function useFlightScene({
     setFoliageLite(lowPowerDevice);
 
     const scene = new THREE.Scene();
+    // The root is always identity. Re-composing it marks every static child
+    // dirty and defeats matrixAutoUpdate=false on the baked city geometry.
+    scene.matrixAutoUpdate = false;
     HORIZON_MASS_INNER_RADIUS.value = 0;
     scene.background = new THREE.Color(0xc3ced6);
     scene.fog = new THREE.FogExp2(0xc5ccd2, 0.0005);
@@ -135,31 +168,15 @@ export function useFlightScene({
       20,
       5_200,
     );
-    const renderer = createFlightRenderer(mount, lowPowerDevice);
-    const requestShadowUpdate = () => {
-      renderer.shadowMap.needsUpdate = true;
-    };
-
-    const sky = createHazedSky();
-    scene.add(sky);
-
-    const { hemisphere, sun, skyFill } = addFlightLights(scene, lowPowerDevice);
-
     let disposed = false;
-    const buildingColliders = addCity(scene);
-    relabelRef.current = (nextLocale) => (scene.userData.relabel as ((locale: Locale) => void) | undefined)?.(nextLocale);
-    relabelRef.current(localeRef.current);
-    // Elevated-road decks are struck like buildings but kept out of the
-    // building lists, which the map passes scan linearly for clearings.
-    const elevatedRoadColliders = (scene.userData.elevatedRoadColliders as BuildingCollider[] | undefined) ?? [];
-    let buildingColliderGrid = buildColliderGrid([...buildingColliders, ...elevatedRoadColliders]);
-    const fallbackRoads = proceduralFallbackRoads();
-    addImmediateCityMass(scene, fallbackRoads);
-    const immediateRoadFallback = new THREE.Group();
-    immediateRoadFallback.name = "Immediate Greater Dhaka road network";
-    scene.add(immediateRoadFallback);
-    scene.userData.proceduralRoadFallback = immediateRoadFallback;
-    const immediateRoadPromise = addRoadNetworkMeshes(immediateRoadFallback, fallbackRoads, "Immediate fallback", () => disposed, scene, true);
+    const controller = new AbortController();
+    onCleanup(() => {
+      disposed = true;
+      controller.abort();
+      flightAudio.dispose();
+      audioRef.current = null;
+      reducedMotionQuery.removeEventListener("change", onReducedMotionChange);
+    });
     const mapRequestStartedAt = performance.now();
     // The bundled snapshot first: it is a static file, so the real city appears
     // as soon as it is built instead of waiting on Overpass, which the worker
@@ -167,39 +184,88 @@ export function useFlightScene({
     // if the snapshot is missing, before the sparse procedural grid.
     const fetchMapData = async (): Promise<OsmMapData> => {
       try {
-        const snapshot = await fetch("/dhaka-map.json", { signal: AbortSignal.timeout(20_000) });
+        const snapshot = await fetch("/dhaka-map.json", { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]) });
         if (!snapshot.ok) throw new Error(`Map snapshot failed with ${snapshot.status}`);
         return await readJsonWithProgress<OsmMapData>(snapshot, (fraction) => {
           if (!disposed) setMapDownloadProgress((prev) => Math.max(prev, fraction));
         });
       } catch (snapshotError) {
-        const response = await fetch("/api/osm", { signal: AbortSignal.timeout(35_000) });
+        if (disposed) throw snapshotError;
+        const response = await fetch("/api/osm", { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(35_000)]) });
         if (!response.ok) throw snapshotError;
         return await readJsonWithProgress<OsmMapData>(response, (fraction) => {
           if (!disposed) setMapDownloadProgress((prev) => Math.max(prev, fraction));
         });
       }
     };
+    // Handle rejection immediately even if the fallback scene is still building.
+    const mapData = fetchMapData().then(
+      data => ({ data }),
+      (error: unknown) => ({ error }),
+    );
+    const yieldIfNeeded = createMainThreadYielder(7);
+    const isCancelled = () => disposed;
+    const checkpoint = () => {
+      controller.signal.throwIfAborted();
+      return yieldIfNeeded(isCancelled);
+    };
+
+    const renderer = createFlightRenderer(mount, lowPowerDevice);
+    onCleanup(() => {
+      releaseSceneResources(scene);
+      scene.clear();
+      renderer.dispose();
+      renderer.forceContextLoss();
+      renderer.domElement.remove();
+    });
+    await checkpoint();
+    const cinema = createCinema(scene, lowPowerDevice);
+
+    const sky = createHazedSky();
+    scene.add(sky);
+
+    const { hemisphere, sun, skyFill } = addFlightLights(scene, lowPowerDevice);
+
+    const requestShadowUpdate = () => { renderer.shadowMap.needsUpdate = true; };
+    const buildingColliders = await addCity(scene, checkpoint);
+    let cityLife: ReturnType<typeof addCityLife> | undefined;
+    relabelRef.current = (nextLocale) => (scene.userData.relabel as ((locale: Locale) => void) | undefined)?.(nextLocale);
+    relabelRef.current(localeRef.current);
+    // Elevated-road decks are struck like buildings but kept out of the
+    // building lists, which the map passes scan linearly for clearings.
+    const elevatedRoadColliders = (scene.userData.elevatedRoadColliders as BuildingCollider[] | undefined) ?? [];
+    let buildingColliderGrid = buildColliderGrid([...buildingColliders, ...elevatedRoadColliders]);
+    const fallbackRoads = proceduralFallbackRoads();
+    const cullHorizon = await addImmediateCityMass(scene, fallbackRoads, checkpoint);
+    await checkpoint();
+    const viewFrustum = createViewFrustum();
+    const immediateRoadFallback = new THREE.Group();
+    immediateRoadFallback.name = "Immediate Greater Dhaka road network";
+    scene.add(immediateRoadFallback);
+    scene.userData.proceduralRoadFallback = immediateRoadFallback;
+    const immediateRoadPromise = addRoadNetworkMeshes(immediateRoadFallback, fallbackRoads, "Immediate fallback", isCancelled, scene, true)
+      .catch((error) => {
+        if (!disposed) console.error("Fallback road build failed", error);
+      });
     let pendingOsmWorld: Awaited<ReturnType<typeof addOpenStreetMapWorld>> = null;
     let pendingProceduralTiles: Awaited<ReturnType<typeof addProceduralDistrictTiles>> | null = null;
     let activeProceduralTiles: Awaited<ReturnType<typeof addProceduralDistrictTiles>> | null = null;
     let worldReveal: WorldRevealTransition | null = null;
     const { trimImmediateCanopy, disposeFallbackGroups } = createFallbackWorldDisposal(scene);
+    let streamedShadowsDirty = false;
     const registerStreamedOuterTile = (tile: ProceduralDistrictTile) => {
       for (const collider of tile.colliders) {
         buildingColliders.push(collider);
         insertColliderIntoGrid(buildingColliderGrid, collider);
       }
       const anchor = inspectionTarget ?? crow.position;
-      const detail = proceduralTileDetailAt(tile, anchor.x, anchor.z, 2_250);
-      if (detail > 0) {
-        setProceduralTileDetail(scene, tile, detail);
-        requestShadowUpdate();
-      }
+      if (activeProceduralTiles?.refreshTile(tile, anchor) && tile.detail === 2) streamedShadowsDirty = true;
     };
-    void fetchMapData()
-      .then(async (data) => {
+    void mapData
+      .then(async (result) => {
         if (disposed) return;
+        if ("error" in result) throw result.error;
+        const { data } = result;
         setMapDownloadProgress(1);
         setMapBuildStage("osm");
         const mapBuildStartedAt = performance.now();
@@ -221,7 +287,7 @@ export function useFlightScene({
           for (const collider of group) nextColliders.push(collider);
         }
         const nextColliderGrid = await buildColliderGridAsync([...nextColliders, ...elevatedRoadColliders], () => disposed);
-        await immediateRoadPromise.catch(() => {});
+        await immediateRoadPromise;
         if (disposed) {
           proceduralTiles.dispose();
           osmWorld.dispose();
@@ -241,7 +307,9 @@ export function useFlightScene({
           scene.userData.fallbackWorld as THREE.Group | undefined,
           osmWorld.hasRoads ? (scene.userData.proceduralRoadFallback as THREE.Group | undefined) : undefined,
         ].filter((g): g is THREE.Group => Boolean(g));
+        osmWorld.mapRoofs(nextColliders);
         osmWorld.reveal(smoothReveal);
+        cityLife = addCityLife(scene, osmWorld.roofs, data.water, lowPowerDevice);
         proceduralTiles.reveal(crow.position);
         if (smoothReveal) {
           HORIZON_MASS_INNER_RADIUS.value = 3_080;
@@ -267,6 +335,7 @@ export function useFlightScene({
         const rebuildMetro = scene.userData.rebuildMetro as
           | ((lines: MapPoint[][], stations: NonNullable<OsmMapData["metroStations"]>) => void)
           | undefined;
+        stationPoints = data.metroStations?.map(station => station.point) ?? [];
         if (rebuildMetro && data.metroLines?.length) rebuildMetro(data.metroLines, data.metroStations ?? []);
         (scene.userData.placeElevatedRoadPiers as ((water: OsmMapData["water"], roads: OsmMapData["roads"]) => void) | undefined)?.(data.water, data.roads);
         renderer.domElement.dataset.mapRequestMs = (performance.now() - mapRequestStartedAt).toFixed(1);
@@ -274,11 +343,6 @@ export function useFlightScene({
         requestShadowUpdate();
         setMapBuildStage("done");
         setMapStatus("live");
-        void proceduralTiles.buildOuterTiles(
-          registerStreamedOuterTile,
-          () => inspectionTarget ?? crow.position,
-          () => flyingRef.current && takeoffBlend < 1,
-        ).catch(() => {});
       })
       .catch(async (error: unknown) => {
         pendingProceduralTiles?.dispose();
@@ -320,11 +384,6 @@ export function useFlightScene({
           HORIZON_MASS_ANCHOR.value.set(crow.position.x, crow.position.z);
           trimImmediateCanopy();
           pendingProceduralTiles = null;
-          void proceduralTiles.buildOuterTiles(
-            registerStreamedOuterTile,
-            () => inspectionTarget ?? crow.position,
-            () => flyingRef.current && takeoffBlend < 1,
-          ).catch(() => {});
         }
         requestShadowUpdate();
         setMapBuildStage("done");
@@ -370,13 +429,20 @@ export function useFlightScene({
       reducedMotion,
       (strength, delay) => flightAudio.thunder(strength, delay),
     );
-    weatherVfx.apply(DEFAULT_WEATHER);
-    flightAudio.setWeather(DEFAULT_WEATHER.mode, DEFAULT_WEATHER.precipitation);
+    let observed = DEFAULT_WEATHER;
+    let conditions = readConditions(window.location.search);
+    const applyConditions = () => {
+      const snapshot = previewWeather(observed, conditions);
+      weatherVfx.setSeason(conditions.season);
+      weatherVfx.apply(snapshot);
+      flightAudio.setWeather(snapshot.mode, snapshot.precipitation);
+      setWeather(snapshot);
+    };
+    applyConditions();
     setSkyHourRef.current = (hour) => weatherVfx.setSkyHour(hour);
     // A shared link can pin the sky, so "look at Dhaka at golden hour" survives
     // being sent to someone in another timezone.
-    const initialPreset = SKY_PRESETS.find((preset) => preset.id === readSkyPresetFromUrl());
-    if (initialPreset) weatherVfx.setSkyHour(initialPreset.hour);
+    weatherVfx.setSkyHour(resolveSky(readSkyPresetFromUrl()).hour);
     const weatherController = new AbortController();
     const loadWeather = () => {
       void fetch("/api/weather", { signal: weatherController.signal })
@@ -386,9 +452,8 @@ export function useFlightScene({
         })
         .then((snapshot) => {
           if (disposed || !["clear", "cloudy", "fog", "drizzle", "rain", "storm"].includes(snapshot.mode)) return;
-          weatherVfx.apply(snapshot);
-          flightAudio.setWeather(snapshot.mode, snapshot.precipitation);
-          setWeather(snapshot);
+          observed = snapshot;
+          applyConditions();
           setWeatherStatus("live");
         })
         .catch((error: unknown) => {
@@ -507,11 +572,13 @@ export function useFlightScene({
     requestShadowUpdateRef.current = requestShadowUpdate;
     loadBird(birdTraits, false);
 
+    const samples = createFrameSamples();
+    const shadows = createShadowRefresh(SHADOW_REFRESH_FRAMES);
     let maxFrameMs = 0;
     let longFrames = 0;
     if (import.meta.env.DEV) {
       // Dev-only handles for inspecting models from an arbitrary camera.
-      const devWindow = window as BirdFlightWindow & { __scene?: THREE.Scene; __renderer?: THREE.WebGLRenderer; __THREE?: typeof THREE };
+      const devWindow = window as BirdFlightWindow & { __scene?: THREE.Scene; __renderer?: typeof renderer; __THREE?: typeof THREE };
       devWindow.__scene = scene;
       devWindow.__renderer = renderer;
       devWindow.__THREE = THREE;
@@ -520,8 +587,11 @@ export function useFlightScene({
     (window as BirdFlightWindow).__birdFlightDiagnostics = () => {
       const trafficSimulation = scene.userData.trafficSimulation as TrafficSimulation | null | undefined;
       return {
+        frames: samples.read(),
+        renderer: "webgl",
         calls: renderer.info.render.calls,
         triangles: renderer.info.render.triangles,
+        shadowPasses: shadows.passes,
         geometries: renderer.info.memory.geometries,
         textures: renderer.info.memory.textures,
         objects: scene.children.reduce((count, child) => count + 1 + child.children.length, 0),
@@ -595,23 +665,23 @@ export function useFlightScene({
     let lastFrame = performance.now();
     let nextFrameAt = 0;
     let elapsedTime = 0;
+    const setText = (node: HTMLElement | null, value: string) => {
+      if (node && node.textContent !== value) node.textContent = value;
+    };
     let diagnosticFrame = 0;
-    let shadowFrame = 0;
+    let tileFrame = 0;
     // The place chip names the district under the bird and the map names the
     // closest landmark. Both change slowly, so they are looked up a few times a
     // second and only handed to React when the answer changes.
+    const waterPoints = WATER_LANDMARKS.map(site => coordinatesToWorld(site.lat, site.lon));
+    let waterNearby = 0;
+    let wooded = false;
     const areaPoints = AREA_LANDMARKS.map((area) => ({ label: area.label, world: coordinatesToWorld(area.lat, area.lon) }));
     const landmarkPoints = DHAKA_LANDMARKS.map((landmark) => ({ label: landmark.label, world: coordinatesToWorld(landmark.lat, landmark.lon) }));
-    const driftWaypoints = [
-      { lat: 23.77051, lon: 90.41635, alt: 118 }, // Hatirjheel Lake
-      { lat: 23.79308, lon: 90.41693, alt: 128 }, // Gulshan Lake
-      { lat: 23.76229, lon: 90.37855, alt: 116 }, // Jatiya Sangsad Bhaban
-      { lat: 23.74608, lon: 90.37506, alt: 110 }, // Dhanmondi Lake
-      { lat: 23.71884, lon: 90.38815, alt: 108 }, // Lalbagh Fort
-      { lat: 23.70848, lon: 90.40560, alt: 114 }, // Ahsan Manzil & Buriganga
-      { lat: 23.72733, lon: 90.40193, alt: 112 }, // Curzon Hall
-      { lat: 23.73569, lon: 90.40135, alt: 115 }, // Ramna Park
-    ].map((spot) => ({ world: coordinatesToWorld(spot.lat, spot.lon), alt: spot.alt }));
+    const loops = new Map(journeyIds.map(id => [id, journeys[id].map(([lat, lon, alt]) => ({
+      world: coordinatesToWorld(lat, lon), alt,
+    }))]));
+    let cameraBlend = 0;
     let hudFrame = 0;
     let shownArea = "";
     let shownLandmark = "";
@@ -781,7 +851,30 @@ export function useFlightScene({
       if (nextPaused) flightAudio.pause();
       else flightAudio.resume();
     };
+    const studio = photoCamera();
+    let lens: Lens | null = null;
+    let caption = "";
+    let pendingPhoto: ((photo: Blob | null) => void) | null = null;
     flightActionsRef.current = {
+      setConditions(next) {
+        conditions = next;
+        applyConditions();
+      },
+      setLens(next) {
+        if (!lens && next) {
+          if (flyingRef.current && cameraModeRef.current === "ISOMETRIC") {
+            studio.startIsometric(camera, orthoCamera, cameraTarget, smoothedOrthoSpan);
+          } else {
+            studio.start(camera);
+          }
+        }
+        lens = next;
+      },
+      capturePhoto: (postcard) => new Promise(resolve => {
+        caption = postcard ?? "";
+        pendingPhoto?.(null);
+        pendingPhoto = resolve;
+      }),
       flap: flapWings,
       togglePerch,
       toggleCamera: toggleCameraMode,
@@ -818,15 +911,7 @@ export function useFlightScene({
         smoothedCameraSlope = 0;
         driftPickWaypointRef.current = true;
         HORIZON_MASS_ANCHOR.value.set(crow.position.x, crow.position.z);
-        const districtTiles = scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined;
-        const baseTileRadius = scene.userData.proceduralTileVisibilityRadius as number | undefined;
-        if (districtTiles && baseTileRadius) {
-          for (const tile of districtTiles) {
-            const detail = proceduralTileDetailAt(tile, crow.position.x, crow.position.z, baseTileRadius);
-            if (tile.detail !== detail) setProceduralTileDetail(scene, tile, detail);
-          }
-          requestShadowUpdate();
-        }
+        if (activeProceduralTiles?.refresh(crow.position)) requestShadowUpdate();
         camera.position.copy(crow.position).add(new THREE.Vector3(10, 26, 26));
         cameraTarget.copy(crow.position);
       },
@@ -841,6 +926,7 @@ export function useFlightScene({
       // Hand a focused control the keys it owns — typing, slider arrows, Space to
       // activate a button — but keep everything else, including Escape, for flight.
       if (focusedControlClaimsKey(focusedControlClaim(event.target), event.code)) return;
+      if (lens && event.code !== "Escape") return;
       if (flightControlCodes.has(event.code) && flyingRef.current && !pausedRef.current) {
         keys.add(event.code);
       }
@@ -930,30 +1016,53 @@ export function useFlightScene({
     camera.position.copy(crow.position).add(new THREE.Vector3(10, 13, 26));
     cameraTarget.copy(crow.position);
     wakeRenderLoopRef.current = () => {
+      samples.record(0, false);
       nextFrameAt = 0;
     };
+    // Let the driver link shaders while the map is being built. Only defer
+    // hidden frames, and poll live programs since the fallback is disposable.
+    const gl = renderer.getContext();
+    const parallel = gl.getExtension("KHR_parallel_shader_compile");
+    let warming = !!parallel;
+    if (parallel) renderer.compile(scene, camera);
+    let firstRender = true;
     let animation = 0;
-    const animate = () => {
+    // Use the display timestamp. Callback start time can jitter by several
+    // milliseconds when compositor or input work runs before this callback.
+    const animate = (now = performance.now()) => {
       animation = requestAnimationFrame(animate);
-      const now = performance.now();
       // Pace the loop instead of drawing as fast as the display allows. A 120 Hz
       // panel would otherwise render two million triangles twice as often for no
       // visible gain, and a paused, backgrounded, or opaque-title-covered game
       // would keep the GPU at full load. The 1.5 ms slack stops a 60 Hz display
       // from skipping frames.
       const titleCovered = !flyingRef.current && !titleLeavingRef.current;
+      if (warming && parallel) {
+        if (titleCovered && renderer.info.programs?.some(({ program }) =>
+          !gl.getProgramParameter(program as WebGLProgram, parallel.COMPLETION_STATUS_KHR))) return;
+        warming = false;
+      }
       const frameBudgetMs = titleCovered
         ? TITLE_FRAME_MS
         : pausedRef.current
           ? PAUSED_FRAME_MS
           : document.hasFocus() ? ACTIVE_FRAME_MS : UNFOCUSED_FRAME_MS;
-      if (now + 1.5 < nextFrameAt) return;
+      const proceduralTiles = activeProceduralTiles;
+      if (now + 1.5 < nextFrameAt) {
+        // Launch-site jumps need the new core even at the title's 8 Hz.
+        // Spend spare callbacks on visible tiles only, without drawing.
+        if (proceduralTiles && (titleCovered || pausedRef.current)) {
+          proceduralTiles.buildOuterTiles(crow.position, horizontalForward, inspectionTarget, now, true, registerStreamedOuterTile);
+        }
+        return;
+      }
       // Advance by the budget, not from `now`, so displays that are not a
       // multiple of 60 Hz still average the target rate.
       nextFrameAt = Math.max(nextFrameAt + frameBudgetMs, now);
-      const frameMs = now - lastFrame;
-      const dt = Math.min(frameMs / 1000, 0.035);
+      const frameMs = Math.max(0, now - lastFrame);
+      const dt = lens ? 0 : Math.min(frameMs / 1000, 0.035);
       lastFrame = now;
+      samples.record(now, flyingRef.current && frameBudgetMs === ACTIVE_FRAME_MS && !lens);
       if (flyingRef.current) {
         maxFrameMs = Math.max(maxFrameMs, frameMs);
         if (frameMs > 50) longFrames++;
@@ -982,8 +1091,8 @@ export function useFlightScene({
           CLOUD_SHADOW.y -= FOLIAGE_WIND_TARGET.y * cloudShadowDriftSpeed * dt;
         }
       }
-      const active = flyingRef.current && !pausedRef.current && !restingRef.current;
-      if (!flyingRef.current || pausedRef.current) clearFlightControls();
+      const active = !lens && flyingRef.current && !pausedRef.current && !restingRef.current;
+      if (lens || !flyingRef.current || pausedRef.current) clearFlightControls();
       const keyTurn = (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0) - (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0);
       const keyClimb = (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0) - (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0);
       // Keys win when held; otherwise the touch stick supplies a continuous axis.
@@ -1007,6 +1116,7 @@ export function useFlightScene({
       } else if (!pausedRef.current) {
         driftManualHold = Math.max(0, driftManualHold - dt);
       }
+      const driftWaypoints = loops.get(journeyRef.current)!;
       if (driftingNow && driftPickWaypointRef.current) {
         driftPickWaypointRef.current = false;
         const fwdX = -Math.sin(yaw);
@@ -1016,7 +1126,7 @@ export function useFlightScene({
           const dx = driftWaypoints[i].world.x - crow.position.x;
           const dz = driftWaypoints[i].world.y - crow.position.z;
           const dist = Math.hypot(dx, dz);
-          if (dist <= 320) continue;
+          if (dist <= 160) continue;
           const alignment = (dx * fwdX + dz * fwdZ) / dist;
           const penalty = alignment < -0.2 ? 900 : (1 - alignment) * 260;
           const score = dist + penalty;
@@ -1027,12 +1137,16 @@ export function useFlightScene({
         }
       }
       const driftPassive = driftingNow && driftManualHold <= 0;
+      if (!pausedRef.current) {
+        const framing = driftPassive && !reducedMotion && !inspectionTarget ? 1 : 0;
+        cameraBlend += (framing - cameraBlend) * (1 - Math.exp(-dt * (framing ? .48 : 1.65)));
+      }
       if (driftPassive) {
         const wp = driftWaypoints[driftWaypointIndex];
         const dx = wp.world.x - crow.position.x;
         const dz = wp.world.y - crow.position.z;
         const dist = Math.hypot(dx, dz);
-        if (dist < 280) {
+        if (dist < (journeyRef.current === "city" ? 280 : 105)) {
           driftWaypointIndex = (driftWaypointIndex + 1) % driftWaypoints.length;
         }
         const desiredYaw = Math.atan2(-dx, -dz);
@@ -1307,7 +1421,7 @@ export function useFlightScene({
       euler.set(pitch, yaw, roll);
       targetQuat.setFromEuler(euler);
       crow.quaternion.slerp(targetQuat, 1 - Math.pow(0.86, dt * 60));
-      if (!pausedRef.current && mixer && flapAction && glideAction && restAction) {
+      if (!lens && !pausedRef.current && mixer && flapAction && glideAction && restAction) {
         const desiredRestWeight = restingRef.current ? 0.96 : 0;
         const restWeight = THREE.MathUtils.lerp(restAction.getEffectiveWeight(), desiredRestWeight, 1 - Math.pow(0.82, dt * 60));
         restAction.setEffectiveWeight(restWeight);
@@ -1445,7 +1559,7 @@ export function useFlightScene({
       approachDistance = 0;
       let approachScore = Number.POSITIVE_INFINITY;
       let silentApproachScore = Number.POSITIVE_INFINITY;
-      if (!restingRef.current && !pausedRef.current) {
+      if (!lens && !restingRef.current && !pausedRef.current) {
         for (const perch of scene.userData.perches as Perch[]) {
           const distance = crow.position.distanceTo(perch.position);
           if (distance < LANDMARK_LANDING_RADIUS && distance < nearestDistance) {
@@ -1503,27 +1617,27 @@ export function useFlightScene({
         if (restingRef.current) {
           prompt.dataset.visible = "true";
           prompt.dataset.state = "rest";
-          perchLabelRef.current.textContent = strings.perchTakeOff;
-          if (range) range.textContent = strings.resting;
+          setText(perchLabelRef.current, strings.perchTakeOff);
+          setText(range, strings.resting);
         } else if (landingCommit) {
           prompt.dataset.visible = "true";
           prompt.dataset.state = "commit";
-          perchLabelRef.current.textContent = fill(strings.perchLanding, { name: perchName(landingCommit.label) });
-          if (range) range.textContent = fill(strings.perchRangeCancel, { distance: localDigits(locale, Math.round(approachDistance)) });
+          setText(perchLabelRef.current, fill(strings.perchLanding, { name: perchName(landingCommit.label) }));
+          setText(range, fill(strings.perchRangeCancel, { distance: localDigits(locale, Math.round(approachDistance)) }));
         } else if (nearestPerch) {
           prompt.dataset.visible = "true";
           prompt.dataset.state = "ready";
-          perchLabelRef.current.textContent = fill(strings.perchLandAt, { name: perchName(nearestPerch.label) });
-          if (range) range.textContent = "";
+          setText(perchLabelRef.current, fill(strings.perchLandAt, { name: perchName(nearestPerch.label) }));
+          setText(range, "");
         } else if (approachPerch) {
           // Showing the closing range turns the approach into something the
           // player can fly deliberately instead of a prompt that blinks past.
           prompt.dataset.visible = "true";
           prompt.dataset.state = "approach";
-          perchLabelRef.current.textContent = fill(strings.perchLandAt, { name: perchName(approachPerch.label) });
-          if (range) range.textContent = fill(strings.perchRange, { distance: localDigits(locale, Math.round(approachDistance)) });
+          setText(perchLabelRef.current, fill(strings.perchLandAt, { name: perchName(approachPerch.label) }));
+          setText(range, fill(strings.perchRange, { distance: localDigits(locale, Math.round(approachDistance)) }));
         } else {
-          prompt.dataset.visible = "false";
+          if (prompt.dataset.visible !== "false") prompt.dataset.visible = "false";
         }
       }
 
@@ -1549,7 +1663,7 @@ export function useFlightScene({
         // skyline remains calm and clean instead of speckled with rings.
         const targetMarker = (landingCommit ?? approachPerch ?? nearestPerch)?.marker ?? null;
         for (const marker of scene.userData.perchMarkers as THREE.Group[]) {
-          if (restingRef.current || (hudHiddenRef.current && !landingCommit)) {
+          if (lens || pendingPhoto || restingRef.current || (hudHiddenRef.current && !landingCommit)) {
             marker.visible = false;
             continue;
           }
@@ -1579,11 +1693,11 @@ export function useFlightScene({
         }
       }
 
-      const isIsometric = flyingRef.current && cameraModeRef.current === "ISOMETRIC";
+      const isIsometric = !lens && flyingRef.current && cameraModeRef.current === "ISOMETRIC";
 
       // Fade floating world labels smoothly by proximity so only the places
       // right beneath your wings whisper their names, keeping the horizon clear.
-      if (hudFrame % 3 === 0) {
+      if (pendingPhoto || hudFrame % 3 === 0) {
         const labelAnchor = inspectionTarget ?? crow.position;
         const labels = (scene.userData.worldLabels as WorldLabelEntry[] | undefined) ?? [];
         const isoLabelScale = smoothedOrthoSpan / 420;
@@ -1600,7 +1714,7 @@ export function useFlightScene({
             baseScaleY * (isIsometric ? isoLabelScale : 1),
             1,
           );
-          if (hudHiddenRef.current) {
+          if (lens || pendingPhoto || hudHiddenRef.current) {
             entry.sprite.visible = false;
             continue;
           }
@@ -1697,6 +1811,19 @@ export function useFlightScene({
         const lookAhead = 15 + speedAmount * 6.5 - highAmount * 1.1;
         desiredTarget.copy(crow.position).addScaledVector(cameraForward, lookAhead);
         desiredTarget.y += 1.35 - highAmount * 0.85;
+        // A slow lateral dolly keeps the bird in frame and opens the view
+        // toward the near bank. Steering eases straight back to chase.
+        if (cameraBlend > .001 && !reducedMotion) {
+          const sweep = Math.sin(sceneTime * .086) * cameraBlend;
+          const lift = cameraBlend * (3 + 2 * Math.sin(sceneTime * .056));
+          desiredCamera.addScaledVector(cameraForward, -cameraBlend * 6);
+          desiredCamera.x += Math.cos(yaw) * sweep * 8;
+          desiredCamera.z -= Math.sin(yaw) * sweep * 8;
+          desiredCamera.y += lift;
+          desiredTarget.x -= Math.cos(yaw) * sweep * 2;
+          desiredTarget.z += Math.sin(yaw) * sweep * 2;
+          desiredTarget.y -= lift * .55;
+        }
       } else if (restingRef.current) {
         // First-person perched view: pan freely around the skyline with A/D or stick.
         const lookYaw = yaw + restLookOffset;
@@ -1767,7 +1894,7 @@ export function useFlightScene({
       const targetCrowScale = isIsometric && !inspectionTarget
         ? clamp(smoothedOrthoSpan / 118, 2.2, 4.2)
         : 1;
-      smoothedCrowScale = reducedMotion
+      smoothedCrowScale = reducedMotion || lens
         ? targetCrowScale
         : THREE.MathUtils.lerp(smoothedCrowScale, targetCrowScale, 1 - Math.exp(-8 * dt));
       if (Math.abs(crow.scale.x - smoothedCrowScale) > 0.002) {
@@ -1778,7 +1905,7 @@ export function useFlightScene({
           birdModel.position.y = (birdTraits.restLift + isoPerchLift) * restW;
         }
       }
-      const showIsoPin = isIsometric && !restingRef.current && !inspectionTarget && !hudHiddenRef.current;
+      const showIsoPin = !pendingPhoto && isIsometric && !restingRef.current && !inspectionTarget && !hudHiddenRef.current;
       isoPinGroup.visible = showIsoPin;
       if (showIsoPin) {
         let surfaceY = 0.45;
@@ -1809,32 +1936,42 @@ export function useFlightScene({
         isoStemPositions[4] = Math.max(0.1, crow.position.y - surfaceY - 0.75);
         isoStemGeometry.attributes.position.needsUpdate = true;
       }
+      const diveFovRush = clamp(-verticalSpeed / 22, 0, 1) * 2.2;
+      const climbFovTighten = clamp(verticalSpeed / 20, 0, 1) * 0.8;
+      const targetFov = reducedMotion ? 58 : 55 + speedAmount * 4.2 + (boost ? 2.4 : 0) + diveFovRush - climbFovTighten;
+      const nextFov = THREE.MathUtils.lerp(camera.fov, targetFov, 1 - Math.exp(-1.9 * dt));
+      if (Math.abs(nextFov - camera.fov) > 0.01) {
+        camera.fov = nextFov;
+        camera.updateProjectionMatrix();
+      }
+      const activeCamera = lens ? studio.frame(lens, camera.aspect) : isIsometric ? orthoCamera : camera;
       // Keep every cloud within the field around this frame's camera, even while
       // paused or after a jump to a far landmark, and fade it out over the outer
       // edge so wrapping to the far side never pops.
       const cloudFieldSpan = CLOUD_FIELD_RADIUS * 2;
+      const cloudAnchor = lens ? activeCamera.position : camera.position;
       for (const cloud of scene.userData.clouds as THREE.Group[]) {
         const shouldShow = (cloud.userData.weatherVisible as boolean | undefined ?? cloud.visible) && !isIsometric;
         cloud.visible = shouldShow;
         if (!shouldShow) continue;
-        cloud.position.x = camera.position.x - CLOUD_FIELD_RADIUS
-          + THREE.MathUtils.euclideanModulo(cloud.position.x - camera.position.x + CLOUD_FIELD_RADIUS, cloudFieldSpan);
-        cloud.position.z = camera.position.z - CLOUD_FIELD_RADIUS
-          + THREE.MathUtils.euclideanModulo(cloud.position.z - camera.position.z + CLOUD_FIELD_RADIUS, cloudFieldSpan);
-        const edgeDistance = Math.max(Math.abs(cloud.position.x - camera.position.x), Math.abs(cloud.position.z - camera.position.z));
+        cloud.position.x = cloudAnchor.x - CLOUD_FIELD_RADIUS
+          + THREE.MathUtils.euclideanModulo(cloud.position.x - cloudAnchor.x + CLOUD_FIELD_RADIUS, cloudFieldSpan);
+        cloud.position.z = cloudAnchor.z - CLOUD_FIELD_RADIUS
+          + THREE.MathUtils.euclideanModulo(cloud.position.z - cloudAnchor.z + CLOUD_FIELD_RADIUS, cloudFieldSpan);
+        const edgeDistance = Math.max(Math.abs(cloud.position.x - cloudAnchor.x), Math.abs(cloud.position.z - cloudAnchor.z));
         const edgeFade = 1 - THREE.MathUtils.smoothstep(edgeDistance, CLOUD_FIELD_RADIUS - CLOUD_EDGE_FADE, CLOUD_FIELD_RADIUS);
         // Only a cloud the camera is right beside, inside or skimming needs the
         // per-puff check: how much clear air is left between the camera and
         // the nearest puff's surface.
         let nearFade = 1;
-        const cloudDy = camera.position.y - cloud.position.y;
+        const cloudDy = cloudAnchor.y - cloud.position.y;
         if (edgeDistance < 300 && Math.abs(cloudDy) < 140) {
           const cloudScale = cloud.scale.x;
           let clearAir = CLOUD_NEAR_FADE_START;
           for (const puff of cloud.children) {
-            const dx = camera.position.x - (cloud.position.x + puff.position.x * cloudScale);
+            const dx = cloudAnchor.x - (cloud.position.x + puff.position.x * cloudScale);
             const dy = cloudDy - puff.position.y * cloudScale;
-            const dz = camera.position.z - (cloud.position.z + puff.position.z * cloudScale);
+            const dz = cloudAnchor.z - (cloud.position.z + puff.position.z * cloudScale);
             const shell = Math.hypot(
               dx / (puff.scale.x * cloudScale),
               dy / (puff.scale.y * cloudScale),
@@ -1847,23 +1984,14 @@ export function useFlightScene({
         const material = (cloud.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>).material;
         material.opacity = (cloud.userData.weatherOpacity ?? 0.55) * edgeFade * nearFade;
       }
-      const diveFovRush = clamp(-verticalSpeed / 22, 0, 1) * 2.2;
-      const climbFovTighten = clamp(verticalSpeed / 20, 0, 1) * 0.8;
-      const targetFov = reducedMotion ? 58 : 55 + speedAmount * 4.2 + (boost ? 2.4 : 0) + diveFovRush - climbFovTighten;
-      const nextFov = THREE.MathUtils.lerp(camera.fov, targetFov, 1 - Math.exp(-1.9 * dt));
-      if (Math.abs(nextFov - camera.fov) > 0.01) {
-        camera.fov = nextFov;
-        camera.updateProjectionMatrix();
-      }
       velocityVec.set(horizontalForward.x * speed, verticalSpeed, horizontalForward.z * speed);
       // Refresh world matrices on the posed bird so wingtip ribbons start flush
       // on the feather tips rather than one frame behind.
       crow.updateMatrixWorld(true);
-      const activeCamera = isIsometric ? orthoCamera : camera;
       airflowVfx.update(dt, velocityVec, activeCamera.position, speedAmount, verticalSpeed, boost, active, reducedMotion);
       // While a landmark is inspected the weather follows the view there, so the
       // rain and the star dome sit round the camera, not round the distant bird.
-      const weatherAnchor = isIsometric ? cameraTarget : inspectionTarget ? camera.position : crow.position;
+      const weatherAnchor = lens ? activeCamera.position : isIsometric ? cameraTarget : inspectionTarget ? camera.position : crow.position;
       weatherVfx.update(dt, weatherAnchor, pausedRef.current, isIsometric ? smoothedOrthoSpan : 0, inspectionTarget ? inspectionTarget.y : crow.position.y);
       // Set after the weather update, whose periodic refresh writes the plain
       // weather density back, and after the camera has settled for this frame.
@@ -1887,36 +2015,46 @@ export function useFlightScene({
         }
       }
 
-      if (speedRef.current) speedRef.current.textContent = localDigits(locale, Math.round(speed));
-      if (altitudeRef.current) altitudeRef.current.textContent = localDigits(locale, Math.round(crow.position.y));
-      if (verticalSpeedRef.current) verticalSpeedRef.current.textContent = localDigits(locale, `${verticalSpeed >= 0 ? "+" : ""}${verticalSpeed.toFixed(1)}`);
+      setText(speedRef.current, localDigits(locale, Math.round(speed)));
+      setText(altitudeRef.current, localDigits(locale, Math.round(crow.position.y)));
+      setText(verticalSpeedRef.current, localDigits(locale, `${verticalSpeed >= 0 ? "+" : ""}${verticalSpeed.toFixed(1)}`));
       if (flightModeRef.current) {
         // `data-mode` drives styling and stays in English whatever is displayed.
         const mode = braking ? "braking" : boost ? "surge" : verticalSpeed > 3.5 ? "climb" : verticalSpeed < -3.5 ? "dive" : speed < 23 ? "slow-glide" : "cruise";
-        flightModeRef.current.textContent = strings[FLIGHT_MODE_KEYS[mode]];
-        flightModeRef.current.dataset.mode = mode;
+        setText(flightModeRef.current, strings[FLIGHT_MODE_KEYS[mode]]);
+        if (flightModeRef.current.dataset.mode !== mode) flightModeRef.current.dataset.mode = mode;
       }
       if (flightEffectRef.current) {
         const effectStrength = reducedMotion ? 0 : clamp((speedAmount - 0.72) * 0.65 + (boost ? 0.1 : 0), 0, 0.22);
-        flightEffectRef.current.style.opacity = effectStrength.toFixed(3);
-        flightEffectRef.current.style.transform = `scale(${1 + effectStrength * 0.012})`;
+        const opacity = effectStrength.toFixed(3);
+        if (effectStrength > 0 || flightEffectRef.current.style.opacity !== "0") {
+          flightEffectRef.current.style.opacity = opacity;
+          flightEffectRef.current.style.transform = `scale(${1 + effectStrength * 0.012})`;
+        }
       }
-      flightAudio.setFlight(restingRef.current ? 0 : speed, crow.position.y, restingRef.current ? 0 : verticalSpeed, restingRef.current);
+      flightAudio.setFlight(restingRef.current ? 0 : speed, crow.position.y, restingRef.current ? 0 : verticalSpeed, restingRef.current, waterNearby, wooded);
       if (compassRef.current) {
         // Forward is (-sin yaw, 0, -cos yaw), so the true compass bearing
         // (clockwise from north) is -yaw — using +yaw mirrors east and west.
         const headings = strings.compassPoints.split(",");
         const bearing = ((-yaw % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
         const headingIndex = Math.round(bearing / (Math.PI / 4)) % 8;
-        compassRef.current.textContent = headings[headingIndex];
+        setText(compassRef.current, headings[headingIndex]);
       }
-      if (mapBirdRef.current) {
+      if (mapBirdRef.current && !mapBirdRef.current.closest("[hidden]")) {
         mapBirdRef.current.style.left = `${50 + clamp(crow.position.x / FLIGHT_EXTENT.x, -1, 1) * 43}%`;
         mapBirdRef.current.style.top = `${50 + clamp(crow.position.z / FLIGHT_EXTENT.z, -1, 1) * 43}%`;
         mapBirdRef.current.style.transform = `translate(-50%, -50%) rotate(${-yaw}rad)`;
       }
       hudFrame++;
       if (hudFrame % 15 === 0) {
+        wooded = inDhakaPark(crow.position.x, crow.position.z, 35);
+        waterNearby = 0;
+        for (const point of waterPoints) {
+          const metres = Math.hypot(point.x - crow.position.x, point.y - crow.position.z);
+          waterNearby = Math.max(waterNearby, 1 - metres / 750);
+        }
+        flightAudio.setSoundscape(soundscapeAt(crow.position.x, crow.position.z, stationPoints, wooded, waterNearby));
         let area = shownArea;
         let areaDistance = Infinity;
         for (const point of areaPoints) {
@@ -1947,7 +2085,7 @@ export function useFlightScene({
           const range = landmarkDistance < 1_000
             ? fill(strings.perchRange, { distance: localDigits(locale, Math.round(landmarkDistance / 10) * 10) })
             : `${localDigits(locale, (landmarkDistance / 1_000).toFixed(1))} ${strings.unitKm}`;
-          landmarkRangeRef.current.textContent = range;
+          setText(landmarkRangeRef.current, range);
         }
       }
 
@@ -1966,34 +2104,73 @@ export function useFlightScene({
       }
 
       const visibilityAnchor = inspectionTarget ?? crow.position;
+      cityLife?.(visibilityAnchor, buildingColliderGrid, sceneTime, flyingRef.current, reducedMotion);
       NIGHT_WINDOW_FOCUS.value.set(visibilityAnchor.x, visibilityAnchor.z);
-      sky.position.copy(camera.position);
-      // Shadow casters do still change — the crow moves, and district tiles are
-      // shown and hidden below — so refresh on a slow cadence. At 1-in-12 frames
-      // this keeps the crow's shadow tracking while costing a twelfth of the
-      // shadow-pass fill of the default every-frame behaviour.
-      shadowFrame++;
-      if (!titleCovered && shadowFrame % SHADOW_REFRESH_FRAMES === 0) requestShadowUpdate();
-      renderer.render(scene, activeCamera);
-      diagnosticFrame++;
-      if (diagnosticFrame % 12 === 0) {
+      if (lens) sky.position.copy(activeCamera.position);
+      else sky.position.copy(camera.position);
+      // Keep tile visibility independent of extra passes during large sky
+      // changes. Both requests feed a single shadow render for this frame.
+      if (++tileFrame % SHADOW_REFRESH_FRAMES === 0) {
         HORIZON_MASS_ANCHOR.value.set(visibilityAnchor.x, visibilityAnchor.z);
-        const districtTiles = scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined;
-        const baseTileRadius = scene.userData.proceduralTileVisibilityRadius as number | undefined;
-        if (districtTiles && baseTileRadius) {
-          let visibilityChanged = false;
-          for (const tile of districtTiles) {
-            const detail = proceduralTileDetailAt(tile, visibilityAnchor.x, visibilityAnchor.z, baseTileRadius);
-            if (tile.detail !== detail) {
-              setProceduralTileDetail(scene, tile, detail);
-              visibilityChanged = true;
-            }
-            if (updateTileLeafCards(tile, visibilityAnchor.x, visibilityAnchor.z)) visibilityChanged = true;
-          }
-          // A tile appearing or disappearing adds or removes shadow casters.
-          if (visibilityChanged) requestShadowUpdate();
+        if (activeProceduralTiles?.refresh(visibilityAnchor)) requestShadowUpdate();
+      }
+      const moving = !titleCovered && dt > 0 && !pausedRef.current;
+      // Batch newly visible buildings into the normal moving shadow pass.
+      if (shadows.due(sun.position, moving, !!pendingPhoto)
+        || (streamedShadowsDirty && (!moving || pendingPhoto))) requestShadowUpdate();
+      waterSky.uWaterBird.value.set(crow.position.x, crow.position.y, crow.position.z, strokeLiftSignal);
+      waterSky.uWaterHeading.value.set(horizontalForward.x, horizontalForward.z);
+      const frustum = viewFrustum(activeCamera);
+      cullHorizon(frustum);
+      const traffic = scene.userData.trafficSimulation as TrafficSimulation | null;
+      traffic?.prepareView(frustum);
+      cinema(activeCamera, isIsometric, flyingRef.current);
+      const baseExposure = renderer.toneMappingExposure;
+      if (lens) renderer.toneMappingExposure *= 2 ** lens.exposure;
+      if (renderer.shadowMap.needsUpdate) {
+        shadows.rendered(sun.position);
+        streamedShadowsDirty = false;
+      }
+      try {
+        renderer.render(scene, activeCamera);
+      } finally {
+        renderer.toneMappingExposure = baseExposure;
+      }
+      if (firstRender) {
+        firstRender = false;
+        setSceneReady(true);
+      }
+      // Read the WebGL buffer in this frame so normal flight never needs
+      // preserveDrawingBuffer. The HUD lives outside the canvas.
+      if (pendingPhoto) {
+        const finish = pendingPhoto;
+        pendingPhoto = null;
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = renderer.domElement.width;
+          canvas.height = renderer.domElement.height;
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            ctx.drawImage(renderer.domElement, 0, 0);
+            if (caption) drawPostcard(ctx, caption);
+            ctx.font = Math.max(11, Math.round(canvas.height / 65)) + "px sans-serif";
+            ctx.textAlign = "right";
+            ctx.shadowColor = "#000";
+            ctx.shadowBlur = 3;
+            ctx.fillStyle = "#fff";
+            ctx.fillText("© OpenStreetMap contributors", canvas.width - 12, canvas.height - 10);
+            canvas.toBlob(finish);
+          } else finish(null);
+        } catch {
+          finish(null);
         }
       }
+      if (proceduralTiles) {
+        const holdPrefetch = titleCovered || pausedRef.current || !!lens || takeoffBlend < 1
+          || frameMs > 22 || !document.hasFocus();
+        proceduralTiles.buildOuterTiles(crow.position, horizontalForward, inspectionTarget, now, holdPrefetch, registerStreamedOuterTile);
+      }
+      diagnosticFrame++;
       if (diagnosticFrame % 30 === 0) {
         renderer.domElement.dataset.calls = renderer.info.render.calls.toString();
         renderer.domElement.dataset.triangles = renderer.info.render.triangles.toString();
@@ -2008,8 +2185,7 @@ export function useFlightScene({
     };
     animate();
 
-    return () => {
-      disposed = true;
+    onCleanup(() => {
       HORIZON_MASS_INNER_RADIUS.value = 0;
       activeProceduralTiles?.dispose();
       activeProceduralTiles = null;
@@ -2032,38 +2208,29 @@ export function useFlightScene({
         titleLeavingTimerRef.current = null;
       }
       birdLoadToken++;
+      pendingPhoto?.(null);
       flightActionsRef.current = null;
-      flightAudio.dispose();
       airflowVfx.dispose();
       weatherVfx.dispose();
       weatherController.abort();
       window.clearInterval(weatherRefresh);
       setSkyHourRef.current = () => {};
-      audioRef.current = null;
       cancelAnimationFrame(animation);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", clearFlightControls);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("orientationchange", applyViewportSize);
-      reducedMotionQuery.removeEventListener("change", onReducedMotionChange);
       resizeObserver.disconnect();
-      releaseSceneResources(scene);
-      scene.clear();
-      renderer.dispose();
-      // Hand the WebGL context back immediately; browsers cap live contexts and
-      // silently kill the oldest one when a remount allocates another.
-      renderer.forceContextLoss();
-      renderer.domElement.remove();
-    };
-  }, [
+    });
+  }), [
     mountRef, speedRef, altitudeRef, verticalSpeedRef, compassRef, flightModeRef, flightEffectRef,
     mapBirdRef, perchPromptRef, perchLabelRef, perchRangeRef, landmarkRangeRef, sheetHoldRef, flyingRef,
-    pausedRef, restingRef, driftRef, driftPickWaypointRef, hudHiddenRef, cameraModeRef, audioRef,
+    pausedRef, restingRef, journeyRef, driftRef, driftPickWaypointRef, hudHiddenRef, cameraModeRef, audioRef,
     focusLandmarkRef, flightActionsRef, setSkyHourRef, dismissOverlayRef, localeRef, relabelRef, birdRef,
     requestedBirdIdRef, mountedBirdIdRef, birdReadyWaitersRef, loadBirdRef, requestShadowUpdateRef,
     wakeRenderLoopRef, titleLeavingRef, titleLeavingTimerRef, setPaused, setResting, setDriftOn,
-    setChosenCameraMode, setInspecting, setAreaLabel, setNearestLandmark, setMapStatus, setBirdModelReady,
+    setChosenCameraMode, setInspecting, setAreaLabel, setNearestLandmark, setMapStatus, setSceneReady, setBirdModelReady,
     setMapDownloadProgress, setMapBuildStage, setWeatherStatus, setWeather,
   ]);
 }

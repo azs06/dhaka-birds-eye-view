@@ -1,3 +1,6 @@
+import { seasonAt, seasons, type Season } from "./seasons";
+import { LEAF_TINT } from "../world/foliage";
+import { waterSky } from "../world/water";
 import * as THREE from "three";
 import { Sky } from "three/examples/jsm/objects/Sky.js";
 import { CLOUD_SHADOW, setCloudShadowDriftSpeed } from "./cloud-shadows";
@@ -9,6 +12,7 @@ import { FOLIAGE_NIGHT, FOLIAGE_SUN, FOLIAGE_WIND_TARGET } from "../world/foliag
 import { NIGHT_WINDOW_GLOW, NIGHT_WINDOW_TINT } from "../world/night-windows";
 
 type WeatherVfx = {
+  setSeason: (season: Season) => void;
   apply: (weather: WeatherSnapshot) => void;
   update: (dt: number, anchor: THREE.Vector3, paused: boolean, isoSpan?: number, altitude?: number) => void;
   /** Horizontal air movement in world units per second, for pushing the bird. */
@@ -61,7 +65,8 @@ export function createWeatherVfx(
     dropletPositions[pointOffset + 2] = drop.z;
   });
   const rainGeometry = new THREE.BufferGeometry();
-  rainGeometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  const rainPosition = new THREE.BufferAttribute(positions, 3).setUsage(THREE.DynamicDrawUsage);
+  rainGeometry.setAttribute("position", rainPosition);
   const rainMaterial = new THREE.LineBasicMaterial({
     color: 0xb8dbe4,
     transparent: true,
@@ -79,7 +84,8 @@ export function createWeatherVfx(
   // layer fills the middle and far field so rain has depth instead of looking
   // like a sparse cage of identical one-pixel lines.
   const dropletGeometry = new THREE.BufferGeometry();
-  dropletGeometry.setAttribute("position", new THREE.BufferAttribute(dropletPositions, 3));
+  const dropletPosition = new THREE.BufferAttribute(dropletPositions, 3).setUsage(THREE.DynamicDrawUsage);
+  dropletGeometry.setAttribute("position", dropletPosition);
   const dropletMaterial = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
@@ -165,6 +171,8 @@ export function createWeatherVfx(
   let windZ = 0;
   let lightningClock = 28 + random() * 24;
   let lightningPulse = 0;
+  let thunderActive = false;
+  renderer.domElement.dataset.thunderActive = "false";
   let currentWeather = DEFAULT_WEATHER;
   let daylightRefreshClock = 0;
   let skyHourOverride: number | null = null;
@@ -176,16 +184,23 @@ export function createWeatherVfx(
   // Dust-laden air lit by a low sun: the colour of the haze at golden hour.
   const lowSunHazeColor = new THREE.Color(0xe8c193);
   const blendedBackground = new THREE.Color();
+  let season: Season = "auto";
+  const seasonalLight = new THREE.Color();
   const sunColor = new THREE.Color();
   const moonColor = new THREE.Color(0xa6caee);
   const highSunColor = new THREE.Color(0xfff0d2);
   const overcastSunColor = new THREE.Color(0xe6e4dc);
 
+  const clouds = scene.userData.clouds as THREE.Group[] ?? [];
+  let cloudTint = 0;
+  let cloudAmount = 0;
+  const skyUniforms = sky.material.uniforms;
+
   const apply = (weather: WeatherSnapshot) => {
     const previousMode = mode;
     currentWeather = weather;
     mode = weather.mode;
-    const cloudAmount = clamp(weather.cloudCover / 100, 0, 1);
+    cloudAmount = clamp(weather.cloudCover / 100, 0, 1);
     raining = mode === "drizzle" || mode === "rain" || mode === "storm";
     const rainStrength = mode === "drizzle"
       ? 0.24
@@ -221,6 +236,37 @@ export function createWeatherVfx(
       lightningClock = mode === "storm" ? 20 + random() * 22 : 42 + random() * 36;
     }
 
+    renderer.domElement.dataset.cloudCover = weather.cloudCover.toFixed(0);
+    skyUniforms.turbidity.value = 3.2 + cloudAmount * 7.5 + (raining ? 3 : 0);
+    skyUniforms.rayleigh.value = 3.2 - cloudAmount * 1.85;
+    skyUniforms.mieCoefficient.value = 0.0032 + cloudAmount * 0.012;
+    skyUniforms.mieDirectionalG.value = 0.84;
+    waterSky.uWaterWind.value.set(windX, windZ);
+    waterSky.uWaterRain.value = rainStrength;
+    setCloudShadowDriftSpeed(4 + clamp(weather.windSpeed, 0, 40) * 0.32);
+    NIGHT_WINDOW_TINT.value.setHex(mode === "fog" ? 0xffd2a4 : 0xffc074);
+    const visibleClouds = mode === "fog"
+      ? Math.ceil(clouds.length * 0.45)
+      : Math.round(clouds.length * clamp(cloudAmount * 1.12 + (raining ? 0.22 : 0), 0.14, 1));
+    clouds.forEach((cloud, index) => {
+      const weatherVisible = index < visibleClouds;
+      cloud.userData.weatherVisible = weatherVisible;
+      cloud.visible = weatherVisible;
+      cloud.scale.setScalar(0.92 + cloudAmount * 0.32);
+      cloud.userData.weatherSpeed = (0.28 + weather.windSpeed * 0.07) * (0.72 + (index % 4) * 0.12);
+      // The frame loop multiplies this by the cloud's edge-of-field fade.
+      cloud.userData.weatherOpacity = 0.32 + cloudAmount * 0.38;
+    });
+    updateSky();
+  };
+
+  // Day-cycle playback changes the light up to 20 times a second. Keep the
+  // precipitation, wind and cloud distribution tied to actual weather changes.
+  const updateSky = () => {
+    const weather = currentWeather;
+    const palette = seasons[season === "auto" ? seasonAt(new Date()) : season];
+    LEAF_TINT.value.fromArray(palette.leaf);
+    seasonalLight.setHex(palette.haze);
     // Visitors otherwise only ever see whatever hour it happens to be in Dhaka.
     // The override re-times the whole sky — sun vector, colour, stars, exposure —
     // by moving the instant every downstream calculation reads from.
@@ -247,6 +293,7 @@ export function createWeatherVfx(
     const lowSunWarmth = (1 - smoothRange(solarElevation, 5, 32)) * daylightStrength
       * (1 - cloudAmount * 0.55) * (mode === "clear" || mode === "cloudy" || mode === "fog" ? 1 : 0);
     blendedBackground.lerp(lowSunHazeColor, lowSunWarmth * 0.78);
+    blendedBackground.lerp(seasonalLight, .14 * daylightStrength);
     scene.background = blendedBackground;
     if (scene.fog instanceof THREE.FogExp2) {
       scene.fog.color.copy(blendedBackground);
@@ -258,10 +305,11 @@ export function createWeatherVfx(
           ? 0.00095
           : mode === "rain"
             ? 0.00078
-            : 0.00042 + cloudAmount * 0.00012;
+            : 0.00049 + cloudAmount * 0.00012;
       // At night, dense same-colour fog erases the ground before the player can
       // read it. Games retain aerial perspective but extend the useful sightline.
-      const baseFogDensity = weatherFogDensity * THREE.MathUtils.lerp(0.45, 1, daylightStrength);
+      const baseFogDensity = weatherFogDensity * palette.density * THREE.MathUtils.lerp(0.68, 1, daylightStrength)
+        * (1 + lowSunWarmth * 0.24 + twilight * 0.14);
       scene.userData.baseFogDensity = baseFogDensity;
       scene.fog.density = baseFogDensity;
     }
@@ -280,22 +328,19 @@ export function createWeatherVfx(
     // never an empty black field while the horizon is still lit.
     stars.visible = daylight < 0.52 && cloudAmount < 0.72 && !raining && mode !== "fog";
     starMaterial.opacity = clamp((0.82 - cloudAmount) * (1 - daylight / 0.52), 0, 0.82);
-    const skyUniforms = sky.material.uniforms;
     skyUniforms.sunPosition.value.copy(sunDirection);
-    renderer.domElement.dataset.cloudCover = weather.cloudCover.toFixed(0);
     renderer.domElement.dataset.daylightAmount = daylight.toFixed(3);
     renderer.domElement.dataset.sunElevation = solarElevation.toFixed(2);
     renderer.domElement.dataset.sunAzimuth = THREE.MathUtils.radToDeg(solar.azimuth).toFixed(2);
-    skyUniforms.turbidity.value = 3.2 + cloudAmount * 7.5 + (raining ? 3 : 0);
-    skyUniforms.rayleigh.value = 3.2 - cloudAmount * 1.85;
-    skyUniforms.mieCoefficient.value = 0.0032 + cloudAmount * 0.012;
-    skyUniforms.mieDirectionalG.value = 0.84;
     // The horizon always matches the fog exactly. Overhead the dome keeps clear,
     // luminous sky colour instead of washing flat grey under ordinary cloud cover.
     blendedBackground.getRGB(skyUniforms.bevHazeColor.value as THREE.Color, THREE.SRGBColorSpace);
     const highSun = smoothRange(solarElevation, 6, 34);
     const hazeWash = THREE.MathUtils.lerp(0.06, 0.28, highSun) + cloudAmount * 0.22;
-    skyUniforms.bevHazeAmount.value = THREE.MathUtils.lerp(0.08, hazeWash, daylightStrength);
+    // Fade fully into the background before the daytime dome switches off.
+    skyUniforms.bevHazeAmount.value = THREE.MathUtils.lerp(
+      1, THREE.MathUtils.lerp(0.08, hazeWash, daylightStrength), smoothRange(solarElevation, -1.2, 2),
+    );
 
     const nightExposure = mode === "storm" ? 0.88 : mode === "rain" ? 0.92 : 0.98;
     renderer.toneMappingExposure = THREE.MathUtils.lerp(
@@ -311,6 +356,9 @@ export function createWeatherVfx(
     hemisphere.color.set(isNight ? 0x8299b4 : mode === "rain" || mode === "storm" ? 0xcfd6da : 0xf6f1e6);
     hemisphere.groundColor.set(isNight ? 0x302c29 : 0x8a7d6d);
     const sunVisibility = smoothRange(solarElevation, -5, 8) * (1 - cloudAmount * 0.64);
+    waterSky.uWaterSun.value.set(sunDirection.x, sunDirection.y, sunDirection.z, sunVisibility);
+    waterSky.uWaterDay.value = daylightStrength;
+    waterSky.uWaterHaze.value.copy(blendedBackground);
     const daylightKey = (mode === "clear" ? 3.25 : mode === "cloudy" ? 2.3 : 0.72) * sunVisibility;
     // A readable game night still has a cool key light. Reuse the one shadowed
     // directional light as moonlight instead of adding costly local shadow lights.
@@ -323,12 +371,11 @@ export function createWeatherVfx(
     sun.intensity = Math.max(daylightKey, moonlightKey, twilightKey);
     sunColor.set(0xff9d66).lerp(highSunColor, smoothRange(solarElevation, 2, 28));
     sunColor.lerp(overcastSunColor, clamp(cloudAmount * 0.48 + (raining ? 0.24 : 0), 0, 0.75));
+    sunColor.lerp(seasonalLight, .19);
     sun.color.copy(moonColor).lerp(sunColor, daylightStrength);
     moonDirection.set(-sunDirection.x, 0.62, -sunDirection.z).normalize();
     sun.position.copy(moonDirection).lerp(sunDirection, daylightStrength).normalize().multiplyScalar(3_800);
     sun.target.position.set(0, 0, 0);
-    // The key light just moved, so the cached static shadow map is now stale.
-    renderer.shadowMap.needsUpdate = true;
     skyFill.intensity = THREE.MathUtils.lerp(0.6, 0.52 + cloudAmount * 0.26, daylightStrength);
     skyFill.color.set(isNight ? 0x4b637e : twilight > 0.35 ? 0xd8a388 : 0xc0ceda);
     renderer.domElement.dataset.nightReadability = nightStrength.toFixed(3);
@@ -350,7 +397,6 @@ export function createWeatherVfx(
     CLOUD_SHADOW.w = mode === "fog"
       ? 0
       : 0.68 * daylightStrength * (1 - 0.7 * smoothRange(cloudAmount, 0.78, 1)) * (raining ? 0.6 : 1);
-    setCloudShadowDriftSpeed(4 + clamp(weather.windSpeed, 0, 40) * 0.32);
     renderer.domElement.dataset.cloudShadow = `${CLOUD_SHADOW.z.toFixed(2)}/${CLOUD_SHADOW.w.toFixed(2)}`;
     // Leaf translucency needs a direct sun; cloud and rain flatten it.
     FOLIAGE_SUN.value.set(
@@ -359,30 +405,21 @@ export function createWeatherVfx(
       sunDirection.z,
       daylightStrength * (1 - cloudAmount * 0.6) * (raining ? 0.5 : 1),
     );
-    NIGHT_WINDOW_TINT.value.setHex(mode === "fog" ? 0xffd2a4 : 0xffc074);
 
-    const clouds = scene.userData.clouds as THREE.Group[] | undefined ?? [];
-    const visibleClouds = mode === "fog"
-      ? Math.ceil(clouds.length * 0.45)
-      : Math.round(clouds.length * clamp(cloudAmount * 1.12 + (raining ? 0.22 : 0), 0.14, 1));
-    clouds.forEach((cloud, index) => {
-      const weatherVisible = index < visibleClouds;
-      cloud.userData.weatherVisible = weatherVisible;
-      cloud.visible = weatherVisible;
-      cloud.scale.setScalar(0.92 + cloudAmount * 0.32);
-      cloud.userData.weatherSpeed = (0.28 + weather.windSpeed * 0.07) * (0.72 + (index % 4) * 0.12);
-      // The frame loop multiplies this by the cloud's edge-of-field fade.
-      cloud.userData.weatherOpacity = 0.32 + cloudAmount * 0.38;
-      for (const child of cloud.children) {
-        if (child instanceof THREE.Mesh && child.material instanceof THREE.MeshStandardMaterial) {
-          child.material.color.set(isNight ? 0x526773 : raining ? 0xa4b2b0 : 0xf0ece0);
-        }
+    // Each cloud shares a single material across its puffs.
+    const tint = isNight ? 0x526773 : raining ? 0xa4b2b0 : 0xf0ece0;
+    if (tint !== cloudTint) {
+      cloudTint = tint;
+      for (const cloud of clouds) {
+        const puff = cloud.children[0];
+        if (puff instanceof THREE.Mesh) puff.material.color.setHex(tint);
       }
-    });
+    }
   };
 
   return {
     apply,
+    setSeason(next: Season) { season = next; },
     readWind(target) {
       // windX/windZ already carry live speed and bearing for the rain streaks;
       // the bird rides the same air mass so the two always agree on screen.
@@ -390,13 +427,14 @@ export function createWeatherVfx(
     },
     setSkyHour(hour) {
       skyHourOverride = hour;
-      apply(currentWeather);
+      updateSky();
     },
     update(dt, anchor, paused, isoSpan = 0, altitude = anchor.y) {
+      if (!paused && !reducedMotion) waterSky.uWaterTime.value += dt;
       daylightRefreshClock -= dt;
       if (daylightRefreshClock <= 0) {
         daylightRefreshClock = 30;
-        apply(currentWeather);
+        updateSky();
       }
       // Above the clouds there is nothing overhead to rain: the streaks thin
       // out as the bird climbs through the layer and stop at its top.
@@ -414,7 +452,7 @@ export function createWeatherVfx(
       // lowest stars sink below eye level near the ceiling and show in front
       // of the far city.
       stars.position.copy(anchor);
-      if (!paused && rain.visible) {
+      if (dt > 0 && !paused && rain.visible) {
         for (let index = 0; index < activeDrops; index++) {
           const drop = drops[index];
           drop.y -= drop.speed * dt;
@@ -437,8 +475,13 @@ export function createWeatherVfx(
           dropletPositions[pointOffset + 1] = drop.y + drop.length * 0.4;
           dropletPositions[pointOffset + 2] = drop.z;
         }
-        rainGeometry.attributes.position.needsUpdate = true;
-        dropletGeometry.attributes.position.needsUpdate = true;
+        // Draw ranges limit vertices, but WebGL also needs explicit upload ranges.
+        rainPosition.clearUpdateRanges();
+        rainPosition.addUpdateRange(0, activeDrops * 6);
+        rainPosition.needsUpdate = true;
+        dropletPosition.clearUpdateRanges();
+        dropletPosition.addUpdateRange(0, activeDrops * 3);
+        dropletPosition.needsUpdate = true;
       }
 
       const thunderWeather = mode === "rain" || mode === "storm";
@@ -459,10 +502,12 @@ export function createWeatherVfx(
         lightningPulse = Math.max(0, lightningPulse - dt * 2.8);
         const softGlow = Math.sin(lightningPulse * Math.PI);
         lightning.intensity = lightningPulse > 0 ? softGlow * (mode === "storm" ? 1.8 : 0.95) : 0;
-        renderer.domElement.dataset.thunderActive = lightningPulse > 0 ? "true" : "false";
       } else {
         lightning.intensity = 0;
-        renderer.domElement.dataset.thunderActive = "false";
+      }
+      if (thunderActive !== (lightning.intensity > 0)) {
+        thunderActive = lightning.intensity > 0;
+        renderer.domElement.dataset.thunderActive = String(thunderActive);
       }
     },
     dispose() {

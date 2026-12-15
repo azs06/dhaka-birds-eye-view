@@ -1,5 +1,5 @@
 import { type Dispatch, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject, type SetStateAction } from "react";
-import { SKY_PRESETS, type SkyPreset } from "../atmosphere/sky";
+import { duskPainting, SKY_PRESETS, type SkyPreset } from "../atmosphere/sky";
 import { BIRDS, type Bird, type BirdId } from "../flight/birds";
 import { type Strings, type Locale, STRINGS, fill, placeName } from "../i18n";
 import { LAUNCH_SITES } from "../world/landmark-data";
@@ -27,6 +27,7 @@ type TakeOffMenuProps = {
   closeMenuAndFocusTile: (tile: MenuId) => void;
   chooseSkyPreset: (preset: SkyPreset) => void;
   beginFlight: () => Promise<void>;
+  watchDhaka: () => void;
   chooseLaunchSite: (site: (typeof LAUNCH_SITES)[number]) => void;
   bootBlocking: boolean;
   selectedBird: Bird;
@@ -42,7 +43,7 @@ type TakeOffMenuProps = {
 export function TakeOffMenu({
   takeOffTileRef, birdTileRef, siteTileRef, skyTileRef, menuListRefs, menuFocusIntentRef, locale, t, birdId,
   titleBeat, menuOpen, setMenuOpen, touchDevice, launchSiteId, skyPresetId, focusMenuTile,
-  closeMenuAndFocusTile, chooseSkyPreset, beginFlight, chooseLaunchSite, bootBlocking, selectedBird,
+  closeMenuAndFocusTile, chooseSkyPreset, beginFlight, watchDhaka, chooseLaunchSite, bootBlocking, selectedBird,
   otherLocale, selectedSite, selectedSky, skyName, skyNote, weatherIconKey, pickTitleBird,
 }: TakeOffMenuProps) {
   const menuTileOrder: ReadonlyArray<"go" | "bird" | "site" | "sky"> = ["go", "bird", "site", "sky"];
@@ -114,12 +115,15 @@ export function TakeOffMenu({
       return;
     }
     if (id === "bird") {
+      // The portrait grid wraps on narrow screens. Move vertically by one row.
+      const columns = getComputedStyle(event.currentTarget).gridTemplateColumns.split(" ").length;
+      const stride = columns < buttons.length ? columns : 1;
       if (event.key === "ArrowRight" || event.key === "ArrowDown") {
         event.preventDefault();
-        focusOption(currentIndex === -1 ? 0 : currentIndex + 1);
+        focusOption(currentIndex === -1 ? 0 : currentIndex + (event.key === "ArrowDown" ? stride : 1));
       } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
         event.preventDefault();
-        focusOption(currentIndex === -1 ? buttons.length - 1 : currentIndex - 1);
+        focusOption(currentIndex === -1 ? buttons.length - 1 : currentIndex - (event.key === "ArrowUp" ? stride : 1));
       }
       return;
     }
@@ -169,6 +173,7 @@ export function TakeOffMenu({
         ref={id === "bird" ? birdTileRef : id === "site" ? siteTileRef : skyTileRef}
         type="button"
         className="menu-tile"
+        title={label + " · " + sub}
         aria-haspopup="listbox"
         aria-expanded={menuOpen === id}
         aria-controls={`menu-list-${id}`}
@@ -182,9 +187,9 @@ export function TakeOffMenu({
           }
         }}
       >
-        <span className="tile-k">{label}</span>
+        <span className="visually-hidden">{label}</span>
         <span className="tile-v">{value}</span>
-        <span className="tile-s">{sub}</span>
+        <span className="visually-hidden">{sub}</span>
         <HudIcon name="chev" className="hud-chev" />
       </button>
       <div
@@ -203,7 +208,7 @@ export function TakeOffMenu({
 
   return (
     <div className="title-menu" data-menu-open={menuOpen || undefined} aria-hidden={titleBeat === "title" || bootBlocking} inert={titleBeat === "title" || bootBlocking}>
-      <div className="menu-title">
+      <div className="visually-hidden">
         <h1 className="title-name"><span>{t.titleNameA}</span> <span>{t.titleNameB}</span></h1>
         <p>{selectedSite ? fill(t.menuSummary, { bird: t[selectedBird.name], place: placeName(locale, selectedSite.label) }) : fill(t.menuSummaryAnywhere, { bird: t[selectedBird.name] })}</p>
       </div>
@@ -214,7 +219,7 @@ export function TakeOffMenu({
           className="menu-tile go" onClick={beginFlight}
           onKeyDown={(event) => onMenuTileKeyDown("go", event)}
         >
-          <span className="tile-k">{t.menuFreeFlight}</span>
+          <span className="visually-hidden">{t.menuFreeFlight}</span>
           <span className="tile-v">{t.startFlight}</span>
           {!touchDevice && <kbd lang="en">{t.startKeyHint}</kbd>}
         </button>
@@ -242,7 +247,7 @@ export function TakeOffMenu({
         {menuTile(
           "sky",
           t.menuSky,
-          <><HudIcon name={selectedSky.id === "live" ? weatherIconKey : selectedSky.id === "dusk" || selectedSky.id === "night" ? "moon" : "sun"} />{skyName(selectedSky.id)}</>,
+          <><HudIcon name={selectedSky.id === "live" ? weatherIconKey : duskPainting(selectedSky.id, true) ? "moon" : "sun"} />{skyName(selectedSky.id)}</>,
           skyNote(selectedSky.id),
           SKY_PRESETS.map((preset) => (
             <MenuOption key={preset.id} selected={preset.id === skyPresetId} name={skyName(preset.id)} note={skyNote(preset.id)} onChoose={() => {
@@ -252,6 +257,7 @@ export function TakeOffMenu({
           )),
         )}
       </div>
+      <button type="button" className="watch-dhaka" onClick={watchDhaka}><HudIcon name="drift" />{t.watchDhaka}</button>
     </div>
   );
 }

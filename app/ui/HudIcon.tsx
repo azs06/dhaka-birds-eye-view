@@ -5,12 +5,20 @@ import type { ReactNode } from "react";
 import type { Bird } from "../flight/birds";
 
 export type HudIconName =
-  | "brand" | "sun" | "moon" | "rain" | "cloud" | "storm" | "fog"
+  | "map" | "camera" | "brand" | "sun" | "moon" | "rain" | "cloud" | "storm" | "fog"
   | "sound" | "mute" | "pause" | "play" | "share" | "prev" | "next" | "more"
   | "help" | "check" | "pin" | "up" | "down" | "chev" | "close" | "home" | "lang"
   | "drift" | "radio" | "turn";
 
 const PATHS: Record<HudIconName, { viewBox: string; body: ReactNode }> = {
+  map: {
+    viewBox: "0 0 20 20",
+    body: <path d="M2 5l5-2 6 2 5-2v12l-5 2-6-2-5 2z M7 3v12 M13 5v12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />,
+  },
+  camera: {
+    viewBox: "0 0 20 20",
+    body: <path d="M2 6h4l1.5-2h5L14 6h4v11H2z M13.2 11a3.2 3.2 0 1 1-6.4 0 3.2 3.2 0 1 1 6.4 0" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />,
+  },
   brand: {
     viewBox: "0 0 38 30",
     body: (

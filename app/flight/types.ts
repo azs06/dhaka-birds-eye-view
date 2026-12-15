@@ -1,3 +1,6 @@
+import type { createFrameSamples } from "./frame-samples";
+import type { Conditions } from "../atmosphere/seasons";
+import type { Lens } from "./photography";
 import type { CameraMode } from "./camera-mode";
 import type { LandmarkModuleStats } from "../world/landmark-data";
 
@@ -16,12 +19,18 @@ export type FlightActions = {
   /** Move the bird to a launch site while the title screen is still up. */
   spawnAt: (lat: number, lon: number, alt: number) => void;
   /** Current spot in the sky, for building a shareable link back to it. */
+  setConditions: (next: Conditions) => void;
+  setLens: (next: Lens | null) => void;
+  capturePhoto: (postcard?: string) => Promise<Blob | null>;
   readView: () => { lat: number; lon: number; alt: number; yaw: number };
 };
 export type BirdFlightWindow = Window & {
   __birdFlightDiagnostics?: () => {
+    frames: ReturnType<ReturnType<typeof createFrameSamples>["read"]>;
+    renderer: "webgl";
     calls: number;
     triangles: number;
+    shadowPasses: number;
     geometries: number;
     textures: number;
     objects: number;
