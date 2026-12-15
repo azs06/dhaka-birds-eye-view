@@ -1,3 +1,4 @@
+import { createMasonryBatch } from "./masonry";
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { type Locale, worldLabelText } from "../../i18n";
@@ -714,6 +715,7 @@ export function createLandmarkToolkit(scene: THREE.Scene, root: THREE.Group) {
 
   // Collapse a finished detail group to one mesh per material. Landmark detail
   // is static, so hundreds of small parts should not cost hundreds of draw calls.
+  const batchMasonry = createMasonryBatch();
   const bakeGroup = (group: THREE.Group) => {
     group.updateMatrixWorld(true);
     const toGroup = group.matrixWorld.clone().invert();
@@ -729,9 +731,10 @@ export function createLandmarkToolkit(scene: THREE.Scene, root: THREE.Group) {
         if (name !== "position" && name !== "normal" && name !== "uv") geometry.deleteAttribute(name);
       }
       geometry.applyMatrix4(relative.multiplyMatrices(toGroup, object.matrixWorld));
-      const bucket = buckets.get(object.material) ?? [];
+      const finish = batchMasonry(object.material, geometry);
+      const bucket = buckets.get(finish) ?? [];
       bucket.push(geometry);
-      buckets.set(object.material, bucket);
+      buckets.set(finish, bucket);
       sources.push(object);
     });
     for (const source of sources) {

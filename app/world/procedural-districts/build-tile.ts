@@ -32,13 +32,13 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
   const centerX = tileX * tileSize;
   const centerZ = tileZ * tileSize;
   if (Math.abs(centerX) > FLIGHT_EXTENT.x + tileSize / 2 || Math.abs(centerZ) > FLIGHT_EXTENT.z + tileSize / 2) return null;
-  const trunkTransforms: THREE.Matrix4[] = [];
-  const foliageTransforms: THREE.Matrix4[] = [];
-  const foliageColors: THREE.Color[] = [];
+  const trunkTransforms: number[] = [];
+  const foliageTransforms: number[] = [];
+  const foliageColors: number[] = [];
   // Per instance: the tree's root x, ground y, z and full height, so the
   // shader bends trunk and crown lumps of one tree together.
   const trunkRoots: number[] = [];
-  const trunkColors: THREE.Color[] = [];
+  const trunkColors: number[] = [];
   const foliageRoots: number[] = [];
   // Per instance: ground-plane direction toward the nearest street or
   // path light, its strength, and a spare slot (see FoliageWindOptions).
@@ -381,18 +381,21 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
   const woodColors: Record<Exclude<TreeWoodPart, "palmFrond">, THREE.Color> = {
     bark: barkColor, palmTrunk: palmTrunkColor, bananaStem: bananaStemColor, bananaLeaf: bananaLeafColor,
   };
+  // Write straight to contiguous instance data. Reuse the tint scratch
+  // instead of retaining a Matrix4 and Color object for each leaf and limb.
+  const leafColor = new THREE.Color();
   const tileSink: SpeciesTreeSink = {
     wood(p, q, sc, part) {
-      trunkTransforms.push(matrix.compose(p, q, sc).clone());
-      trunkColors.push(part === "palmFrond" ? treeFrond : woodColors[part]);
+      matrix.compose(p, q, sc).toArray(trunkTransforms, trunkTransforms.length);
+      (part === "palmFrond" ? treeFrond : woodColors[part]).toArray(trunkColors, trunkColors.length);
       trunkRoots.push(...treeRoot);
       trunkLamps.push(...treeLamp);
     },
     leaf(p, q, sc, part) {
-      foliageTransforms.push(matrix.compose(p, q, sc).clone());
-      foliageColors.push(part === "palmHeart"
-        ? treeFrond.clone().offsetHSL(0, 0, -0.06)
-        : (part === "debdaru" ? treeDebdaru : treeShade).clone().offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.07, (vegRandom() - 0.5) * 0.05));
+      matrix.compose(p, q, sc).toArray(foliageTransforms, foliageTransforms.length);
+      (part === "palmHeart"
+        ? leafColor.copy(treeFrond).offsetHSL(0, 0, -0.06)
+        : leafColor.copy(part === "debdaru" ? treeDebdaru : treeShade).offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.07, (vegRandom() - 0.5) * 0.05)).toArray(foliageColors, foliageColors.length);
       foliageRoots.push(...treeRoot);
       foliageLamps.push(...treeLamp);
     },
@@ -528,10 +531,10 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
       quaternion.setFromEuler(new THREE.Euler((pRng() - 0.5) * 0.32, pRng() * Math.PI * 2, (pRng() - 0.5) * 0.32));
       position.set(px, 0.92 + radius * 0.5, pz);
       scale.set(radius, radius * (0.65 + pRng() * 0.32), radius);
-      foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
+      matrix.compose(position, quaternion, scale).toArray(foliageTransforms, foliageTransforms.length);
       foliageRoots.push(px, 0.92, pz, radius * 1.6);
       foliageLamps.push(0, 0, 0, 0);
-      foliageColors.push(bushPalette[Math.floor(pRng() * bushPalette.length)].clone().offsetHSL(0, (pRng() - 0.5) * 0.05, (pRng() - 0.5) * 0.04));
+      leafColor.copy(bushPalette[Math.floor(pRng() * bushPalette.length)]).offsetHSL(0, (pRng() - 0.5) * 0.05, (pRng() - 0.5) * 0.04).toArray(foliageColors, foliageColors.length);
     }
   }
 
@@ -667,13 +670,13 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
       quaternion.setFromEuler(new THREE.Euler((vegRandom() - 0.5) * 0.32, vegRandom() * Math.PI * 2, (vegRandom() - 0.5) * 0.32));
       position.set(wx, roof.topY + h * 0.5, wz);
       scale.set(r, h, r);
-      foliageTransforms.push(matrix.compose(position, quaternion, scale).clone());
+      matrix.compose(position, quaternion, scale).toArray(foliageTransforms, foliageTransforms.length);
       foliageRoots.push(wx, roof.topY, wz, h * 1.6);
       foliageLamps.push(0, 0, 0, 0);
       const plantShade = vegRandom() < 0.06
         ? bougainvilleaColor
         : rooftopGardenPalette[Math.floor(vegRandom() * rooftopGardenPalette.length)];
-      foliageColors.push(plantShade.clone().offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.06, (vegRandom() - 0.5) * 0.05));
+      leafColor.copy(plantShade).offsetHSL((vegRandom() - 0.5) * 0.02, (vegRandom() - 0.5) * 0.06, (vegRandom() - 0.5) * 0.05).toArray(foliageColors, foliageColors.length);
     }
   }
 
@@ -702,13 +705,9 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
     bevLamp: new THREE.InstancedBufferAttribute(new Float32Array(lamps), 4),
   });
   if (trunkTransforms.length > 0) {
-    const trunks = new THREE.InstancedMesh(withTreeRoots(trunkGeometry, instanceData(trunkRoots, trunkLamps)), trunkMaterial, trunkTransforms.length);
-    trunkTransforms.forEach((transform, index) => {
-      trunks.setMatrixAt(index, transform);
-      trunks.setColorAt(index, trunkColors[index]);
-    });
-    trunks.instanceMatrix.needsUpdate = true;
-    if (trunks.instanceColor) trunks.instanceColor.needsUpdate = true;
+    const trunks = new THREE.InstancedMesh(withTreeRoots(trunkGeometry, instanceData(trunkRoots, trunkLamps)), trunkMaterial, trunkTransforms.length / 16);
+    trunks.instanceMatrix.array.set(trunkTransforms);
+    trunks.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(trunkColors), 3);
     // Palm fronds and banana leaves live here, so this casts shadows now.
     trunks.castShadow = true;
     group.add(trunks);
@@ -723,16 +722,12 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
     const cardGeometry = foliageCardGeometry ? withTreeRoots(foliageCardGeometry, foliageData) : null;
     // Size culling for the larger card crowns either way.
     if (cardGeometry?.boundingSphere) plainGeometry.boundingSphere = cardGeometry.boundingSphere.clone();
-    const foliage = new THREE.InstancedMesh(plainGeometry, foliageMaterial, foliageTransforms.length);
+    const foliage = new THREE.InstancedMesh(plainGeometry, foliageMaterial, foliageTransforms.length / 16);
     foliage.userData.leafCards = cardGeometry && foliageCardMaterial
       ? { plain: plainGeometry, cards: cardGeometry, plainMaterial: foliageMaterial, cardMaterial: foliageCardMaterial, on: false } satisfies TileLeafCards
       : null;
-    foliageTransforms.forEach((transform, index) => {
-      foliage.setMatrixAt(index, transform);
-      foliage.setColorAt(index, foliageColors[index]);
-    });
-    foliage.instanceMatrix.needsUpdate = true;
-    if (foliage.instanceColor) foliage.instanceColor.needsUpdate = true;
+    foliage.instanceMatrix.array.set(foliageTransforms);
+    foliage.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(foliageColors), 3);
     foliage.castShadow = true;
     group.add(foliage);
   }

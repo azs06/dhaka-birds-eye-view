@@ -36,7 +36,7 @@ function readGameSourceFiles() {
       if (sources.has(path)) continue;
       const source = await readFile(new URL(path, APP_URL), "utf8");
       sources.set(path, source);
-      for (const [, specifier] of source.matchAll(/\bfrom\s+"(\.{1,2}\/[^"]+)"/g)) {
+      for (const [, specifier] of source.matchAll(/\b(?:from\s+|import\(\s*)"(\.{1,2}\/[^"]+)"/g)) {
         const base = new URL(specifier, new URL(path, "file:///app/")).pathname.slice("/app/".length);
         const target = [`${base}.ts`, `${base}.tsx`, `${base}/index.ts`, base].find((candidate) => known.has(candidate));
         if (target) queue.push(target);
@@ -842,4 +842,219 @@ test("every game module is wired into the flight experience", async () => {
     assert.match(entry, new RegExp(`<${component}\\b`), `BirdFlight should render <${component}>`);
   }
   assert.match(entry, /useFlightScene\(/);
+});
+
+test("boat circuits keep the hull inside Hatirjheel and the Buriganga and face forward", async () => {
+  const { routes, boatPose } = await import("../app/world/boat-routes.ts");
+  const { pointInPolygon } = await import("../app/lib/math.ts");
+  const { water } = JSON.parse(await readFile(new URL("../public/dhaka-map.json", import.meta.url), "utf8"));
+  for (const [index, route] of routes.entries()) {
+    const river = route[1] > 3000;
+    const bank = water.find(w => w.id === (river ? 1000534720500 : 315929350)).points;
+    const period = 2 * Math.PI * route[3] / (3 * (river ? 1.55 : 1));
+    for (let step = 0; step < 96; step++) {
+      const t = period * step / 96;
+      const { px, pz, heading, size } = boatPose(route, index, t);
+      const next = boatPose(route, index, t + .01);
+      const dx = Math.sin(heading), dz = Math.cos(heading);
+      assert.ok((next.px - px) * dx + (next.pz - pz) * dz > 0);
+      for (const end of [-7, 0, 7]) {
+        assert.ok(pointInPolygon(px + end * size * dx, pz + end * size * dz, bank), `route ${index} at ${step}`);
+      }
+    }
+  }
+});
+
+test("Scenic Drift loops have distinct, reachable legs and bilingual route controls", async () => {
+  const { journeyIds, journeys } = await import("../app/flight/journeys.ts");
+  assert.deepEqual(journeyIds, ["city", "lakes", "old"]);
+  for (const id of journeyIds) {
+    assert.ok(STRINGS.en[id] && STRINGS.bn[id]);
+    const loop = journeys[id];
+    for (const [i, [lat, lon, alt]] of loop.entries()) {
+      const [nextLat, nextLon] = loop[(i + 1) % loop.length];
+      const metres = Math.hypot((lat - nextLat) * 110540, (lon - nextLon) * 101865);
+      assert.ok(metres > (id === "city" ? 560 : 210), `overlapping arrival zones on ${id} leg ${i}`);
+      assert.ok(alt >= 60 && alt <= 160);
+    }
+  }
+});
+
+test("Dhaka season previews respect local dates, explicit weather and live updates", async () => {
+  const { seasonAt, seasonIds, readConditions, previewWeather, automatic } = await import("../app/atmosphere/seasons.ts");
+  const { DEFAULT_WEATHER } = await import("../app/atmosphere/weather-types.ts");
+  assert.deepEqual([4, 6, 8, 10, 12, 2].map(m => seasonAt(new Date(Date.UTC(2026, m - 1, 20)))), seasonIds);
+  assert.equal(seasonAt(new Date("2026-04-13T17:59:59Z")), "basanta");
+  assert.equal(seasonAt(new Date("2026-04-13T18:00:00Z")), "grishma");
+  assert.deepEqual(readConditions("?season=unknown&weather=__proto__"), automatic);
+  const live = { ...DEFAULT_WEATHER, temperature: 23, windSpeed: 8 };
+  assert.equal(previewWeather(live, automatic), live);
+  assert.equal(previewWeather(live, readConditions("?season=barsha")).mode, "rain");
+  const forced = previewWeather(live, readConditions("?season=barsha&weather=clear"));
+  assert.equal(forced.precipitation, 0);
+  assert.equal(forced.windSpeed, 8);
+  assert.equal(previewWeather(live, automatic).temperature, 23);
+});
+
+test("local sounds follow metro platforms, the river, parks, Old Dhaka and lakes", async () => {
+  const { soundscapeAt } = await import("../app/audio/soundscape.ts");
+  assert.equal(soundscapeAt(0, 20, [[10, 10]], false, 0), "metro");
+  assert.equal(soundscapeAt(-860, 7350, [], false, 1), "river");
+  assert.equal(soundscapeAt(-980, 6740, [], false, 0), "old");
+  assert.equal(soundscapeAt(-642, 950, [], false, 1), "lake");
+  assert.equal(soundscapeAt(320, 1700, [], true, 0), "park");
+  assert.equal(soundscapeAt(320, 1700, [], false, 0), "city");
+});
+
+test("the independent photo lens resets without moving the flight camera", async () => {
+  const { photoCamera, initialLens } = await import("../app/flight/photography.ts");
+  const { PerspectiveCamera } = await import("three");
+  const camera = new PerspectiveCamera();
+  camera.position.set(15, 35, 100);
+  const studio = photoCamera();
+  studio.start(camera);
+  const shot = studio.frame({ ...initialLens, pan: 90, lift: -80, zoom: 2, travel: 10 }, 1);
+  assert.equal(shot.position.y, 2);
+  assert.equal(shot.zoom, 2);
+  assert.deepEqual(camera.position.toArray(), [15, 35, 100]);
+  assert.deepEqual(studio.frame(initialLens, 1).position.toArray(), camera.position.toArray());
+});
+
+test("frame samples exclude pauses and preserve late frames in the rolling window", async () => {
+  const { createFrameSamples } = await import("../app/flight/frame-samples.ts");
+  const samples = createFrameSamples(4);
+  for (let i = 0; i <= 5; i++) samples.record(i * 1000 / 60, true);
+  assert.ok(Math.abs(samples.read().fps - 60) < 1e-6);
+  samples.record(250, false);
+  samples.record(1500, true);
+  samples.record(1540, true);
+  const { count, p99Ms, over25Ms } = samples.read();
+  assert.deepEqual([count, p99Ms, over25Ms], [4, 40, 1]);
+});
+
+test("camera culling keeps crossing vehicles and partial skyline cells in all lenses", async () => {
+  const { createViewFrustum, insideClearance } = await import("../app/world/view-culling.ts");
+  const { Box3, Vector2, Vector3, PerspectiveCamera, OrthographicCamera, Sphere } = await import("three");
+  const update = createViewFrustum();
+  for (const camera of [new PerspectiveCamera(60, 1, 1, 100), new OrthographicCamera(-10, 10, 10, -10, 1, 100)]) {
+    const vehicle = new Sphere(new Vector3(0, 0, -102), 4);
+    const planes = update(camera);
+    assert.ok(planes.intersectsSphere(vehicle));
+    assert.ok(!planes.intersectsSphere(new Sphere(new Vector3(0, 0, 20), 4)));
+    camera.rotation.y = Math.PI;
+    assert.ok(!update(camera).intersectsSphere(vehicle));
+  }
+  const cell = new Box3(new Vector3(-3, 0, -4), new Vector3(2, 90, 2));
+  assert.ok(!insideClearance(cell, new Vector2(), 5));
+  assert.ok(insideClearance(cell, new Vector2(), 5.1));
+  assert.ok(!insideClearance(cell, new Vector2(3, 4), 6));
+});
+
+test("landmark batches retain paint and finish and leave custom materials intact", async () => {
+  const { createMasonryBatch } = await import("../app/world/dhaka-landmarks/masonry.ts");
+  const { MeshStandardMaterial, MeshPhysicalMaterial, BoxGeometry } = await import("three");
+  const batch = createMasonryBatch();
+  const wall = new MeshStandardMaterial({ color: 0x5588bb, roughness: .75, metalness: .125 });
+  const geometry = new BoxGeometry();
+  assert.equal(batch(wall, geometry), batch(new MeshStandardMaterial(), new BoxGeometry()));
+  assert.equal(geometry.attributes.color.count, geometry.attributes.position.count);
+  assert.ok(Math.abs(geometry.attributes.color.getY(0) - wall.color.g) < .000001);
+  assert.equal(geometry.attributes.uv.getX(0), .75);
+  assert.equal(geometry.attributes.uv.getY(0), .125);
+  const night = new MeshStandardMaterial();
+  night.onBeforeCompile = () => {};
+  for (const m of [night, new MeshPhysicalMaterial(), new MeshStandardMaterial({ wireframe: true })]) {
+    assert.equal(batch(m, new BoxGeometry()), m);
+  }
+});
+
+test("batched road strips preserve rotated pavement, offsets and upward winding", async () => {
+  const { createRoadStrips } = await import("../app/world/road-strips.ts");
+  const { PlaneGeometry } = await import("three");
+  const strips = createRoadStrips(2400);
+  assert.equal(strips.add(0, 0, .5, 0, 5, .3, 1), false);
+  const expected = [];
+  for (const [dx, dz, offset] of [[20, 0, 0], [-10, 12, -4], [0, -30, 4]]) {
+    strips.add(50, 50, 50 + dx, 50 + dz, 5, .3, 1, offset);
+    const length = Math.hypot(dx, dz);
+    const plane = new PlaneGeometry(length + .8, 5);
+    plane.rotateX(-Math.PI / 2).rotateY(-Math.atan2(dz, dx));
+    plane.translate(50 + dx / 2 - dz / length * offset, 1.15, 50 + dz / 2 + dx / length * offset);
+    expected.push(...plane.attributes.position.array);
+  }
+  strips.add(-10, 0, -50, 0, 5, .3, 1);
+  const batches = [...strips.batches()];
+  assert.deepEqual(batches.map(b => b.key), ["0:0", "-1:0"]);
+  const { geometry } = batches[0];
+  assert.equal(geometry.attributes.position.array.length, expected.length);
+  expected.forEach((value, i) => assert.ok(Math.abs(value - geometry.attributes.position.array[i]) < .00001));
+  assert.deepEqual([...geometry.index.array.slice(6, 12)], [4, 6, 5, 6, 7, 5]);
+});
+
+test("20× sky playback shares moving shadows and refreshes jumps and still views", async () => {
+  const { createShadowRefresh } = await import("../app/flight/shadow-refresh.ts");
+  const { SHADOW_REFRESH_FRAMES } = await import("../app/flight/constants.ts");
+  const { Vector3 } = await import("three");
+  const shadows = createShadowRefresh(SHADOW_REFRESH_FRAMES);
+  const light = new Vector3(3800, 0, 0);
+  const axis = new Vector3(0, 1, 0);
+  shadows.rendered(light);
+  for (let frame = 1; frame <= 150; frame++) {
+    if (frame % 3 === 0) light.applyAxisAngle(axis, Math.PI / 720);
+    if (shadows.due(light, true, false)) shadows.rendered(light);
+  }
+  assert.equal(shadows.passes - 1, 12);
+  light.applyAxisAngle(axis, 1);
+  assert.ok(shadows.due(light, true, false));
+  shadows.rendered(light);
+  assert.equal(shadows.due(light, false, false), false);
+  light.applyAxisAngle(axis, .001);
+  assert.equal(shadows.due(light, true, false), false);
+  assert.ok(shadows.due(light, false, false));
+  assert.ok(shadows.due(light, true, true));
+  shadows.rendered(light);
+  assert.equal(shadows.due(light, true, false), false);
+});
+
+test("district streaming bounds idle work, prioritizes flight and covers inspection jumps", async () => {
+  const { createStreamPlan } = await import("../app/world/procedural-districts/stream-plan.ts");
+  const plan = createStreamPlan(460, 3240, { x: 12300, z: 14800 });
+  const bird = { x: 0, z: 0 }, forward = { x: 1, z: 0 };
+  const finished = new Set();
+  const drain = (prefetch) => {
+    const batch = [];
+    for (let tile = plan.next(prefetch); tile; tile = plan.next(prefetch)) {
+      const key = [tile.tileX, tile.tileZ].join(",");
+      assert.ok(!finished.has(key));
+      finished.add(key);
+      plan.markBuilt(tile.tileX, tile.tileZ);
+      batch.push(tile);
+    }
+    return batch;
+  };
+  plan.update(bird, { x: 0, z: 0 }, null);
+  const core = drain(true);
+  assert.ok(core.length > 180 && core.length < 220);
+  plan.update(bird, forward, null);
+  assert.equal(plan.next(false), undefined);
+  assert.ok(drain(true).every(t => t.tileX > 0));
+  assert.ok(finished.has("9,0") && !finished.has("-9,0"));
+  plan.update(bird, { x: -1, z: 0 }, null);
+  drain(true);
+  assert.ok(finished.has("-9,0"));
+  bird.z = 9200;
+  plan.update(bird, forward, { x: 460, z: 9200 });
+  drain(false);
+  assert.ok(finished.has("0,20") && finished.has("1,20"));
+  assert.equal(plan.next(false), undefined);
+  plan.update(bird, forward, { x: -9200, z: -9200 });
+  drain(false);
+  assert.ok(finished.has("-20,-20"));
+  assert.ok(finished.size < 700);
+});
+
+test("flight ships only the WebGL renderer", async () => {
+  const source = await readGameSource();
+  assert.match(source, /new THREE\.WebGLRenderer\(/);
+  assert.doesNotMatch(source, /three\/(webgpu|tsl)|WebGPURenderer|navigator\.gpu/);
 });

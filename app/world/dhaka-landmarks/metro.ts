@@ -213,7 +213,7 @@ export function addMetroLine(ctx: LandmarkToolkit & Pick<LandmarkSetup, "root" |
         }
       }
       bakeGroup(train);
-      train.traverse((object) => { object.frustumCulled = false; });
+
       return train;
     };
 

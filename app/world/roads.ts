@@ -2,7 +2,9 @@ import * as THREE from "three";
 import { seededRandom } from "../lib/math";
 import { clipSegmentOutsideAirport } from "./airfields";
 import { coordinatesToWorld, FLIGHT_EXTENT } from "./geo";
-import { mergeIntoMeshBatches } from "./mesh-batches";
+import { createMainThreadYielder } from "../lib/scheduling";
+import { createRoadStrips } from "./road-strips";
+import { WORLD_MESH_CELL_SIZE } from "./mesh-batches";
 import { groundRunsOfRoad } from "./transit-corridors";
 import type { MapPoint, OsmMapData } from "./types";
 
@@ -107,43 +109,25 @@ export async function addRoadNetworkMeshes(
 ) {
   const majorRoads = new Set(["motorway", "trunk", "primary", "secondary"]);
   const localRoads = new Set(["tertiary", "residential", "unclassified", "service"]);
-  const shoulders: THREE.BufferGeometry[] = [];
-  const surfaces: THREE.BufferGeometry[][] = [[], [], []];
-  const centerLines: THREE.BufferGeometry[] = [];
-  const edgeLines: THREE.BufferGeometry[] = [];
+  const yieldIfNeeded = createMainThreadYielder(7);
+  const shoulders = createRoadStrips(WORLD_MESH_CELL_SIZE);
+  const surfaces = Array.from({ length: 3 }, () => createRoadStrips(WORLD_MESH_CELL_SIZE));
+  const centerLines = createRoadStrips(WORLD_MESH_CELL_SIZE);
+  const edgeLines = createRoadStrips(WORLD_MESH_CELL_SIZE);
 
-  // Roads are only ever seen from above, so each strip is its top face alone:
-  // two triangles where a box would spend twelve on sides and an underside
-  // nobody can see. `y` and `height` still describe the box it stands in for,
-  // so every deck keeps the elevation it had.
-  const segmentStrip = (
-    x1: number,
-    z1: number,
-    x2: number,
-    z2: number,
-    width: number,
-    height: number,
-    y: number,
-    lateralOffset = 0,
-  ) => {
-    const dx = x2 - x1;
-    const dz = z2 - z1;
-    const length = Math.hypot(dx, dz);
-    if (length < 1) return null;
-    const normalX = -dz / length;
-    const normalZ = dx / length;
-    const geometry = new THREE.PlaneGeometry(length + 0.8, width);
-    geometry.rotateX(-Math.PI / 2);
-    geometry.rotateY(-Math.atan2(dz, dx));
-    geometry.translate(
-      (x1 + x2) / 2 + normalX * lateralOffset,
-      y + height / 2,
-      (z1 + z2) / 2 + normalZ * lateralOffset,
-    );
-    return geometry;
-  };
+  async function attach(strips: ReturnType<typeof createRoadStrips>, material: THREE.Material, label: string) {
+    for (const { key, geometry } of strips.batches()) {
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.name = label + " " + key;
+      mesh.receiveShadow = true;
+      mesh.matrixAutoUpdate = false;
+      parent.add(mesh);
+      if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
+    }
+  }
 
   for (const road of roads) {
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
     // Flyover and viaduct ways are drawn as decks by buildElevatedRoads.
     // A way that runs on beyond a bridge keeps the part that is on the ground.
     const groundRuns = groundRunsOfRoad(road);
@@ -164,19 +148,14 @@ export async function addRoadNetworkMeshes(
       const [rawX2, rawZ2] = runPoints[index];
       const segStep = (index & 1) * 0.002;
       for (const [x1, z1, x2, z2] of clipSegmentOutsideAirport(rawX1, rawZ1, rawX2, rawZ2, airportPad)) {
-        const surface = segmentStrip(x1, z1, x2, z2, width, 0.34, surfaceY + segStep);
+        const surface = surfaces[bucket].add(x1, z1, x2, z2, width, 0.34, surfaceY + segStep);
         if (!surface) continue;
-        surfaces[bucket].push(surface);
-        const shoulder = segmentStrip(x1, z1, x2, z2, shoulderWidth, 0.24, shoulderY + segStep);
-        if (shoulder) shoulders.push(shoulder);
+        shoulders.add(x1, z1, x2, z2, shoulderWidth, 0.24, shoulderY + segStep);
         if (bucket === 0) {
-          const center = segmentStrip(x1, z1, x2, z2, 0.58, 0.09, 1.335 + roadJitter * 0.5 + segStep);
-          if (center) centerLines.push(center);
+          centerLines.add(x1, z1, x2, z2, 0.58, 0.09, 1.335 + roadJitter * 0.5 + segStep);
           const edgeOffset = width / 2 - 0.85;
-          const leftEdge = segmentStrip(x1, z1, x2, z2, 0.32, 0.075, 1.29 + roadJitter * 0.5 + segStep, -edgeOffset);
-          const rightEdge = segmentStrip(x1, z1, x2, z2, 0.32, 0.075, 1.29 + roadJitter * 0.5 + segStep, edgeOffset);
-          if (leftEdge) edgeLines.push(leftEdge);
-          if (rightEdge) edgeLines.push(rightEdge);
+          edgeLines.add(x1, z1, x2, z2, 0.32, 0.075, 1.29 + roadJitter * 0.5 + segStep, -edgeOffset);
+          edgeLines.add(x1, z1, x2, z2, 0.32, 0.075, 1.29 + roadJitter * 0.5 + segStep, edgeOffset);
         }
       }
     }
@@ -184,8 +163,7 @@ export async function addRoadNetworkMeshes(
 
   // Strictly ordered polygonOffset keeps shoulders, road classes, and markings
   // cleanly layered even from kilometres away at grazing angles.
-  await mergeIntoMeshBatches(
-    parent,
+  await attach(
     shoulders,
     new THREE.MeshStandardMaterial({
       color: 0x9c978e,
@@ -196,7 +174,6 @@ export async function addRoadNetworkMeshes(
       alphaHash: useAlphaHash,
     }),
     `${name} shoulders`,
-    isCancelled,
   );
   const roadMaterials = [
     // Sun-bleached concrete and worn bitumen: mid grey, lighter than the
@@ -213,7 +190,7 @@ export async function addRoadNetworkMeshes(
     alphaHash: useAlphaHash,
   }));
   for (let index = 0; index < surfaces.length; index++) {
-    await mergeIntoMeshBatches(parent, surfaces[index], roadMaterials[index], `${name} roads ${index}`, isCancelled);
+    await attach(surfaces[index], roadMaterials[index], `${name} roads ${index}`);
   }
   // Road markings are the only continuous line work in the city, so lifting them
   // at night traces every corridor from the air the way real street lighting does.
@@ -244,18 +221,14 @@ export async function addRoadNetworkMeshes(
     if (!scene.userData.nightGlowMaterials) scene.userData.nightGlowMaterials = nightGlowMaterials;
     nightGlowMaterials.push(centerLineMaterial, edgeLineMaterial);
   }
-  await mergeIntoMeshBatches(
-    parent,
+  await attach(
     centerLines,
     centerLineMaterial,
     `${name} center lines`,
-    isCancelled,
   );
-  await mergeIntoMeshBatches(
-    parent,
+  await attach(
     edgeLines,
     edgeLineMaterial,
     `${name} edge lines`,
-    isCancelled,
   );
 }

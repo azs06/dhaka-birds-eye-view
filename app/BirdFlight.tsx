@@ -1,16 +1,19 @@
 "use client";
 
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { SKY_PRESETS, type SkyPreset } from "./atmosphere/sky";
+import { readConditions, type Conditions } from "./atmosphere/seasons";
+import type { Lens } from "./flight/photography";
+import { duskPainting, dhakaInstantAtHour, solarPosition, resolveSky, type SkyPreset } from "./atmosphere/sky";
 import { DEFAULT_WEATHER, type WeatherSnapshot, type WeatherStatus } from "./atmosphere/weather-types";
 import type { FlightAudio } from "./audio/flight-audio";
 import { type Bird, type BirdId, birdById, readBird, subscribeToBird } from "./flight/birds";
 import type { CameraMode } from "./flight/camera-mode";
+import type { Journey } from "./flight/journeys";
 import type { FlightActions } from "./flight/types";
 import { useFlightScene } from "./flight/useFlightScene";
 import { type Locale, STRINGS, chooseLocale, localDigits, placeName, readLocale, stationText, subscribeToLocale, weatherLabel } from "./i18n";
 import { BootLoader } from "./ui/BootLoader";
-import { noopSubscribe, readCameraModeFromUrl, readOpeningBird, readOpeningTitleArt, readPortraitPhone, readReducedMotion, readSkyPresetFromUrl, readTouchPreference, readWelcomeLiveIsDay, subscribeToPointerKind, subscribeToPortraitPhone, subscribeToReducedMotion } from "./ui/browser-preferences";
+import { MUTED_KEY, saveSoundSetting, noopSubscribe, readCameraModeFromUrl, readOpeningBird, readOpeningTitleArt, readPortraitPhone, readReducedMotion, readSkyPresetFromUrl, readTouchPreference, readWelcomeLiveIsDay, subscribeToPointerKind, subscribeToPortraitPhone, subscribeToReducedMotion } from "./ui/browser-preferences";
 import { FlightTouchControls } from "./ui/FlightTouchControls";
 import { HudIcon, weatherIconName } from "./ui/HudIcon";
 import { SKY_NOTE_KEYS, SKY_PRESET_KEYS } from "./ui/label-keys";
@@ -52,6 +55,8 @@ export function BirdFlight() {
   const flyingRef = useRef(false);
   const pausedRef = useRef(false);
   const restingRef = useRef(false);
+  const [journey, setJourney] = useState<Journey>("city");
+  const journeyRef = useRef<Journey>("city");
   const driftRef = useRef(false);
   const driftPickWaypointRef = useRef(true);
   const hudHiddenRef = useRef(false);
@@ -110,6 +115,7 @@ export function BirdFlight() {
   const welcomeLiveIsDay = useSyncExternalStore(noopSubscribe, readWelcomeLiveIsDay, () => true);
   const hydrated = useSyncExternalStore(noopSubscribe, () => true, () => false);
   const [mapStatus, setMapStatus] = useState<MapStatus>("loading");
+  const [sceneReady, setSceneReady] = useState(false);
   const [birdModelReady, setBirdModelReady] = useState(false);
   const [mapDownloadProgress, setMapDownloadProgress] = useState(0);
   const [mapBuildStage, setMapBuildStage] = useState<"downloading" | "osm" | "tiles" | "done">("downloading");
@@ -119,14 +125,19 @@ export function BirdFlight() {
   const [weatherStatus, setWeatherStatus] = useState<WeatherStatus>("loading");
   const [weather, setWeather] = useState<WeatherSnapshot>(DEFAULT_WEATHER);
   // A shared link can pin the sky; once the player picks an hour their choice wins.
+  const search = useSyncExternalStore(noopSubscribe, () => window.location.search, () => "");
+  const [chosenConditions, setChosenConditions] = useState<Conditions | null>(null);
+  const conditions = chosenConditions ?? readConditions(search);
+  const setLens = useCallback((lens: Lens | null) => flightActionsRef.current?.setLens(lens), []);
   const urlSkyPresetId = useSyncExternalStore(noopSubscribe, readSkyPresetFromUrl, () => "live");
   const [chosenSkyPresetId, setChosenSkyPresetId] = useState<string | null>(null);
   const skyPresetId = chosenSkyPresetId ?? urlSkyPresetId;
   // With an hour pinned, the sun/moon glyph has to follow the rendered sky rather
   // than the live observation, or the HUD contradicts the window.
-  const skyPresetHour = SKY_PRESETS.find((preset) => preset.id === skyPresetId)?.hour ?? null;
+  const selectedSky = resolveSky(skyPresetId);
+  const skyPresetHour = selectedSky.hour;
   const liveIsDay = weatherStatus === "live" ? weather.isDay : welcomeLiveIsDay;
-  const skyIsDay = skyPresetHour === null ? liveIsDay : skyPresetHour > 5.4 && skyPresetHour < 18.7;
+  const skyIsDay = skyPresetHour === null ? liveIsDay : solarPosition(new Date(dhakaInstantAtHour(skyPresetHour))).elevation > -0.014;
 
   // Hand the language to everything outside React's render: the frame loop,
   // the canvas labels in the scene, and the document itself.
@@ -203,7 +214,7 @@ export function BirdFlight() {
     };
   }, [closeMenuAndFocusTile, hudOpen, menuOpen]);
 
-  const { soundVolume, changeSoundVolume } = useSoundVolume(audioRef);
+  const { soundVolume, changeSoundVolume, windVolume, changeWindVolume } = useSoundVolume(audioRef);
   useRadioPauseSync({ radioRef, flying, paused });
 
   const toggleDrift = useCallback(() => {
@@ -223,11 +234,11 @@ export function BirdFlight() {
   useFlightScene({
     mountRef, speedRef, altitudeRef, verticalSpeedRef, compassRef, flightModeRef, flightEffectRef,
     mapBirdRef, perchPromptRef, perchLabelRef, perchRangeRef, landmarkRangeRef, sheetHoldRef, flyingRef,
-    pausedRef, restingRef, driftRef, driftPickWaypointRef, hudHiddenRef, cameraModeRef, audioRef,
+    pausedRef, restingRef, journeyRef, driftRef, driftPickWaypointRef, hudHiddenRef, cameraModeRef, audioRef,
     focusLandmarkRef, flightActionsRef, setSkyHourRef, dismissOverlayRef, localeRef, relabelRef, birdRef,
     requestedBirdIdRef, mountedBirdIdRef, birdReadyWaitersRef, loadBirdRef, requestShadowUpdateRef,
     wakeRenderLoopRef, titleLeavingRef, titleLeavingTimerRef, setPaused, setResting, setDriftOn,
-    setChosenCameraMode, setInspecting, setAreaLabel, setNearestLandmark, setMapStatus, setBirdModelReady,
+    setChosenCameraMode, setInspecting, setAreaLabel, setNearestLandmark, setMapStatus, setSceneReady, setBirdModelReady,
     setMapDownloadProgress, setMapBuildStage, setWeatherStatus, setWeather,
   });
 
@@ -247,9 +258,11 @@ export function BirdFlight() {
     setSkyHourRef.current(preset.hour);
   }, []);
 
-  const { shareState, sharedLink, shareView } = useShareView({ flightActionsRef, cameraMode, skyPresetId });
+  const { shareState, sharedLink, shareView, savePhoto, photoState } = useShareView({ flightActionsRef, cameraMode, skyPresetId, conditions });
 
   const beginFlight = useCallback(async () => {
+    // Unlock Web Audio inside the gesture, before waiting on the bird model.
+    const startingAudio = audioRef.current?.start();
     const wantedBird = birdRef.current;
     if (mountedBirdIdRef.current !== wantedBird) {
       if (requestedBirdIdRef.current !== wantedBird) {
@@ -290,7 +303,7 @@ export function BirdFlight() {
       titleLeavingRef.current = false;
       setTitleLeaving(false);
     }, 1_400);
-    setSoundOn(await audioRef.current?.start() ?? false);
+    setSoundOn(await startingAudio ?? false);
   }, []);
 
   const chooseLaunchSite = useCallback((site: (typeof LAUNCH_SITES)[number]) => {
@@ -300,6 +313,17 @@ export function BirdFlight() {
 
   const bootVisible = !bootDismissed && !flying;
   const bootBlocking = bootVisible && !bootLeaving;
+
+  useEffect(() => {
+    if (flying || bootBlocking || titleBeat !== "menu") return;
+    const prepare = () => audioRef.current?.prepare();
+    if (typeof window.requestIdleCallback === "function") {
+      const idle = window.requestIdleCallback(prepare);
+      return () => window.cancelIdleCallback(idle);
+    }
+    const timer = window.setTimeout(prepare, 350);
+    return () => window.clearTimeout(timer);
+  }, [bootBlocking, flying, titleBeat]);
 
   useTakeOffMenuKeys({
     takeOffTileRef: menuFocus.takeOffTileRef, menuListRefs: menuFocus.menuListRefs,
@@ -321,6 +345,7 @@ export function BirdFlight() {
   const toggleSound = async () => {
     const enabled = await audioRef.current?.toggle() ?? false;
     if (pausedRef.current && enabled) audioRef.current?.pause();
+    saveSoundSetting(MUTED_KEY, enabled ? 0 : 1);
     setSoundOn(enabled);
   };
 
@@ -356,27 +381,34 @@ export function BirdFlight() {
       if (menuOpen && !target.closest(".menu-w")) setMenuOpen("");
       return;
     }
-    if (hudOpen && !target.closest(".hud-w, .touch-controls, .perch-prompt, .inspect-exit")) setHudOpen("");
+    if (paused || !event.isPrimary || event.button !== 0 || target.closest(".hud, .title-screen")) return;
+    if (hudOpen) {
+      setHudOpen("");
+      return;
+    }
+    // A tap that wakes a faded toolbar must not immediately hide it again.
+    if (hudIdle && !hudHiddenRef.current) return;
+    hudHiddenRef.current = !hudHiddenRef.current;
+    setHudHidden(hudHiddenRef.current);
   };
 
   const selectedBird = birdById(birdId);
   const otherLocale: Locale = locale === "bn" ? "en" : "bn";
   const selectedSite = LAUNCH_SITES.find((site) => site.id === launchSiteId) ?? null;
-  const selectedSky = SKY_PRESETS.find((preset) => preset.id === skyPresetId) ?? SKY_PRESETS[0];
-  const skyName = (id: string) => t[SKY_PRESET_KEYS[id]] ?? id;
-  const skyNote = (id: string) => t[SKY_NOTE_KEYS[id]] ?? "";
+  const skyName = (id: string) => t[SKY_PRESET_KEYS[id]] ?? localDigits(locale, id);
+  const skyNote = (id: string) => t[SKY_NOTE_KEYS[id]] ?? t.dhakaTime;
   const areaName = areaLabel ? placeName(locale, areaLabel) : t.launchAnywhere;
   const weatherIconKey = weatherIconName(weather.mode, skyIsDay);
   // Night and dusk skies get the dusk painting; every other hour opens at dawn.
   // Live mode uses the latched Dhaka solar check so `/api/weather` arriving or
   // refreshing never yanks the welcome painting from dawn to dusk mid-visit.
-  const titleArt: "dawn" | "dusk" = skyPresetId === "dusk" || skyPresetId === "night" || (skyPresetId === "live" && !welcomeLiveIsDay) ? "dusk" : "dawn";
+  const titleArt = duskPainting(skyPresetId, welcomeLiveIsDay) ? "dusk" : "dawn";
   const stageReady = useTitleStageDecode({
     openingBird, openingArt, portraitPhone, prefersReducedMotion, hydrated,
   });
   const { bootProgress, bootPhaseLabel } = useBootSequence({
     t, prefersReducedMotion, hydrated, mapStatus, birdModelReady, mapDownloadProgress, mapBuildStage,
-    bootLeaving, setBootLeaving, bootDismissed, setBootDismissed, stageReady,
+    bootLeaving, setBootLeaving, bootDismissed, setBootDismissed, stageReady: stageReady && sceneReady,
   });
   const titleSky = useTitleSky({
     flyingRef, birdId, openingBird, openingArt, titleLeavingRef, flying, titleLeaving, portraitPhone,
@@ -435,6 +467,7 @@ export function BirdFlight() {
     hudOpen ? "has-open" : "",
     hudHidden ? "hud-hidden" : "",
     hudIdle && !hudOpen ? "hud-idle" : "",
+    driftOn ? "is-drifting" : "",
     sheetOpen ? "sheet-open" : "",
   ].filter(Boolean).join(" ");
 
@@ -458,13 +491,13 @@ export function BirdFlight() {
           <TitleSky {...titleSky} titleArt={titleArt} hydrated={hydrated} stageReady={stageReady} prefersReducedMotion={prefersReducedMotion} />
           <div className="title-shade" aria-hidden="true" />
           <div className="title-top">
-            <span className="title-mark"><HudIcon name="brand" className="brand-icon" />{t.titleNameA} {t.titleNameB}</span>
-            <span className={`title-live ${mapStatus}`} role="status">
-              <i data-weather={weatherStatus} />
-              {mapStatus === "loading"
-                ? t.loadLoading
-                : `${skyPresetId === "live" ? t.liveSky : skyName(skyPresetId)} · ${weatherLabel(locale, weather.label)} · ${temperature}`}
-            </span>
+            <span className="title-mark"><HudIcon name="brand" className="brand-icon" /><span>{t.titleNameA} {t.titleNameB}</span></span>
+            {!bootVisible && mapStatus !== "loading" && weatherStatus !== "loading" && (
+              <span className={`title-live ${mapStatus}`} role="status">
+                <i />
+                {`${skyPresetId === "live" ? t.liveSky : skyName(skyPresetId)} · ${weatherLabel(locale, weather.label)} · ${temperature}`}
+              </span>
+            )}
             <button type="button" className="hud-chip" lang={otherLocale} onClick={() => chooseLocale(otherLocale)}>
               <HudIcon name="lang" />{otherLocale === "bn" ? "বাংলা" : "English"}
             </button>
@@ -495,7 +528,7 @@ export function BirdFlight() {
             {...menuFocus}
             locale={locale} t={t} birdId={birdId} titleBeat={titleBeat} menuOpen={menuOpen}
             setMenuOpen={setMenuOpen} touchDevice={touchDevice} launchSiteId={launchSiteId}
-            skyPresetId={skyPresetId} chooseSkyPreset={chooseSkyPreset} beginFlight={beginFlight}
+            skyPresetId={skyPresetId} chooseSkyPreset={chooseSkyPreset} beginFlight={beginFlight} watchDhaka={() => { toggleDrift(); void beginFlight(); }}
             chooseLaunchSite={chooseLaunchSite} bootBlocking={bootBlocking} selectedBird={selectedBird}
             otherLocale={otherLocale} selectedSite={selectedSite} selectedSky={selectedSky}
             skyName={skyName} skyNote={skyNote} weatherIconKey={weatherIconKey}
@@ -505,12 +538,16 @@ export function BirdFlight() {
       )}
 
       {flying && (
-        <div className="hud" aria-hidden={paused}>
+        <div className="hud" aria-hidden={paused || hudHidden} inert={paused || hudHidden}>
           {/* Top left: where you are, the weather, the sky and the radio. */}
           <PlacePanel
-            locale={locale} t={t} hudOpen={hudOpen} weather={weather} skyPresetId={skyPresetId}
+            conditions={conditions} setLens={setLens} chooseConditions={next => {
+              setChosenConditions(next);
+              flightActionsRef.current?.setConditions(next);
+            }}
+            locale={locale} t={t} hudOpen={hudOpen} paused={paused || sheetOpen} weather={weather} skyPresetId={skyPresetId}
             shareState={shareState} sharedLink={sharedLink} chooseSkyPreset={chooseSkyPreset}
-            shareView={shareView} toggleHud={toggleHud} skyName={skyName} areaName={areaName}
+            shareView={shareView} savePhoto={savePhoto} photoState={photoState} toggleHud={toggleHud} skyName={skyName} areaName={areaName}
             weatherIconKey={weatherIconKey} temperature={temperature} radioActive={radioActive}
             panelHead={panelHead}
             radioControls={(
@@ -527,14 +564,22 @@ export function BirdFlight() {
           {/* Top right: scenic drift, sky radio, pause, and everything else. */}
           <SettingsPanel
             flightActionsRef={flightActionsRef} locale={locale} t={t} driftOn={driftOn}
+            journey={journey} chooseJourney={(next) => {
+              journeyRef.current = next;
+              setJourney(next);
+              driftPickWaypointRef.current = true;
+              if (!driftRef.current) toggleDrift();
+              else flightActionsRef.current?.releaseInspection();
+            }}
             cameraMode={cameraMode} hudOpen={hudOpen} setHudOpen={setHudOpen} soundOn={soundOn}
+            windVolume={windVolume} changeWindVolume={changeWindVolume}
             touchDevice={touchDevice} soundVolume={soundVolume} selectedStationText={selectedStationText}
             toggleRadio={toggleRadio} changeSoundVolume={changeSoundVolume} toggleDrift={toggleDrift}
             toggleSound={toggleSound} togglePause={togglePause} backToStart={backToStart}
             toggleHud={toggleHud} radioActive={radioActive} panelHead={panelHead} sheetNote={sheetNote}
           />
 
-          {/* Bottom left: speed and height, opening into the full readout. */}
+          {/* Flight data stays beside the place name. */}
           <ReadoutPanel
             speedRef={speedRef} altitudeRef={altitudeRef} verticalSpeedRef={verticalSpeedRef}
             compassRef={compassRef} flightModeRef={flightModeRef} locale={locale} t={t} hudOpen={hudOpen}
@@ -542,13 +587,12 @@ export function BirdFlight() {
             selectedBird={selectedBird}
           />
 
-          {/* Bottom right: a map dial that opens into the full map. The map is
-              drawn once; the dial and the panel are two sizes of the same thing. */}
+          {/* Keep the map mounted so the position marker stays current. */}
           <MiniMap
             mapBirdRef={mapBirdRef} landmarkRangeRef={landmarkRangeRef} focusLandmarkRef={focusLandmarkRef}
             locale={locale} t={t} setInspecting={setInspecting} hudOpen={hudOpen}
             nearestLandmark={nearestLandmark} touchDevice={touchDevice} mapStatus={mapStatus}
-            skyIsDay={skyIsDay} toggleHud={toggleHud} panelHead={panelHead} sheetNote={sheetNote}
+            skyIsDay={skyIsDay} panelHead={panelHead} sheetNote={sheetNote}
           />
 
           <div ref={perchPromptRef} className="perch-prompt" data-visible="false" data-state="approach" role="status">

@@ -1,3 +1,4 @@
+import { journeyIds, type Journey } from "../flight/journeys";
 import { type Dispatch, type ReactNode, type RefObject, type SetStateAction } from "react";
 import { CAMERA_MODES, type CameraMode } from "../flight/camera-mode";
 import type { FlightActions } from "../flight/types";
@@ -9,6 +10,8 @@ type SettingsPanelProps = {
   flightActionsRef: RefObject<FlightActions | null>;
   locale: Locale;
   t: Strings;
+  journey: Journey;
+  chooseJourney: (id: Journey) => void;
   driftOn: boolean;
   cameraMode: CameraMode;
   hudOpen: HudOpen;
@@ -16,6 +19,8 @@ type SettingsPanelProps = {
   soundOn: boolean;
   touchDevice: boolean;
   soundVolume: number;
+  windVolume: number;
+  changeWindVolume: (next: number) => void;
   selectedStationText: { name: string; tagline: string; };
   toggleRadio: () => void;
   changeSoundVolume: (next: number) => void;
@@ -30,35 +35,42 @@ type SettingsPanelProps = {
 };
 
 export function SettingsPanel({
-  flightActionsRef, locale, t, driftOn, cameraMode, hudOpen, setHudOpen, soundOn, touchDevice, soundVolume,
-  selectedStationText, toggleRadio, changeSoundVolume, toggleDrift, toggleSound, togglePause, backToStart,
+  flightActionsRef, locale, t, driftOn, journey, chooseJourney, cameraMode, hudOpen, setHudOpen, soundOn, touchDevice, soundVolume,
+  windVolume, changeWindVolume, selectedStationText, toggleRadio, changeSoundVolume, toggleDrift, toggleSound, togglePause, backToStart,
   toggleHud, radioActive, panelHead, sheetNote,
 }: SettingsPanelProps) {
   return (
     <div className={`hud-w hud-more${hudOpen === "more" ? " open" : ""}`}>
-      <button
-        type="button"
-        className={`hud-chip hud-drift-chip${touchDevice ? " icon" : ""}${driftOn ? " active" : ""}`}
-        onClick={toggleDrift}
-        aria-pressed={driftOn}
-        aria-label={t.driftLabel}
-        title={t.driftNote}
-      >
-        <HudIcon name="drift" />
-        {!touchDevice && <span className="hud-drift-text">{t.driftLabel}</span>}
-      </button>
-      <button
-        type="button"
-        className={`hud-chip icon hud-radio-quick${radioActive ? " active" : ""}`}
-        onClick={toggleRadio}
-        aria-pressed={radioActive}
-        aria-label={t.radioTitle}
-        title={selectedStationText.name}
-      >
-        {radioActive ? <span className="eq" aria-hidden="true"><i /><i /><i /></span> : <HudIcon name="radio" />}
-      </button>
-      <button type="button" className="hud-chip icon" onClick={togglePause} aria-label={t.flightPause}><HudIcon name="pause" /></button>
-      <button type="button" className="hud-chip icon" onClick={() => toggleHud("more")} aria-expanded={hudOpen === "more"} aria-controls="hud-more" aria-label={t.moreOpen}><HudIcon name="more" /></button>
+      <div className="flight-tools">
+        <button
+          type="button"
+          className={`hud-chip icon hud-drift-chip${driftOn ? " active" : ""}`}
+          onClick={toggleDrift}
+          aria-pressed={driftOn}
+          aria-label={t.driftLabel}
+          title={t.driftLabel}
+        >
+          <HudIcon name="drift" />
+        </button>
+        <button
+          type="button"
+          className={`hud-chip icon hud-radio-quick${radioActive ? " active" : ""}`}
+          onClick={toggleRadio}
+          aria-pressed={radioActive}
+          aria-label={t.radioTitle}
+          title={selectedStationText.name}
+        >
+          {radioActive ? <span className="eq" aria-hidden="true"><i /><i /><i /></span> : <HudIcon name="radio" />}
+        </button>
+        <button type="button" className="hud-chip icon" onClick={() => toggleHud("map")} aria-expanded={hudOpen === "map"} aria-controls="flight-map" aria-label={t.mapOpen} title={t.mapOpen}>
+          <HudIcon name="map" />
+        </button>
+        <button type="button" className="hud-chip icon quick-sound" onClick={toggleSound} aria-pressed={soundOn} aria-label={soundOn ? t.soundMute : t.soundEnable} title={soundOn ? t.soundMute : t.soundEnable}>
+          <HudIcon name={soundOn ? "sound" : "mute"} />
+        </button>
+        <button type="button" className="hud-chip icon" onClick={togglePause} aria-label={t.flightPause} title={t.flightPause}><HudIcon name="pause" /></button>
+        <button type="button" className="hud-chip icon" onClick={() => toggleHud("more")} aria-expanded={hudOpen === "more"} aria-controls="hud-more" aria-label={t.moreOpen} title={t.moreOpen}><HudIcon name="more" /></button>
+      </div>
       <div className="hud-panel" id="hud-more" role="dialog" aria-label={t.moreTitle}>
         {touchDevice && <div className="sheet-grab" aria-hidden="true" />}
         {panelHead(t.moreTitle)}
@@ -67,6 +79,14 @@ export function SettingsPanel({
           <span>{t.driftLabel}</span>
           <span className={`hud-toggle${driftOn ? " on" : ""}`} aria-hidden="true" />
         </button>
+        <div className="hud-seg three journey-seg" role="group" aria-label={t.driftLabel}>
+          {journeyIds.map(id => (
+            <button key={id} type="button" aria-pressed={driftOn && journey === id}
+              className={driftOn && journey === id ? "selected" : ""} onClick={() => chooseJourney(id)}>
+              {t[id]}
+            </button>
+          ))}
+        </div>
         <p className="hud-note">{t.driftNote}</p>
         <div className="hud-rule" />
         <div className="hud-label">{t.language}</div>
@@ -104,13 +124,20 @@ export function SettingsPanel({
             type="range"
             min="0"
             max="1.5"
-            step="0.05"
+            step="0.01"
             value={soundVolume}
             onChange={(event) => changeSoundVolume(Number(event.target.value))}
             aria-label={t.soundVolume}
             aria-valuetext={`${Math.round(soundVolume * 100)}%`}
           />
           <span className="num">{localDigits(locale, Math.round(soundVolume * 100))}%</span>
+        </label>
+        <label className="hud-range">
+          <span>{t.windVolume}</span>
+          <input type="range" min="0" max="1" step="0.01" value={windVolume}
+            onChange={(event) => changeWindVolume(event.target.valueAsNumber)}
+            aria-label={t.windVolume} aria-valuetext={`${Math.round(windVolume * 100)}%`} />
+          <span className="num">{localDigits(locale, Math.round(windVolume * 100))}%</span>
         </label>
         <div className="hud-rule" />
         {!touchDevice && (

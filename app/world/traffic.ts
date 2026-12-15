@@ -7,6 +7,7 @@ import type { MapPoint, OsmMapData } from "./types";
 export type TrafficSimulation = {
   update: (dt: number, frameMs: number) => void;
   /** Where the viewer is, so a share of the vehicles can keep to roads nearby. */
+  prepareView: (frustum: THREE.Frustum) => void;
   follow: (anchor: THREE.Vector3) => void;
   dispose: () => void;
   readonly vehicleCount: number;
@@ -322,7 +323,11 @@ export function createTrafficSimulation(
     bodies.setColorAt(index, new THREE.Color(palette[(index * 3 + 1) % palette.length]));
   }
   vehicles.unshift(...deckVehicles);
-  if (bodies.instanceColor) bodies.instanceColor.needsUpdate = true;
+  const colors = bodies.instanceColor!;
+  colors.setUsage(THREE.DynamicDrawUsage);
+  const originalColors = colors.array.slice();
+  const bounds = new THREE.Sphere(new THREE.Vector3(), 0);
+  const uploads = [bodies.instanceMatrix, cabins.instanceMatrix, colors];
 
   let simulationTime = 0;
   let accumulator = 0;
@@ -425,27 +430,37 @@ export function createTrafficSimulation(
     }
   };
 
-  const renderVehicles = (alpha: number) => {
+  // Keep simulating all routes, but only interpolate heading and upload poses
+  // for vehicles intersecting the current view, including the whole cabin.
+  const renderVehicles = (alpha: number, frustum: THREE.Frustum) => {
     visibleVehicles = Math.min(instanceTotal, Math.max(visibleVehicles, elevatedTotal + Math.floor(12 + simulationTime * 120)));
-    bodies.count = visibleVehicles;
-    cabins.count = visibleVehicles;
+    let count = 0;
     for (let index = 0; index < visibleVehicles; index++) {
       const vehicle = vehicles[index];
       renderPosition.lerpVectors(vehicle.previousPosition, vehicle.position, alpha);
-      const headingDelta = Math.atan2(
-        Math.sin(vehicle.heading - vehicle.previousHeading),
-        Math.cos(vehicle.heading - vehicle.previousHeading),
-      );
-      quaternion.setFromAxisAngle(up, -(vehicle.previousHeading + headingDelta * alpha));
+      bounds.center.copy(renderPosition);
+      bounds.radius = 4 * vehicle.sizeScale;
+      if (!frustum.intersectsSphere(bounds)) continue;
+      let delta = vehicle.heading - vehicle.previousHeading;
+      if (delta > Math.PI) delta -= 2 * Math.PI;
+      if (delta < -Math.PI) delta += 2 * Math.PI;
+      quaternion.setFromAxisAngle(up, -(vehicle.previousHeading + delta * alpha));
       scale.setScalar(vehicle.sizeScale);
       matrix.compose(renderPosition, quaternion, scale);
-      bodies.setMatrixAt(index, matrix);
-      renderPosition.y += 1.12 * vehicle.sizeScale;
-      matrix.compose(renderPosition, quaternion, scale);
-      cabins.setMatrixAt(index, matrix);
+      bodies.setMatrixAt(count, matrix);
+      matrix.elements[13] += 1.12 * vehicle.sizeScale;
+      cabins.setMatrixAt(count, matrix);
+      const k = index * 3;
+      colors.setXYZ(count, originalColors[k], originalColors[k + 1], originalColors[k + 2]);
+      count++;
     }
-    bodies.instanceMatrix.needsUpdate = true;
-    cabins.instanceMatrix.needsUpdate = true;
+    bodies.count = cabins.count = count;
+    if (!count) return;
+    for (const attribute of uploads) {
+      attribute.clearUpdateRanges();
+      attribute.addUpdateRange(0, count * attribute.itemSize);
+      attribute.needsUpdate = true;
+    }
   };
 
   // A city-wide spread leaves only a handful of vehicles in view, so every
@@ -510,7 +525,7 @@ export function createTrafficSimulation(
     vehicle.previousPosition.copy(vehicle.position);
     vehicle.previousHeading = vehicle.heading;
   }
-  renderVehicles(1);
+  let interpolation = 1;
   return {
     follow(anchor) {
       anchorX = anchor.x;
@@ -529,10 +544,15 @@ export function createTrafficSimulation(
         accumulator -= step;
         steps++;
       }
-      renderVehicles(clamp(accumulator / step, 0, 1));
+      interpolation = clamp(accumulator / step, 0, 1);
+    },
+    prepareView(frustum) {
+      renderVehicles(interpolation, frustum);
     },
     dispose() {
       parent.remove(trafficRoot);
+      bodies.dispose();
+      cabins.dispose();
       bodyGeometry.dispose();
       cabinGeometry.dispose();
       bodyMaterial.dispose();

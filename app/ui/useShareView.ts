@@ -1,12 +1,14 @@
+import type { Conditions } from "../atmosphere/seasons";
 import { type RefObject, useCallback, useEffect, useState } from "react";
 import { type CameraMode, cameraModeQueryValue } from "../flight/camera-mode";
 import type { FlightActions } from "../flight/types";
 
 export function useShareView({
-  flightActionsRef, cameraMode, skyPresetId,
+  flightActionsRef, cameraMode, skyPresetId, conditions,
 }: {
   flightActionsRef: RefObject<FlightActions | null>;
   cameraMode: CameraMode;
+  conditions: Conditions;
   skyPresetId: string;
 }) {
   const [shareState, setShareState] = useState<"idle" | "copied" | "failed">("idle");
@@ -24,6 +26,8 @@ export function useShareView({
     url.searchParams.set("alt", Math.round(view.alt).toString());
     url.searchParams.set("yaw", view.yaw.toFixed(3));
     if (skyPresetId !== "live") url.searchParams.set("sky", skyPresetId);
+    if (conditions.season !== "auto") url.searchParams.set("season", conditions.season);
+    if (conditions.weather !== "auto") url.searchParams.set("weather", conditions.weather);
     const camParam = cameraModeQueryValue(cameraMode);
     if (camParam) url.searchParams.set("cam", camParam);
     const link = url.toString();
@@ -35,7 +39,7 @@ export function useShareView({
       setShareState("failed");
       setSharedLink(link);
     }
-  }, [cameraMode, flightActionsRef, skyPresetId]);
+  }, [cameraMode, flightActionsRef, skyPresetId, conditions]);
 
   useEffect(() => {
     if (shareState !== "copied") return;
@@ -43,5 +47,22 @@ export function useShareView({
     return () => window.clearTimeout(timer);
   }, [shareState]);
 
-  return { shareState, sharedLink, shareView };
+  const [photoState, setPhotoState] = useState<"idle" | "saving" | "failed">("idle");
+  const savePhoto = async (caption?: string) => {
+    setPhotoState("saving");
+    const blob = await flightActionsRef.current?.capturePhoto(caption);
+    if (!blob) {
+      setPhotoState("failed");
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.download = (caption ? "Dhaka-postcard-" : "Dhaka-") + Date.now() + ".png";
+    link.href = url;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    setPhotoState("idle");
+  };
+
+  return { shareState, sharedLink, shareView, savePhoto, photoState };
 }
