@@ -9,7 +9,7 @@ import { coordinatesToWorld, FLIGHT_EXTENT } from "./geo";
 import { DHAKA_PARKS, inDhakaPark } from "./green-space";
 import { mergeIntoMeshBatches } from "./mesh-batches";
 import { applyNightWindows } from "./night-windows";
-import { addRoadNetworkMeshes, waterLineWidth } from "./roads";
+import { addRoadNetworkMeshes, clipWaterwayOutsideAreas, waterLineWidth } from "./roads";
 import { createTrafficSimulation, type TrafficSimulation } from "./traffic";
 import { createMetroCorridor } from "./transit-corridors";
 import type { MapPoint, OsmMapData } from "./types";
@@ -82,6 +82,24 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
   const roofs: Array<Pick<BuildingCollider, "x" | "z" | "top">> = [];
   const yieldIfNeeded = createMainThreadYielder();
 
+  const clearanceCellSize = 180;
+  const clearanceKey = (cellX: number, cellZ: number) => `${cellX}:${cellZ}`;
+  const waterAreaClearanceGrid = new Map<string, MapPoint[][]>();
+  const addToClearanceGrid = <T,>(grid: Map<string, T[]>, item: T, minX: number, maxX: number, minZ: number, maxZ: number) => {
+    for (let cellX = Math.floor(minX / clearanceCellSize); cellX <= Math.floor(maxX / clearanceCellSize); cellX++) {
+      for (let cellZ = Math.floor(minZ / clearanceCellSize); cellZ <= Math.floor(maxZ / clearanceCellSize); cellZ++) {
+        const key = clearanceKey(cellX, cellZ);
+        const entries = grid.get(key);
+        if (entries) entries.push(item);
+        else grid.set(key, [item]);
+      }
+    }
+  };
+  const inWaterAreaOsm = (x: number, z: number) => {
+    const key = clearanceKey(Math.floor(x / clearanceCellSize), Math.floor(z / clearanceCellSize));
+    return (waterAreaClearanceGrid.get(key) ?? []).some((points) => pointInPolygon(x, z, points));
+  };
+
   const waterAreas: THREE.BufferGeometry[] = [];
   const waterLines: THREE.BufferGeometry[] = [];
   // Dhaka's water is not one clean teal. City lakes are dull algae green, the
@@ -95,46 +113,65 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
   const waterTint = new THREE.Color();
   const cityCoreSouthWest = coordinatesToWorld(23.7150, 90.3500);
   const cityCoreNorthEast = coordinatesToWorld(23.8800, 90.4560);
+  const applyWaterVertexColor = (geometry: THREE.BufferGeometry, tint: THREE.Color) => {
+    const vertexCount = geometry.getAttribute("position").count;
+    const tints = new Float32Array(vertexCount * 3);
+    for (let index = 0; index < vertexCount; index++) tint.toArray(tints, index * 3);
+    geometry.setAttribute("color", new THREE.BufferAttribute(tints, 3));
+  };
   for (const feature of data.water) {
+    if (!feature.area || feature.points.length < 3) continue;
     if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
     const waterJitter = (Math.abs(feature.id) % 7) * 0.008;
-    if (feature.area && feature.points.length >= 3) {
-      const geometry = new THREE.ShapeGeometry(polygonShape(feature.points));
-      geometry.rotateX(-Math.PI / 2);
-      geometry.translate(0, 0.48 + waterJitter, 0);
-      const area = polygonArea2D(feature.points);
-      let centerX = 0;
-      let centerZ = 0;
-      for (const [x, z] of feature.points) {
-        centerX += x;
-        centerZ += z;
-      }
-      centerX /= feature.points.length;
-      centerZ /= feature.points.length;
-      const inCityCore = centerX > cityCoreSouthWest.x && centerX < cityCoreNorthEast.x
-        && centerZ > cityCoreNorthEast.y && centerZ < cityCoreSouthWest.y;
-      if (area >= 60_000 && !inCityCore) waterTint.copy(riverTint);
-      else waterTint.copy(pondTint).lerp(lakeTint, smoothRange(area, 2_500, 30_000));
-      waterTint.offsetHSL(0, 0, ((Math.abs(feature.id) % 5) - 2) * 0.012);
-      const vertexCount = geometry.getAttribute("position").count;
-      const tints = new Float32Array(vertexCount * 3);
-      for (let index = 0; index < vertexCount; index++) waterTint.toArray(tints, index * 3);
-      geometry.setAttribute("color", new THREE.BufferAttribute(tints, 3));
-      waterAreas.push(geometry);
-      continue;
+    const geometry = new THREE.ShapeGeometry(polygonShape(feature.points));
+    geometry.rotateX(-Math.PI / 2);
+    geometry.translate(0, 0.48 + waterJitter, 0);
+    const area = polygonArea2D(feature.points);
+    let centerX = 0;
+    let centerZ = 0;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const [x, z] of feature.points) {
+      centerX += x;
+      centerZ += z;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
     }
+    addToClearanceGrid(waterAreaClearanceGrid, feature.points, minX, maxX, minZ, maxZ);
+    centerX /= feature.points.length;
+    centerZ /= feature.points.length;
+    const inCityCore = centerX > cityCoreSouthWest.x && centerX < cityCoreNorthEast.x
+      && centerZ > cityCoreNorthEast.y && centerZ < cityCoreSouthWest.y;
+    if (area >= 60_000 && !inCityCore) waterTint.copy(riverTint);
+    else waterTint.copy(pondTint).lerp(lakeTint, smoothRange(area, 2_500, 30_000));
+    waterTint.offsetHSL(0, 0, ((Math.abs(feature.id) % 5) - 2) * 0.012);
+    applyWaterVertexColor(geometry, waterTint);
+    waterAreas.push(geometry);
+  }
+  for (const feature of data.water) {
+    if (feature.area) continue;
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
     const ribbonWidth = waterLineWidth(feature.points);
     if (ribbonWidth === 0) continue;
-    for (let index = 1; index < feature.points.length; index++) {
-      const [x1, z1] = feature.points[index - 1];
-      const [x2, z2] = feature.points[index];
+    const waterJitter = (Math.abs(feature.id) % 7) * 0.008;
+    waterTint.copy(ribbonWidth >= 8 ? riverTint : lakeTint);
+    waterTint.offsetHSL(0, 0, ((Math.abs(feature.id) % 5) - 2) * 0.012);
+    const landRuns = clipWaterwayOutsideAreas(feature.points, ribbonWidth, inWaterAreaOsm);
+    for (let index = 0; index < landRuns.length; index++) {
+      const [x1, z1, x2, z2] = landRuns[index];
       const length = Math.hypot(x2 - x1, z2 - z1);
       if (length < 1) continue;
-      // Top face only, staggered slightly per segment to avoid corner overlap z-fighting.
+      // Sit below waterAreas (0.48+) and above park paths (0.28) so shoreline
+      // tucks stay cleanly beneath river/lake polygons without z-fighting.
       const geometry = new THREE.PlaneGeometry(length, ribbonWidth);
       geometry.rotateX(-Math.PI / 2);
       geometry.rotateY(-Math.atan2(z2 - z1, x2 - x1));
-      geometry.translate((x1 + x2) / 2, 0.64 + waterJitter + (index & 1) * 0.004, (z1 + z2) / 2);
+      geometry.translate((x1 + x2) / 2, 0.4 + waterJitter * 0.5 + (index & 1) * 0.004, (z1 + z2) / 2);
+      applyWaterVertexColor(geometry, waterTint);
       waterLines.push(geometry);
     }
   }
@@ -149,18 +186,8 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     polygonOffsetFactor: 0,
     polygonOffsetUnits: 0,
   }, data.water.filter(feature => feature.area).map(feature => feature.points));
-  const waterLineMaterial = new THREE.MeshPhysicalMaterial({
-    color: 0x566355,
-    roughness: 0.22,
-    metalness: 0.02,
-    clearcoat: 0.7,
-    clearcoatRoughness: 0.28,
-    polygonOffset: true,
-    polygonOffsetFactor: 1,
-    polygonOffsetUnits: 1,
-  });
   await mergeIntoMeshBatches(root, waterAreas, waterAreaMaterial, "OSM water areas", isCancelled);
-  await mergeIntoMeshBatches(root, waterLines, waterLineMaterial, "OSM waterways", isCancelled);
+  await mergeIntoMeshBatches(root, waterLines, waterAreaMaterial, "OSM waterways", isCancelled);
 
   await addRoadNetworkMeshes(root, data.roads, "OSM", isCancelled, scene);
 
@@ -171,22 +198,9 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
   // Roads and water are ground-level features. Reject any building footprint that would
   // sit on top of them so extruded walls never occlude the asphalt or the lake surface.
   // The clearance radii mirror the rendered road/water widths from the mesh passes above.
-  const clearanceCellSize = 180;
-  const clearanceKey = (cellX: number, cellZ: number) => `${cellX}:${cellZ}`;
   type ClearanceSegment = { x1: number; z1: number; x2: number; z2: number; radius: number };
   const roadClearanceGrid = new Map<string, ClearanceSegment[]>();
   const waterClearanceGrid = new Map<string, ClearanceSegment[]>();
-  const waterAreaClearanceGrid = new Map<string, MapPoint[][]>();
-  const addToClearanceGrid = <T,>(grid: Map<string, T[]>, item: T, minX: number, maxX: number, minZ: number, maxZ: number) => {
-    for (let cellX = Math.floor(minX / clearanceCellSize); cellX <= Math.floor(maxX / clearanceCellSize); cellX++) {
-      for (let cellZ = Math.floor(minZ / clearanceCellSize); cellZ <= Math.floor(maxZ / clearanceCellSize); cellZ++) {
-        const key = clearanceKey(cellX, cellZ);
-        const entries = grid.get(key);
-        if (entries) entries.push(item);
-        else grid.set(key, [item]);
-      }
-    }
-  };
   const majorRoadKinds = new Set(["motorway", "trunk", "primary", "secondary"]);
   const localRoadKinds = new Set(["tertiary", "residential", "unclassified", "service"]);
   for (const road of data.roads) {
@@ -202,11 +216,6 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
   for (const feature of data.water) {
-    if (feature.area && feature.points.length >= 3) {
-      const xs = feature.points.map(([x]) => x);
-      const zs = feature.points.map(([, z]) => z);
-      addToClearanceGrid(waterAreaClearanceGrid, feature.points, Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs));
-    }
     const waterIsArea = feature.area && feature.points.length >= 3;
     const waterWidth = waterIsArea ? 8 : waterLineWidth(feature.points);
     const waterRadius = waterWidth === 3 ? 3 : 6;
@@ -219,8 +228,8 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
   }
   const footprintBlockedByGround = (x: number, z: number, halfWidth: number, halfDepth: number) => {
+    if (inWaterAreaOsm(x, z)) return true;
     const key = clearanceKey(Math.floor(x / clearanceCellSize), Math.floor(z / clearanceCellSize));
-    if ((waterAreaClearanceGrid.get(key) ?? []).some((points) => pointInPolygon(x, z, points))) return true;
     const reach = Math.min(Math.max(halfWidth, halfDepth), (halfWidth + halfDepth) * 0.62);
     for (const segment of waterClearanceGrid.get(key) ?? []) {
       const clearance = reach + segment.radius;
@@ -335,10 +344,6 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
       );
     }
   }
-  const inWaterAreaOsm = (x: number, z: number) => {
-    const key = clearanceKey(Math.floor(x / clearanceCellSize), Math.floor(z / clearanceCellSize));
-    return (waterAreaClearanceGrid.get(key) ?? []).some((points) => pointInPolygon(x, z, points));
-  };
   const openWater = (x: number, z: number) => {
     if (!inWaterAreaOsm(x, z)) return false;
     const key = clearanceKey(Math.floor(x / clearanceCellSize), Math.floor(z / clearanceCellSize));

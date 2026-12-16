@@ -1312,3 +1312,75 @@ test("water hydrodynamics scale plunge depth, quadratic drag, buoyancy and splas
   dive.decayWetness(2.5);
   assert.equal(dive.wetness, 0);
 });
+
+test("linear OSM waterways are clipped outside river polygons and layered below water areas", async () => {
+  const { clipWaterwayOutsideAreas, waterLineWidth } = await import("../app/world/waterways.ts");
+  const { pointInPolygon } = await import("../app/lib/math.ts");
+
+  const inRiver = (x, z) => x >= 0 && x <= 200 && z >= -100 && z <= 100;
+  // River centreline fully inside the river polygon produces no strip.
+  assert.deepEqual(
+    clipWaterwayOutsideAreas([[20, 0], [180, 0]], 8, inRiver),
+    [],
+  );
+  // Canal fully on land stays intact.
+  assert.deepEqual(
+    clipWaterwayOutsideAreas([[-200, 0], [-50, 0]], 8, inRiver),
+    [[-200, 0, -50, 0]],
+  );
+  // Canal entering the river from the west stops cleanly right inside the bank (tucked <= 8 m).
+  const entering = clipWaterwayOutsideAreas([[-200, 0], [100, 0]], 8, inRiver);
+  assert.equal(entering.length, 1);
+  assert.equal(entering[0][0], -200);
+  assert.ok(entering[0][2] > 0 && entering[0][2] <= 12, `bank tuck ended at x=${entering[0][2]}`);
+  // Canal crossing over a river polygon splits into two land-side runs.
+  const crossing = clipWaterwayOutsideAreas([[-200, 0], [400, 0]], 8, inRiver);
+  assert.equal(crossing.length, 2);
+  assert.ok(crossing[0][2] <= 12 && crossing[1][0] >= 188);
+
+  // Bundled Dhaka map: Buriganga River centreline ways produce zero mid-river segments.
+  const dhakaMap = JSON.parse(await readFile(new URL("../public/dhaka-map.json", import.meta.url), "utf8"));
+  const buriganga = dhakaMap.water.find((feature) => feature.id === 1000534720500 && feature.area);
+  assert.ok(buriganga, "bundled map includes Buriganga river polygon");
+  const inBuriganga = (x, z) => pointInPolygon(x, z, buriganga.points);
+  const fullyInside = dhakaMap.water.find((feature) => feature.id === 643261632 && !feature.area);
+  assert.ok(fullyInside, "bundled map includes fully-submerged Buriganga centreline 643261632");
+  assert.deepEqual(
+    clipWaterwayOutsideAreas(fullyInside.points, waterLineWidth(fullyInside.points), inBuriganga),
+    [],
+  );
+  for (const id of [829191016, 722862311]) {
+    const centreline = dhakaMap.water.find((feature) => feature.id === id && !feature.area);
+    assert.ok(centreline, `bundled map includes Buriganga centreline way ${id}`);
+    const width = waterLineWidth(centreline.points);
+    assert.equal(width, 8);
+    const clipped = clipWaterwayOutsideAreas(centreline.points, width, inBuriganga);
+    for (const [x1, z1, x2, z2] of clipped) {
+      assert.ok(
+        !(inBuriganga(x1, z1) && inBuriganga(x2, z2)),
+        `clipped waterway ${id} has no segment running inside the Buriganga polygon`,
+      );
+      if (inBuriganga(x1, z1) || inBuriganga(x2, z2)) {
+        // Any bank-crossing tuck extends at most ~ribbonWidth inside the bank.
+        const [insideX, insideZ, outsideX, outsideZ] = inBuriganga(x1, z1) ? [x1, z1, x2, z2] : [x2, z2, x1, z1];
+        const segLen = Math.hypot(insideX - outsideX, insideZ - outsideZ);
+        const probeT = Math.max(0, 1 - 10 / Math.max(segLen, 1));
+        assert.equal(
+          inBuriganga(outsideX + (insideX - outsideX) * probeT, outsideZ + (insideZ - outsideZ) * probeT),
+          false,
+          `clipped waterway ${id} bank tuck stays within 10 m of the shore`,
+        );
+      }
+    }
+  }
+
+  // OSM world wiring: waterways are clipped outside water areas, layered below
+  // waterAreas (0.48+) and above parks (0.28), and share the animated water shader.
+  const osmWorldSource = await readFile(new URL("../app/world/osm-world.ts", import.meta.url), "utf8");
+  assert.match(osmWorldSource, /clipWaterwayOutsideAreas\(/);
+  assert.match(osmWorldSource, /mergeIntoMeshBatches\(root,\s*waterLines,\s*waterAreaMaterial,\s*"OSM waterways"/);
+  const areaY = Number(osmWorldSource.match(/geometry\.translate\(0,\s*([0-9.]+)\s*\+\s*waterJitter,\s*0\)/)?.[1]);
+  const lineY = Number(osmWorldSource.match(/geometry\.translate\(\(x1 \+ x2\) \/ 2,\s*([0-9.]+)\s*\+\s*waterJitter/)?.[1]);
+  assert.ok(Number.isFinite(areaY) && Number.isFinite(lineY));
+  assert.ok(lineY > 0.3 && lineY < areaY, `waterway y=${lineY} must sit between park paths (0.28) and water areas (${areaY})`);
+});
