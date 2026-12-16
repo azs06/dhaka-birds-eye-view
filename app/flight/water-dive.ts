@@ -1,5 +1,20 @@
 export const WATER_LEVEL = 0.5;
 export const DIVE_FLOOR = WATER_LEVEL - 2.2;
+const BANK_CLEARANCE = WATER_LEVEL + 1.5;
+
+// Keep a diving bird from snapping straight to MIN_FLIGHT_ALTITUDE if it turns
+// or drifts across a bank while below normal floor. Stay above ground/roads and
+// lift the floor smoothly while pull-out climbs back to safe flight height.
+export function diveFloorAltitude(
+  previousHeight: number,
+  overWater: boolean,
+  minAltitude: number,
+  dt: number,
+) {
+  if (overWater) return DIVE_FLOOR;
+  if (previousHeight >= minAltitude) return minAltitude;
+  return Math.min(minAltitude, Math.max(BANK_CLEARANCE, previousHeight + 14 * dt));
+}
 
 // Reserve enough water for the pullout. Check intermediate points too so a
 // bridge or narrow peninsula between two open ends interrupts the dive.

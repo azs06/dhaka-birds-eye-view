@@ -601,13 +601,15 @@ export function createFlightAudio(initiallyMuted = false): FlightAudio {
       spray.buffer = flapBuffer;
       spray.playbackRate.value = 0.57;
       const shape = filter(context, "bandpass", 2400, 0.55);
+      shape.frequency.setValueAtTime(2400, now);
       shape.frequency.exponentialRampToValueAtTime(340, now + 0.6);
       const envelope = level(context, 0);
-      envelope.gain.linearRampToValueAtTime(0.62 * strength, now + 0.028);
+      envelope.gain.setValueAtTime(0, now);
+      envelope.gain.linearRampToValueAtTime(Math.max(0.002, 0.62 * strength), now + 0.028);
       envelope.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
       spray.connect(shape).connect(envelope).connect(mix);
       spray.onended = () => envelope.disconnect();
-      spray.start();
+      spray.start(now);
     },
     land() {
       if (!enabled || !context || !mix || !flapBuffer) return;

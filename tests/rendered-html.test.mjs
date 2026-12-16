@@ -1196,3 +1196,44 @@ test("a low dive camera keeps its near plane clear of the lake", async () => {
   }
   assert.equal(waterNearPlane(10), 2);
 });
+
+test("diving posture does not compound on constant Glide tracks and dives clear landmark clearings and banks", async () => {
+  const { AnimationMixer, Euler, Quaternion } = await import("three");
+  const { GLTFLoader } = await import("three/examples/jsm/loaders/GLTFLoader.js");
+  const { buildBirdRig, captureRigPose, disposeBirdModel, restoreRigPose } = await import("../app/flight/bird-rig.ts");
+  const { DIVE_FLOOR, diveFloorAltitude } = await import("../app/flight/water-dive.ts");
+
+  const collidersSource = await readFile(new URL("../app/world/colliders.ts", import.meta.url), "utf8");
+  const clearingTop = Number(collidersSource.match(/LANDMARK_CLEARING_TOP\s*=\s*(-?\d+(?:\.\d+)?)/)?.[1]);
+  assert.ok(clearingTop + 5.5 < DIVE_FLOOR, `clearing collider ${clearingTop} stays below submerged dives`);
+  assert.equal(diveFloorAltitude(10, false, 10, 1 / 60), 10);
+  assert.equal(diveFloorAltitude(4, true, 10, 1 / 60), DIVE_FLOOR);
+  const bankStep = diveFloorAltitude(4, false, 10, 1 / 60);
+  assert.ok(bankStep > 4 && bankStep < 4.5, `smooth bank floor ${bankStep}`);
+  assert.ok(diveFloorAltitude(-0.5, false, 10, 1 / 60) >= 2, "clears ground/roads when crossing a bank");
+
+  const audioSource = await readFile(new URL("../app/audio/flight-audio.ts", import.meta.url), "utf8");
+  const splashBody = audioSource.match(/splash\(strength\)\s*\{[\s\S]*?\n    \},/)?.[0] ?? "";
+  assert.match(splashBody, /shape\.frequency\.setValueAtTime\(2400,\s*now\)/);
+  assert.match(splashBody, /envelope\.gain\.setValueAtTime\(0,\s*now\)/);
+
+  const file = await readFile(new URL(`../public${BIRDS[0].model}`, import.meta.url));
+  const { scene, animations } = await new GLTFLoader().parseAsync(Uint8Array.from(file).buffer, "");
+  const rig = buildBirdRig(scene);
+  assert.ok(rig.wingL && rig.wingR);
+  const mixer = new AnimationMixer(scene);
+  mixer.clipAction(animations.find(clip => clip.name === "Glide")).play().setEffectiveWeight(1);
+  const delta = new Quaternion().setFromEuler(new Euler(0, 0.14, 0.06, "YXZ"));
+  let firstForearm = null;
+  for (let frame = 0; frame < 30; frame++) {
+    restoreRigPose(rig);
+    mixer.update(1 / 60);
+    captureRigPose(rig);
+    rig.wingL.forearm.quaternion.multiply(delta);
+    rig.wingL.shoulder.scale.x *= 0.84;
+    if (!firstForearm) firstForearm = rig.wingL.forearm.quaternion.clone();
+  }
+  assert.ok(firstForearm.equals(rig.wingL.forearm.quaternion), "forearm rotation stayed stable");
+  assert.ok(Math.abs(rig.wingL.shoulder.scale.x - 0.84) < 1e-5, "shoulder scale stayed stable");
+  disposeBirdModel(scene);
+});

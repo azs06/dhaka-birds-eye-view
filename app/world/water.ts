@@ -6,7 +6,7 @@ import type { MapPoint } from "./types";
 // One set of weather uniforms for every visible water batch.
 export const waterSky = {
   uWaterBridge: { value: new THREE.Vector4(1e5, 1e5, 1, 0) },
-  uWaterSplash: { value: new THREE.Vector4(0, 0, 10, 0) },
+  uWaterSplash: { value: [new THREE.Vector4(0, 0, 10, 0), new THREE.Vector4(0, 0, 10, 0)] },
   uWaterBird: { value: new THREE.Vector4() },
   uWaterSpan: { value: 2.55 },
   uWaterSpread: { value: 1 },
@@ -53,7 +53,8 @@ export function createWaterMaterial(options: THREE.MeshPhysicalMaterialParameter
     shader.fragmentShader = `
       varying vec3 vWaterPoint;
       uniform sampler2D uWaterBank;
-      uniform vec4 uWaterBird, uWaterBridge, uWaterSplash;
+      uniform vec4 uWaterBird, uWaterBridge;
+      uniform vec4 uWaterSplash[2];
       uniform vec2 uWaterHeading;
       uniform vec2 uWaterWind;
       uniform vec4 uWaterSun;
@@ -78,15 +79,18 @@ export function createWaterMaterial(options: THREE.MeshPhysicalMaterialParameter
                             * cos(dot(flow,vec2(1.6,2.1)) + wave - 1.5*uWaterTime);
       chop += .45*riffle;
       float foam = 0.;
-      if (uWaterSplash.z < 2.4) {
-        float age = uWaterSplash.z;
-        vec2 delta = p-uWaterSplash.xy;
-        float froth = sin(delta.x*22.+fine*3.+sin(delta.y*18.))
-                    * sin(delta.y*29.-wave*4.+sin(delta.x*12.));
-        float r = length(delta) - age*5.2 + .11*riffle + .055*froth;
-        float pulse = (1.-smoothstep(.05,1.65,age))*uWaterSplash.w;
-        foam = pulse * (.46+.24*froth+.17*chop) * (1.-smoothstep(.03,.29,abs(r)));
-        chop += pulse * sin(9.*r) * (1.-smoothstep(.1,1.6,abs(r)));
+      for (int i = 0; i < 2; i++) {
+        vec4 ring = uWaterSplash[i];
+        if (ring.z < 2.4) {
+          float age = ring.z;
+          vec2 delta = p-ring.xy;
+          float froth = sin(delta.x*22.+fine*3.+sin(delta.y*18.))
+                      * sin(delta.y*29.-wave*4.+sin(delta.x*12.));
+          float r = length(delta) - age*5.2 + .11*riffle + .055*froth;
+          float pulse = (1.-smoothstep(.05,1.65,age))*ring.w;
+          foam = min(1., foam + pulse * (.46+.24*froth+.17*chop) * (1.-smoothstep(.03,.29,abs(r))));
+          chop += pulse * sin(9.*r) * (1.-smoothstep(.1,1.6,abs(r)));
+        }
       }
       if (uWaterRain > .0 && length(cameraPosition - vWaterPoint) < 180.) {
         vec2 cell = p * .46;

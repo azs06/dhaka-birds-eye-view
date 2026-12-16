@@ -1,4 +1,4 @@
-import { clearDivePath, DIVE_FLOOR, WaterDive, WATER_LEVEL, waterNearPlane } from "./water-dive";
+import { clearDivePath, diveFloorAltitude, WaterDive, WATER_LEVEL, waterNearPlane } from "./water-dive";
 import { createShadowRefresh } from "./shadow-refresh";
 import { createMainThreadYielder } from "../lib/scheduling";
 import { createFrameSamples } from "./frame-samples";
@@ -27,7 +27,7 @@ import { FLIGHT_MODE_KEYS } from "../ui/label-keys";
 import { addCity } from "../world/city";
 import { addCityLife } from "../world/city-life";
 import { addImmediateCityMass } from "../world/city-mass";
-import { type BuildingCollider, COLLISION_CELL_SIZE, type Perch, buildColliderGrid, buildColliderGridAsync, collisionCandidates, insertColliderIntoGrid } from "../world/colliders";
+import { type BuildingCollider, COLLISION_CELL_SIZE, LANDMARK_CLEARING_TOP, type Perch, buildColliderGrid, buildColliderGridAsync, collisionCandidates, insertColliderIntoGrid } from "../world/colliders";
 import { FOLIAGE_FOCUS, FOLIAGE_TIME, FOLIAGE_WIND, FOLIAGE_WIND_TARGET, setFoliageLite } from "../world/foliage";
 import { FLIGHT_EXTENT, coordinatesToWorld, worldToCoordinates } from "../world/geo";
 import { inDhakaPark } from "../world/green-space";
@@ -38,7 +38,7 @@ import { type ProceduralDistrictTile, addProceduralDistrictTiles } from "../worl
 import { addRoadNetworkMeshes, proceduralFallbackRoads } from "../world/roads";
 import type { TrafficSimulation } from "../world/traffic";
 import type { MapPoint, MapStatus, OsmMapData, WaterRibbon, WorldLabelEntry } from "../world/types";
-import { type BirdRigJoints, buildWingChain, disposeBirdModel, emptyRigJoints } from "./bird-rig";
+import { type BirdRigJoints, buildBirdRig, captureRigPose, disposeBirdModel, emptyRigJoints, restoreRigPose } from "./bird-rig";
 import { type Bird, type BirdId, birdById, readBird } from "./birds";
 import { CAMERA_MODES, type CameraMode } from "./camera-mode";
 import { ACTIVE_FRAME_MS, BOOST_SPEED, BRAKE_SPEED, CEILING_EASE_DEPTH, CLOUD_EDGE_FADE, CLOUD_FIELD_RADIUS, CLOUD_NEAR_FADE_END, CLOUD_NEAR_FADE_START, CRUISE_SPEED, DEFAULT_FLIGHT_ALTITUDE, FLOOR_EASE_DEPTH, HAZE_REFERENCE_ALTITUDE, ISO_CAMERA_DISTANCE, ISO_CEILING_SPAN, ISO_HAZE_REFERENCE_REACH, ISO_HIGH_FRAMING_START, ISO_PITCH_COS, ISO_PITCH_SIN, LANDING_APPROACH_COS, LANDING_APPROACH_RADIUS, LANDING_APPROACH_SPEED, LANDING_CAPTURE_DISTANCE, LANDING_COMMIT_SPEED, LANDING_FLARE_RADIUS, LANDING_FLARE_SPEED, LANDMARK_LANDING_RADIUS, MAX_FLIGHT_ALTITUDE, MIN_CEILING_CLIMB_SPEED, MIN_FLIGHT_ALTITUDE, MIN_THINNED_HAZE_DENSITY, PAUSED_FRAME_MS, SHADOW_REFRESH_FRAMES, TITLE_FRAME_MS, TREE_LANDING_RADIUS, TREE_PERCH_CELL_SIZE, UNFOCUSED_FRAME_MS, WIND_DRIFT_SCALE } from "./constants";
@@ -232,8 +232,8 @@ export function useFlightScene({
     let openWater = scene.userData.openWater as (x: number, z: number) => boolean;
     const dive = new WaterDive();
     const spray = createDiveSpray(scene);
-    const splash = waterSky.uWaterSplash.value;
-    splash.z = 10;
+    const splashes = waterSky.uWaterSplash.value;
+    for (const ring of splashes) ring.z = 10;
     let cityLife: ReturnType<typeof addCityLife> | undefined;
     relabelRef.current = (nextLocale) => (scene.userData.relabel as ((locale: Locale) => void) | undefined)?.(nextLocale);
     relabelRef.current(localeRef.current);
@@ -533,14 +533,7 @@ export function useFlightScene({
         // Dispose the outgoing bird after the new MeshToonMaterials exist so
         // Three.js keeps the compiled toon program warm instead of recompiling.
         if (previousModel) disposeBirdModel(previousModel);
-        rigJoints = {
-          body: model.getObjectByName("BodyJoint") ?? null,
-          neck: model.getObjectByName("NeckJoint") ?? null,
-          head: model.getObjectByName("HeadJoint") ?? null,
-          tail: model.getObjectByName("TailJoint") ?? null,
-          wingL: buildWingChain(model, "L", -1),
-          wingR: buildWingChain(model, "R", 1),
-        };
+        rigJoints = buildBirdRig(model);
         airflowVfx.setWingtips(rigJoints.wingL?.tipAnchor ?? null, rigJoints.wingR?.tipAnchor ?? null);
         birdTraits = bird;
         flightAudio.setBird(bird.id);
@@ -902,7 +895,7 @@ export function useFlightScene({
         const world = coordinatesToWorld(lat, lon);
         crow.position.set(world.x, alt, world.y);
         dive.reset();
-        splash.z = 10;
+        for (const ring of splashes) ring.z = 10;
         // Face the middle of the city so the attract orbit opens on the skyline
         // rather than on the empty edge of the map.
         yaw = Math.atan2(world.x, world.y);
@@ -1209,7 +1202,7 @@ export function useFlightScene({
       const diveHeld = manualClimb < -0.1;
       const canDive = lowOverWater && diveHeld && !dive.recovering &&
         clearDivePath(openWater, crow.position.x, crow.position.z, yaw, speed);
-      const pullOut = lowOverWater && !canDive && crow.position.y < MIN_FLIGHT_ALTITUDE;
+      const pullOut = !landingCommit && !restingRef.current && !canDive && crow.position.y < MIN_FLIGHT_ALTITUDE;
       const floorSinkScale = canDive ? 1 : THREE.MathUtils.smoothstep(
         crow.position.y - MIN_FLIGHT_ALTITUDE,
         0,
@@ -1375,6 +1368,7 @@ export function useFlightScene({
       const buildingAt = (x: number, y: number, z: number) => {
         for (const building of collisionCandidates(buildingColliderGrid, x, z)) {
           if (
+            building.top > LANDMARK_CLEARING_TOP &&
             Math.abs(x - building.x) < building.halfWidth &&
             Math.abs(z - building.z) < building.halfDepth &&
             y < building.top + 5.5
@@ -1418,7 +1412,7 @@ export function useFlightScene({
       const overWater = lowOverWater && openWater(crow.position.x, crow.position.z);
       const floorAltitude = restingRef.current ? crow.position.y : landingCommit
         ? Math.min(MIN_FLIGHT_ALTITUDE, Math.max(2.5, landingCommit.position.y - 0.5))
-        : overWater ? DIVE_FLOOR : MIN_FLIGHT_ALTITUDE;
+        : diveFloorAltitude(previousPosition.y, overWater, MIN_FLIGHT_ALTITUDE, dt);
       crow.position.y = Math.max(crow.position.y, floorAltitude);
       if (crow.position.y >= MAX_FLIGHT_ALTITUDE || (climb > 0 && crow.position.y >= MAX_FLIGHT_ALTITUDE - 1)) {
         crow.position.y = MAX_FLIGHT_ALTITUDE;
@@ -1430,13 +1424,14 @@ export function useFlightScene({
         crow.position.y = floorAltitude;
         verticalSpeed = Math.max(verticalSpeed, 0);
       }
-      if (!pausedRef.current && !lens) splash.z += dt;
+      if (!pausedRef.current && !lens) for (const ring of splashes) ring.z += dt;
       if (active) {
         const crossing = dive.update(crow.position.y, diveHeld, overWater);
         if (crossing) {
           const strength = crossing === "entry" ? 1 : 0.65;
-          splash.set(crow.position.x, crow.position.z, 0, reducedMotion ? 0 : strength);
-          if (!reducedMotion) spray.emit(splash);
+          const ring = splashes[crossing === "entry" ? 0 : 1];
+          ring.set(crow.position.x, crow.position.z, 0, reducedMotion ? 0 : strength);
+          if (!reducedMotion) spray.emit(ring);
           flightAudio.splash(strength);
         }
       }
@@ -1488,7 +1483,11 @@ export function useFlightScene({
         // Sound each wingbeat softly when actively flapping or climbing; steady
         // cruise gliding stays peaceful instead of clicking on every cycle.
         const flapPhaseBefore = flapAction.time;
+        // Restore mixer-evaluated joint transforms before stepping so constant
+        // tracks (such as forearm quaternions in Glide) cannot compound posture.
+        restoreRigPose(rigJoints);
         mixer.update(dt);
+        captureRigPose(rigJoints);
         const flapPhase = flapAction.time;
         const crossedDownstroke = flapPhaseBefore <= flapPhase
           ? flapPhaseBefore < 0.42 && flapPhase >= 0.42
@@ -1537,10 +1536,8 @@ export function useFlightScene({
             "YXZ",
           );
           wing.shoulder.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
-          // Constant animation tracks may not be rewritten by the mixer.
-          // Rebuild the folded scale each frame so dive trim cannot compound.
-          wing.shoulder.scale.x = (1 - 0.84 * restWeight) * (1 - 0.16 * d + 0.04 * f);
-          wing.shoulder.scale.z = (1 - 0.1 * restWeight) * (1 + 0.06 * d);
+          wing.shoulder.scale.x *= 1 - 0.16 * d + 0.04 * f;
+          wing.shoulder.scale.z *= 1 + 0.06 * d;
 
           postureEuler.set(0.06 * f, -side * (-0.14 * d), side * (-0.06 * d + 0.06 * f), "YXZ");
           wing.forearm.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
@@ -1792,6 +1789,7 @@ export function useFlightScene({
       }
       const takeoffEase = 1 - Math.pow(1 - takeoffBlend, 3);
 
+      const lowDiveView = overWater || (!landingCommit && !restingRef.current && previousPosition.y < MIN_FLIGHT_ALTITUDE);
       if (!flyingRef.current) {
         // Attract mode: a slow, unhurried orbit around the skyline.
         const orbit = sceneTime * 0.055;
@@ -1839,7 +1837,7 @@ export function useFlightScene({
           cameraOffset.subVectors(crow.position, previousPosition);
           // Track the surface through a plunge. Following the entire
           // vertical drop here makes the lens bob down and back up.
-          if (overWater) cameraOffset.y = Math.max(crow.position.y, WATER_LEVEL + 1)
+          if (lowDiveView) cameraOffset.y = Math.max(crow.position.y, WATER_LEVEL + 1)
             - Math.max(previousPosition.y, WATER_LEVEL + 1);
           camera.position.add(cameraOffset);
           cameraTarget.add(cameraOffset);
@@ -1855,7 +1853,7 @@ export function useFlightScene({
         const lookAhead = 3.6 + speedAmount * 1.6 - highAmount * 0.45;
         desiredTarget.copy(crow.position).addScaledVector(cameraForward, lookAhead);
         desiredTarget.y += 0.22 - highAmount * 0.18;
-        if (overWater) {
+        if (lowDiveView) {
           desiredCamera.y += Math.max(0, WATER_LEVEL + 1 - crow.position.y);
           desiredTarget.y += Math.max(0, WATER_LEVEL - crow.position.y);
         }
@@ -1907,7 +1905,7 @@ export function useFlightScene({
       // first person. The terrain beneath the lake is a single ground plane.
       const camFollowAlpha = 1 - Math.pow(0.875, dt * 60);
       camera.position.lerp(desiredCamera, camFollowAlpha);
-      if (overWater) camera.position.y = Math.max(camera.position.y, WATER_LEVEL + 0.65);
+      if (lowDiveView) camera.position.y = Math.max(camera.position.y, WATER_LEVEL + 0.65);
       cameraTarget.lerp(desiredTarget, camFollowAlpha);
       camera.lookAt(cameraTarget);
       if (isIsometric) {

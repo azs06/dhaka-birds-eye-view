@@ -196,9 +196,10 @@ export function createTrafficSimulation(
   // Both mapped carriageways use the same two-way deck. Simulate one
   // centreline so opposite lanes stay clear of the median and arch ribs.
   const lakeRoad = roads.find((road) => HATIRJHEEL_WAYS.has(road.id));
-  if (lakeRoad) {
+  if (lakeRoad && lakeRoad.points.length >= 2) {
     const offset = lakeRoad.id === 444229773 ? 3.5 : -3.5;
-    const points = lakeRoad.points.map(([x, z]): MapPoint =>
+    const ends = [lakeRoad.points[0], lakeRoad.points[lakeRoad.points.length - 1]];
+    const points = ends.map(([x, z]): MapPoint =>
       [x + offset * Math.cos(0.733), z - offset * Math.sin(0.733)]);
     roads = roads.filter((road) => !HATIRJHEEL_WAYS.has(road.id));
     roads.push({ ...lakeRoad, points });
