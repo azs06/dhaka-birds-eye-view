@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { BIRDS, type BirdId, birdById } from "./birds";
+import { BOOST_SPEED, CRUISE_SPEED } from "./constants";
 import { generateLocalWildlifeDirective, landmarkByKind } from "./npc-brain";
 import {
   FLOCK_DENSITY_COUNTS,
@@ -11,16 +12,27 @@ import {
   type FlockEconomySnapshot,
   type FlockFeedEvent,
   type NpcBirdSnapshot,
+  type NpcDebugState,
+  type NpcSpeaker,
   type ResourceBag,
   type ResourceKind,
   type TradeTransfer,
   type WildlifeDirective,
 } from "./npc-types";
+import {
+  BIRD_NICKNAMES,
+  BIRD_PERSONALITIES,
+  type BarkTrigger,
+  type BirdPersonality,
+  type VoiceLine,
+  pickBarkLine,
+} from "./npc-voices";
 import { STRINGS, type Locale, placeName } from "../i18n";
 import { clamp } from "../lib/math";
 import { type BuildingCollider, type Perch, collisionCandidates } from "../world/colliders";
 import { FOLIAGE_WIND_TARGET } from "../world/foliage";
 import { coordinatesToWorld } from "../world/geo";
+import { DHAKA_LANDMARKS } from "../world/landmark-data";
 
 type ColliderGrid = Map<string, BuildingCollider[]>;
 
@@ -94,6 +106,78 @@ type WildBird = {
   overrideBehavior: BirdBehavior | null;
   overrideTimer: number;
   activeBehavior: BirdBehavior;
+  /** Stable [en, bn] nickname and character, seeded from the slot. */
+  name: VoiceLine;
+  personality: BirdPersonality;
+  /** Only this seeded subset obeys a directive's mass "roost_perch", so night skies stay alive. */
+  roostEligible: boolean;
+  /** Hero-call priority layer (HERO_* modes): while heroTimer > 0 nothing else may override it. */
+  heroMode: number;
+  heroTimer: number;
+  /** Gather: formation slot index; soar: orbit lane; race: racer index. */
+  heroSlot: number;
+  heroPhase: number;
+  /** Metres from the assigned formation slot, refreshed each frame for gather birds. */
+  slotError: number;
+  raceSpeed: number;
+  /** Moment-to-moment reaction layer (REACT_* kinds) for birds not under a hero call. */
+  reaction: number;
+  reactionTimer: number;
+  reactionCooldown: number;
+  reactionPartner: WildBird | null;
+  reactionX: number;
+  reactionY: number;
+  reactionZ: number;
+  /** Seconds the hero has flown steadily close by, for tag-along. */
+  nearHeroTime: number;
+  barkCooldown: number;
+  /** A bark waiting until this bird is on screen (expires after pendingBarkTime seconds). */
+  pendingBark: BarkTrigger | null;
+  pendingBarkTime: number;
+  pendingBarkPriority: boolean;
+  pendingBarkFeed: boolean;
+};
+
+type SpeechBubble = {
+  sprite: THREE.Sprite;
+  material: THREE.SpriteMaterial;
+  canvas: HTMLCanvasElement;
+  texture: THREE.CanvasTexture;
+  bird: WildBird | null;
+  active: boolean;
+  age: number;
+  duration: number;
+  /** Replies and "…" thinking bubbles are larger, longer-lived and visible from further. */
+  reply: boolean;
+  thinking: boolean;
+  /** Seconds a reply may wait (faded in, not ageing) for a far speaker to fly into view. */
+  hold: number;
+  /** Damped offset from the camera, so the label glides instead of copying every twitch of its bird. */
+  offset: THREE.Vector3;
+  /** Rate of change of `offset`, so a steadily moving bird is followed with no lag. */
+  drift: THREE.Vector3;
+};
+
+type RaceState = {
+  active: boolean;
+  finished: boolean;
+  x: number;
+  y: number;
+  z: number;
+  label: string | null;
+  timeLeft: number;
+  celebrateLeft: number;
+  winnerName: string | null;
+  racers: number;
+};
+
+type ThermalState = {
+  active: boolean;
+  x: number;
+  z: number;
+  baseY: number;
+  timeLeft: number;
+  age: number;
 };
 
 export type NpcFlockController = {
@@ -111,9 +195,29 @@ export type NpcFlockController = {
     flying: boolean,
     paused: boolean,
     reducedMotion: boolean,
+    resting: boolean,
+    playerSpecies: BirdId,
   ) => void;
-  applyDirective: (directive: WildlifeDirective, playerPos: THREE.Vector3, locale: Locale) => void;
-  emitHeroCall: (callType: BirdCallType, playerPos: THREE.Vector3, playerSpecies: BirdId, locale: Locale) => number;
+  /** With `heroReply`, a named bird of `heroReplySpeaker` flies up and speaks the reply. */
+  applyDirective: (
+    directive: WildlifeDirective,
+    playerPos: THREE.Vector3,
+    locale: Locale,
+    heroReply?: boolean,
+  ) => NpcSpeaker | null;
+  /** `quiet` (a message's courtesy gather) skips the empty-press line and the answer bark. */
+  emitHeroCall: (
+    callType: BirdCallType,
+    playerPos: THREE.Vector3,
+    playerSpecies: BirdId,
+    locale: Locale,
+    quiet?: boolean,
+  ) => number;
+  /** Upward speed bonus (m/s) for the hero inside a Soar-call thermal; 0 when there is none. */
+  getHeroLift: (playerPos: THREE.Vector3) => number;
+  showThinking: (target: BirdId | "all", playerPos: THREE.Vector3) => void;
+  setAmbience: (night: boolean, wet: boolean) => void;
+  getDebugState: (playerPos: THREE.Vector3) => NpcDebugState;
   applyTrade: (trade: TradeTransfer) => void;
   setEnabled: (enabled: boolean) => void;
   setDensity: (density: FlockDensity) => void;
@@ -162,6 +266,69 @@ const CALL_LABEL_KEYS = {
   play: "npcCallPlay",
   roost: "npcCallRoost",
 } as const satisfies Record<BirdCallType, keyof (typeof STRINGS)["en"]>;
+
+// Hero-call priority modes. Each maps to the closest existing BirdBehavior for display.
+const HERO_NONE = 0;
+const HERO_GATHER = 1;
+const HERO_SOAR = 2;
+const HERO_SHARE = 3;
+const HERO_SHARE_LOOP = 4;
+const HERO_RACE = 5;
+const HERO_ROOST = 6;
+const HERO_ESCORT = 7;
+const HERO_MODE_BEHAVIOR: BirdBehavior[] = [
+  "flock_player", "flock_player", "soar_thermal", "share_trade", "share_trade", "aerial_play", "roost_perch", "flock_player",
+];
+const HERO_MODE_CALL: BirdCallType[] = ["gather", "gather", "soar", "share", "share", "play", "roost", "gather"];
+
+// Moment-to-moment reactions and little ambient vignettes, layered under hero calls.
+const REACT_NONE = 0;
+const REACT_TAG = 1;
+const REACT_CHASE = 2;
+const REACT_MOB = 3;
+const REACT_FLEE = 4;
+const REACT_PURSUE = 5;
+const REACT_LOOP = 6;
+const REACT_PAIR_LEAD = 7;
+const REACT_PAIR_WING = 8;
+const REACTION_BEHAVIOR: BirdBehavior[] = [
+  "flock_player", "flock_player", "aerial_play", "aerial_play", "aerial_play", "aerial_play", "aerial_play", "migrate_stream", "migrate_stream",
+];
+
+/** Hero calls reach birds this close (metres); Gather/Play pull from further if too few answer. */
+const CALL_RADIUS = 340;
+const FAR_CALL_RADIUS = 900;
+const GATHER_SECONDS = 25;
+const GATHER_MAX_BIRDS = 9;
+/** Formation birds may exceed their species range to hold a boosting, diving hero (~54 + 12). */
+const FORMATION_MAX_SPEED = 80;
+/** Catch-up ceiling for birds summoned from far away. */
+const SUMMON_MAX_SPEED = 92;
+const RACE_WIN_RADIUS = 60;
+const RACE_SECONDS = 75;
+const RACE_CELEBRATE_SECONDS = 5;
+const RACE_MAX_RACERS = 6;
+// Racers fly between a hair under the hero's cruise and a bit under full boost, so a boosting hero
+// on a good line wins and a dawdling one loses.
+const RACE_SPEED_MIN = CRUISE_SPEED * 0.95;
+const RACE_SPEED_MAX = BOOST_SPEED * 0.9;
+const THERMAL_SECONDS = 25;
+const THERMAL_RADIUS = 90;
+const THERMAL_CORE_LIFT = 5.5;
+const THERMAL_HEIGHT = 420;
+const ROOST_HERO_SECONDS = 20;
+/** Speech bubbles: global pacing so chatter stays charming, not spammy. */
+const BARK_RANGE = 160;
+const BARK_GAP_SECONDS = 3.6;
+const BARK_BIRD_COOLDOWN = 20;
+const MAX_BARK_BUBBLES = 2;
+const BUBBLE_W = 512;
+const BUBBLE_H = 208;
+const CURIOUS_SPECIES = new Set<BirdId>(["crow", "tiya", "doel", "shalik"]);
+
+const PERSONALITY_TAG_CHANCE: Record<BirdPersonality, number> = {
+  cheeky: 0.45, grumpy: 0.12, shy: 0.1, showoff: 0.7, sleepy: 0.18, gossip: 0.5,
+};
 
 /** Two perching birds closer than this (metres) would visibly sit inside each other. */
 const PERCH_SPACING = 1.5;
@@ -220,8 +387,39 @@ export function createNpcFlock(
   let totalTrades = 0;
   let totalGifts = 0;
   let heroForageCooldown = 6;
-  let autonomousCallCooldown = 9;
+  let autonomousCallCooldown = 7;
   const eventQueue: FlockFeedEvent[] = [];
+
+  // Hero-call, race, thermal and chatter state (all reused; nothing here allocates per frame).
+  let lastHeroCall: BirdCallType | null = null;
+  let lastPlayerYaw = 0;
+  let ambienceNight = false;
+  let ambienceWet = false;
+  let tagAlongCount = 0;
+  let mobCount = 0;
+  let flushCooldown = 0;
+  let idleBarkTimer = 10;
+  let vignetteTimer = 24;
+  let globalBarkCooldown = 0;
+  let lastBark: NpcDebugState["lastBark"] = null;
+  let lastReply: { name: string; species: BirdId; text: string } | null = null;
+  let replySpeaker: WildBird | null = null;
+  let thinkingBird: WildBird | null = null;
+  const pendingShare: { bird: WildBird | null; timer: number; closeTime: number; responders: number; locale: Locale } = {
+    bird: null, timer: 0, closeTime: 0, responders: 0, locale: "en",
+  };
+  const queuedBark: { bird: WildBird | null; trigger: BarkTrigger; delay: number; partner: WildBird | null } = {
+    bird: null, trigger: "idle", delay: 0, partner: null,
+  };
+  const lastCameraPos = new THREE.Vector3();
+  const race: RaceState = {
+    active: false, finished: false, x: 0, y: 0, z: 0, label: null, timeLeft: 0, celebrateLeft: 0, winnerName: null, racers: 0,
+  };
+  const thermal: ThermalState = { active: false, x: 0, z: 0, baseY: 0, timeLeft: 0, age: 0 };
+  const landmarkSites = DHAKA_LANDMARKS.map((landmark) => {
+    const world = coordinatesToWorld(landmark.lat, landmark.lon);
+    return { label: landmark.label, x: world.x, z: world.y, altitude: landmark.altitude };
+  });
 
   const pushEvent = (
     kind: FlockFeedEvent["kind"],
@@ -408,6 +606,161 @@ export function createNpcFlock(
     slot.mesh.visible = true;
   };
 
+  // Speech bubbles ("barks" and replies): a small pool of canvas sprites, painted only on assignment.
+  const bubbles: SpeechBubble[] = Array.from({ length: 4 }, () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = BUBBLE_W;
+    canvas.height = BUBBLE_H;
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.minFilter = THREE.LinearFilter;
+    const material = new THREE.SpriteMaterial({
+      map: texture,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      depthTest: false,
+      toneMapped: false,
+      fog: false,
+    });
+    const sprite = new THREE.Sprite(material);
+    sprite.center.set(0.5, 0);
+    sprite.visible = false;
+    sprite.renderOrder = 12;
+    root.add(sprite);
+    return { sprite, material, canvas, texture, bird: null, active: false, age: 0, duration: 3, reply: false, thinking: false, hold: 0, offset: new THREE.Vector3(), drift: new THREE.Vector3() };
+  });
+
+  const bubbleFont = (locale: Locale, weight: number, size: number) => {
+    const styles = typeof document !== "undefined" ? getComputedStyle(document.body) : null;
+    const family = locale === "bn"
+      ? `${styles?.getPropertyValue("--font-bangla").trim() || "sans-serif"}, sans-serif`
+      : `${styles?.getPropertyValue("--font-latin-display").trim() || "sans-serif"}, system-ui, sans-serif`;
+    return `${weight} ${size}px ${family}`;
+  };
+
+  // Word-wraps into at most maxLines rows, ending with an ellipsis if the text is cut short.
+  const wrapText = (ctx: CanvasRenderingContext2D, text: string, maxWidth: number, maxLines: number): string[] => {
+    const words = text.split(/\s+/).filter(Boolean);
+    const lines: string[] = [];
+    let current = "";
+    let cut = false;
+    for (let w = 0; w < words.length; w++) {
+      const next = current ? `${current} ${words[w]}` : words[w];
+      if (ctx.measureText(next).width <= maxWidth || !current) {
+        current = next;
+        continue;
+      }
+      lines.push(current);
+      current = words[w];
+      if (lines.length === maxLines) {
+        cut = true;
+        current = "";
+        break;
+      }
+    }
+    if (current && lines.length < maxLines) lines.push(current);
+    if (lines.length === 0) return [""];
+    let last = lines[lines.length - 1];
+    if (cut || ctx.measureText(last).width > maxWidth) {
+      while (last.length > 1 && ctx.measureText(`${last}…`).width > maxWidth) last = last.slice(0, -1);
+      lines[lines.length - 1] = `${last.trimEnd()}…`;
+    }
+    return lines;
+  };
+
+  const paintBubble = (bubble: SpeechBubble, title: string, text: string, locale: Locale) => {
+    const ctx = bubble.canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, BUBBLE_W, BUBBLE_H);
+    const pad = 22;
+    const titleSize = locale === "bn" ? 21 : 19;
+    const textSize = bubble.reply ? (locale === "bn" ? 27 : 25) : (locale === "bn" ? 30 : 28);
+    const lineH = textSize * 1.28;
+    const tail = 16;
+    ctx.font = bubbleFont(locale, 500, textSize);
+    const lines = bubble.thinking ? ["…"] : wrapText(ctx, text, BUBBLE_W - pad * 2 - 8, bubble.reply ? 3 : 2);
+    let widest = 0;
+    for (const line of lines) widest = Math.max(widest, ctx.measureText(line).width);
+    ctx.font = bubbleFont(locale, 700, titleSize);
+    widest = Math.max(widest, ctx.measureText(title).width);
+    const boxW = clamp(widest + pad * 2, 132, BUBBLE_W - 4);
+    const boxH = pad * 0.8 + titleSize + 6 + lines.length * lineH + pad * 0.6;
+    const boxX = (BUBBLE_W - boxW) / 2;
+    const boxY = BUBBLE_H - tail - boxH;
+
+    ctx.beginPath();
+    if (typeof ctx.roundRect === "function") ctx.roundRect(boxX, boxY, boxW, boxH, 22);
+    else ctx.rect(boxX, boxY, boxW, boxH);
+    ctx.moveTo(BUBBLE_W / 2 - 12, boxY + boxH);
+    ctx.lineTo(BUBBLE_W / 2, BUBBLE_H - 2);
+    ctx.lineTo(BUBBLE_W / 2 + 12, boxY + boxH);
+    ctx.fillStyle = "rgba(38, 31, 28, 0.86)";
+    ctx.fill();
+    ctx.strokeStyle = bubble.reply ? "rgba(242, 196, 109, 0.75)" : "rgba(169, 211, 203, 0.58)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillStyle = "#f2c46d";
+    ctx.font = bubbleFont(locale, 700, titleSize);
+    ctx.fillText(locale === "bn" ? title : title.toUpperCase(), boxX + pad, boxY + pad * 0.8);
+    ctx.fillStyle = "#fbf5e8";
+    ctx.font = bubbleFont(locale, 500, textSize);
+    for (let l = 0; l < lines.length; l++) {
+      ctx.fillText(lines[l], boxX + pad, boxY + pad * 0.8 + titleSize + 6 + l * lineH);
+    }
+    bubble.texture.needsUpdate = true;
+  };
+
+  // Race beacon: a tall soft column plus a pulsing ring marking the finish radius.
+  const beaconGroup = new THREE.Group();
+  beaconGroup.name = "WildRaceBeacon";
+  beaconGroup.visible = false;
+  const beaconOuterGeom = new THREE.CylinderGeometry(9, 12, 260, 20, 1, true);
+  const beaconCoreGeom = new THREE.CylinderGeometry(2.2, 3.2, 260, 12, 1, true);
+  const beaconOuterMat = new THREE.MeshBasicMaterial({
+    color: CALL_COLORS.play, transparent: true, opacity: 0.13, side: THREE.DoubleSide, depthWrite: false, fog: false,
+  });
+  const beaconCoreMat = new THREE.MeshBasicMaterial({
+    color: CALL_COLORS.play, transparent: true, opacity: 0.34, side: THREE.DoubleSide, depthWrite: false, fog: false,
+  });
+  const beaconRingMat = new THREE.MeshBasicMaterial({
+    color: CALL_COLORS.play, transparent: true, opacity: 0.5, side: THREE.DoubleSide, depthWrite: false, fog: false,
+  });
+  const beaconOuter = new THREE.Mesh(beaconOuterGeom, beaconOuterMat);
+  beaconOuter.position.y = 130;
+  const beaconCore = new THREE.Mesh(beaconCoreGeom, beaconCoreMat);
+  beaconCore.position.y = 130;
+  const beaconRing = new THREE.Mesh(ringGeom, beaconRingMat);
+  beaconGroup.add(beaconOuter, beaconCore, beaconRing);
+  root.add(beaconGroup);
+
+  // Soar-call thermal: a faint column and a few rising rings (rings hidden under reduced motion).
+  const thermalGroup = new THREE.Group();
+  thermalGroup.name = "WildHeroThermal";
+  thermalGroup.visible = false;
+  const thermalColumnGeom = new THREE.CylinderGeometry(THERMAL_RADIUS * 0.55, THERMAL_RADIUS * 0.85, THERMAL_HEIGHT, 24, 1, true);
+  const thermalColumnMat = new THREE.MeshBasicMaterial({
+    color: CALL_COLORS.soar, transparent: true, opacity: 0.06, side: THREE.DoubleSide, depthWrite: false,
+  });
+  const thermalColumn = new THREE.Mesh(thermalColumnGeom, thermalColumnMat);
+  thermalColumn.position.y = THERMAL_HEIGHT / 2;
+  thermalGroup.add(thermalColumn);
+  const thermalRingMats: THREE.MeshBasicMaterial[] = [];
+  const thermalRings: THREE.Mesh[] = [];
+  for (let r = 0; r < 4; r++) {
+    const mat = new THREE.MeshBasicMaterial({
+      color: CALL_COLORS.soar, transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false,
+    });
+    const ring = new THREE.Mesh(ringGeom, mat);
+    thermalRingMats.push(mat);
+    thermalRings.push(ring);
+    thermalGroup.add(ring);
+  }
+  root.add(thermalGroup);
+
   let activeDirective: WildlifeDirective = generateLocalWildlifeDirective({
     locale: "en",
     playerBird: "crow",
@@ -441,9 +794,14 @@ export function createNpcFlock(
   const desiredVel = new THREE.Vector3();
 
   const birds: WildBird[] = [];
+  const speciesSeen: Partial<Record<BirdId, number>> = {};
   for (let i = 0; i < maxBirds; i++) {
     const birdId = speciesForSlot(i);
     const ecology = SPECIES_ECOLOGY[birdId];
+    const speciesIndex = speciesSeen[birdId] ?? 0;
+    speciesSeen[birdId] = speciesIndex + 1;
+    const nicknames = BIRD_NICKNAMES[birdId];
+    const personality = BIRD_PERSONALITIES[Math.floor(seededUnit((i + 1) * 41.37) * BIRD_PERSONALITIES.length)];
     const group = new THREE.Group();
     group.name = `WildBird:${birdId}:${i}`;
     group.visible = false;
@@ -486,6 +844,35 @@ export function createNpcFlock(
       overrideBehavior: null,
       overrideTimer: 0,
       activeBehavior: ecology.defaultBehavior,
+      // Repeats past the list get a numeral so two birds in one sky never share a name.
+      name: speciesIndex < nicknames.length
+        ? nicknames[speciesIndex % nicknames.length]
+        : [
+            `${nicknames[speciesIndex % nicknames.length][0]} ${Math.floor(speciesIndex / nicknames.length) + 1}`,
+            `${nicknames[speciesIndex % nicknames.length][1]} ${["১", "২", "৩", "৪", "৫", "৬"][Math.floor(speciesIndex / nicknames.length)] ?? ""}`.trimEnd(),
+          ],
+      personality,
+      roostEligible: speciesIndex % 3 === 0,
+      heroMode: HERO_NONE,
+      heroTimer: 0,
+      heroSlot: -1,
+      heroPhase: 0,
+      slotError: 0,
+      raceSpeed: RACE_SPEED_MIN + seededUnit((i + 1) * 9.71) * (RACE_SPEED_MAX - RACE_SPEED_MIN)
+        * (personality === "showoff" ? 1.04 : personality === "sleepy" ? 0.9 : 1),
+      reaction: REACT_NONE,
+      reactionTimer: 0,
+      reactionCooldown: 4 + (i % 5) * 2,
+      reactionPartner: null,
+      reactionX: 0,
+      reactionY: 0,
+      reactionZ: 0,
+      nearHeroTime: 0,
+      barkCooldown: 6 + (i % 4) * 3,
+      pendingBark: null,
+      pendingBarkTime: 0,
+      pendingBarkPriority: false,
+      pendingBarkFeed: false,
     });
   }
 
@@ -604,14 +991,21 @@ export function createNpcFlock(
     perches: Perch[],
     bird: WildBird,
     count: number,
+    centerX = bird.position.x,
+    centerZ = bird.position.z,
+    maxDist = 175,
+    avoid: THREE.Vector3 | null = null,
   ): THREE.Vector3 | null => {
-    const x = bird.position.x;
-    const z = bird.position.z;
-    let bestDist = 175;
+    const x = centerX;
+    const z = centerZ;
+    // Never pick the very spot the (perched) hero sits on.
+    const nearAvoid = (px: number, pz: number) => avoid !== null && Math.hypot(px - avoid.x, pz - avoid.z) < 3;
+    let bestDist = maxDist;
     let bestPerch: Perch | null = null;
     for (const perch of perches) {
       const d = Math.hypot(perch.position.x - x, perch.position.z - z);
       if (d >= bestDist) continue;
+      if (nearAvoid(perch.position.x, perch.position.z)) continue;
       if (perchSpotTaken(bird, count, perch.position.x, perch.position.y, perch.position.z)) continue;
       bestDist = d;
       bestPerch = perch;
@@ -635,6 +1029,7 @@ export function createNpcFlock(
         const pz = collider.z + v * collider.halfDepth * 0.35;
         const d = Math.hypot(px - x, pz - z);
         if (d >= bestDist) continue;
+        if (nearAvoid(px, pz)) continue;
         if (perchSpotTaken(bird, count, px, collider.top, pz)) continue;
         bestDist = d;
         bestX = px;
@@ -701,8 +1096,468 @@ export function createNpcFlock(
     bird.startleTimer = 0;
   };
 
+  const birdName = (bird: WildBird, locale: Locale) => (locale === "bn" ? bird.name[1] : bird.name[0]);
+  const speciesLabel = (bird: WildBird, locale: Locale) => STRINGS[locale][birdById(bird.birdId).name];
+  const placeLabel = (label: string | null, locale: Locale) => (label
+    ? placeName(locale, label)
+    : locale === "bn" ? "আলোর মিনার" : "the beacon");
+
+  // Hero-call frame of reference, written once per update so helpers need no per-frame closures.
+  let hFwdX = 0;
+  let hFwdZ = -1;
+  let hRightX = 1;
+  let hRightZ = 0;
+  let vignetteLeft = 0;
+  let raceEverStarted = false;
+  const raceTarget = new THREE.Vector3();
+  const callCandidates: WildBird[] = [];
+
+  const endReaction = (bird: WildBird, cooldown = 18) => {
+    if (bird.reaction === REACT_NONE) return;
+    bird.reaction = REACT_NONE;
+    bird.reactionTimer = 0;
+    bird.reactionPartner = null;
+    bird.reactionCooldown = Math.max(bird.reactionCooldown, cooldown);
+  };
+
+  const releaseHero = (bird: WildBird) => {
+    bird.heroMode = HERO_NONE;
+    bird.heroTimer = 0;
+    bird.heroSlot = -1;
+    bird.slotError = 0;
+    bird.overrideBehavior = null;
+    bird.overrideTimer = 0;
+    bird.reactionCooldown = Math.max(bird.reactionCooldown, 14);
+  };
+
+  const assignHero = (bird: WildBird, mode: number, seconds: number, slot = -1) => {
+    endReaction(bird, 10);
+    bird.heroMode = mode;
+    bird.heroTimer = seconds;
+    bird.heroSlot = slot;
+    bird.heroPhase = 0;
+    bird.slotError = 0;
+    bird.startleTimer = 0;
+    bird.thermalRest = 0;
+    bird.overrideBehavior = null;
+    bird.overrideTimer = 0;
+    bird.energy = Math.max(bird.energy, 40);
+    if (mode === HERO_ROOST) {
+      bird.perchCooldown = 0;
+      if (!bird.perched) bird.perchPoint = null;
+    } else if (bird.perched) {
+      bird.perched = false;
+      bird.perchPoint = null;
+      bird.perchCooldown = 6;
+      bird.position.y += 2.2;
+      bird.verticalSpeed = 8;
+    }
+  };
+
+  // ---- Speech bubbles -------------------------------------------------------------------
+  const BUBBLE_FOLLOW_TAU = 0.22;
+  const bubbleTarget = new THREE.Vector3();
+  const bubbleError = new THREE.Vector3();
+  const hideBubble = (bubble: SpeechBubble) => {
+    bubble.active = false;
+    bubble.bird = null;
+    bubble.thinking = false;
+    bubble.sprite.visible = false;
+    bubble.material.opacity = 0;
+  };
+
+  const countBarkBubbles = () => {
+    let n = 0;
+    for (const bubble of bubbles) if (bubble.active && !bubble.reply) n++;
+    return n;
+  };
+
+  /** evict: 0 = only a free bubble, 1 = may replace the oldest bark, 2 = may replace anything. */
+  const acquireBubble = (bird: WildBird, evict: 0 | 1 | 2): SpeechBubble | null => {
+    for (const bubble of bubbles) if (bubble.active && bubble.bird === bird) return bubble;
+    let oldest: SpeechBubble | null = null;
+    for (const bubble of bubbles) {
+      if (!bubble.active) return bubble;
+      if (evict === 0 || (evict === 1 && bubble.reply)) continue;
+      if (!oldest || bubble.age > oldest.age) oldest = bubble;
+    }
+    return oldest;
+  };
+
+  // Approximate chase-camera frustum test (no camera object here): the chase and bird's-eye
+  // cameras look along the hero's heading, pitched ~8.5 deg down, with a vertical half-FOV of
+  // ~27.5 deg (tan 0.52) and, at 16:9, a horizontal half-FOV of ~43 deg (tan 0.93).
+  const inCameraView = (x: number, y: number, z: number, margin: number): boolean => {
+    const rx = x - lastCameraPos.x;
+    const rz = z - lastCameraPos.z;
+    const depth = rx * hFwdX + rz * hFwdZ;
+    if (depth < 1) return false;
+    const lateral = rx * hRightX + rz * hRightZ;
+    if (Math.abs(lateral) > 0.93 * depth * margin) return false;
+    const vertical = y - lastCameraPos.y + 0.15 * depth;
+    return Math.abs(vertical) < 0.52 * depth * margin;
+  };
+
+  const deferBark = (bird: WildBird, trigger: BarkTrigger, priority: boolean, feed: boolean, seconds: number) => {
+    bird.pendingBark = trigger;
+    bird.pendingBarkTime = seconds;
+    bird.pendingBarkPriority = priority;
+    bird.pendingBarkFeed = feed;
+  };
+
+  const oldestBarkBubble = (bird: WildBird): SpeechBubble | null => {
+    let oldest: SpeechBubble | null = null;
+    for (const bubble of bubbles) {
+      if (!bubble.active || bubble.reply) continue;
+      if (bubble.bird === bird) return bubble;
+      if (!oldest || bubble.age > oldest.age) oldest = bubble;
+    }
+    return oldest;
+  };
+
+  /** A short in-character line over a bird, paced globally; `feed` also records it in the flock feed. */
+  const tryBark = (
+    bird: WildBird,
+    trigger: BarkTrigger,
+    priority = false,
+    feed = false,
+    partner: WildBird | null = null,
+    place: string | null = null,
+    callType?: BirdCallType,
+  ): boolean => {
+    if (!enabled || disposed) return false;
+    const locale = currentLocale;
+    if (bird.position.distanceTo(lastCameraPos) >= BARK_RANGE) return false;
+    // Never spend the bubble budget on a bird the player can't see.
+    if (!inCameraView(bird.position.x, bird.position.y + 2, bird.position.z, 0.85)) return false;
+    const atCap = countBarkBubbles() >= MAX_BARK_BUBBLES;
+    if (!priority && (globalBarkCooldown > 0 || bird.barkCooldown > 0 || atCap)) return false;
+    // Priority barks skip the pacing but still never put up more than two bark bubbles:
+    // at the cap they take over the oldest bark instead of a free slot.
+    const bubble = atCap ? oldestBarkBubble(bird) : acquireBubble(bird, priority ? 1 : 0);
+    if (!bubble) return false;
+    const line = pickBarkLine(trigger, bird.personality, Math.random());
+    let text = locale === "bn" ? line[1] : line[0];
+    if (partner) text = text.replace("{name}", birdName(partner, locale));
+    text = text.replace("{place}", placeLabel(place, locale));
+    bubble.bird = bird;
+    bubble.active = true;
+    bubble.age = 0;
+    bubble.duration = 3.2;
+    bubble.hold = 0;
+    bubble.reply = false;
+    bubble.thinking = false;
+    paintBubble(bubble, birdName(bird, locale), text, locale);
+    globalBarkCooldown = BARK_GAP_SECONDS;
+    bird.barkCooldown = BARK_BIRD_COOLDOWN;
+    lastBark = { name: birdName(bird, locale), species: bird.birdId, text };
+    // Notable barks also go to the feed, but only when they were actually shown.
+    if (feed) {
+      pushEvent("npc_call", "flock", `${birdName(bird, locale)} · ${speciesLabel(bird, locale)}`, text, callType);
+    }
+    return true;
+  };
+
+  /** Bark now if the bird is on screen, else as soon as it flies into view (within `seconds`). */
+  const barkSoon = (bird: WildBird, trigger: BarkTrigger, priority: boolean, feed: boolean, seconds: number) => {
+    if (!tryBark(bird, trigger, priority, feed, null, race.label)) deferBark(bird, trigger, priority, feed, seconds);
+  };
+
+  const queueBark = (bird: WildBird | null, trigger: BarkTrigger, delay: number, partner: WildBird | null = null) => {
+    queuedBark.bird = bird;
+    queuedBark.trigger = trigger;
+    queuedBark.delay = delay;
+    queuedBark.partner = partner;
+  };
+
+  // The bird most likely to answer a message: nearest of the asked species, else nearest of any.
+  const pickSpeaker = (target: BirdId | "all", playerPos: THREE.Vector3): WildBird | null => {
+    const count = activeBirdCount();
+    let best: WildBird | null = null;
+    let bestDist = Infinity;
+    let any: WildBird | null = null;
+    let anyDist = Infinity;
+    for (let i = 0; i < count && i < birds.length; i++) {
+      const bird = birds[i];
+      if (race.active && bird.heroMode === HERO_RACE) continue;
+      const d = bird.position.distanceToSquared(playerPos);
+      if (d < anyDist) {
+        anyDist = d;
+        any = bird;
+      }
+      if (target !== "all" && bird.birdId === target && d < bestDist) {
+        bestDist = d;
+        best = bird;
+      }
+    }
+    return best ?? any;
+  };
+
+  const showThinking = (target: BirdId | "all", playerPos: THREE.Vector3) => {
+    if (!enabled) return;
+    const bird = pickSpeaker(target, playerPos);
+    if (!bird) return;
+    // Bring the likely speaker up in front of the hero while it "thinks", so the "…" is seen.
+    if (bird.heroMode === HERO_GATHER) bird.heroTimer = Math.max(bird.heroTimer, 12);
+    else if (bird.heroMode !== HERO_RACE) assignHero(bird, HERO_ESCORT, 12);
+    thinkingBird = bird;
+    const bubble = acquireBubble(bird, 2);
+    if (!bubble) return;
+    bubble.bird = bird;
+    bubble.active = true;
+    bubble.age = 0;
+    bubble.duration = 12;
+    bubble.hold = 0;
+    bubble.reply = true;
+    bubble.thinking = true;
+    paintBubble(bubble, birdName(bird, currentLocale), "…", currentLocale);
+  };
+
+  const speakReply = (bird: WildBird, text: string, locale: Locale, playerPos: THREE.Vector3): NpcSpeaker => {
+    for (const bubble of bubbles) if (bubble.active && bubble.thinking) hideBubble(bubble);
+    const bubble = acquireBubble(bird, 2);
+    const title = `${birdName(bird, locale)} · ${speciesLabel(bird, locale)}`;
+    if (bubble) {
+      bubble.bird = bird;
+      bubble.active = true;
+      bubble.age = 0;
+      bubble.duration = 9.5;
+      bubble.hold = 10;
+      bubble.reply = true;
+      bubble.thinking = false;
+      paintBubble(bubble, title, text, locale);
+    }
+    bird.barkCooldown = BARK_BIRD_COOLDOWN;
+    lastReply = { name: birdName(bird, locale), species: bird.birdId, text };
+    replySpeaker = bird;
+    spawnCallRing(bird.position, "gather", 30);
+    onBirdCall(bird.birdId, false, clamp(bird.position.distanceTo(playerPos) / 360, 0.1, 0.85));
+    pushEvent("flock", "flock", title, text);
+    return { name: birdName(bird, locale), birdId: bird.birdId, text };
+  };
+
+  // ---- Race ------------------------------------------------------------------------------
+  const endRace = () => {
+    race.active = false;
+    race.finished = false;
+    beaconGroup.visible = false;
+    for (const bird of birds) if (bird.heroMode === HERO_RACE) releaseHero(bird);
+  };
+
+  const finishRace = (winner: WildBird | null) => {
+    if (!race.active || race.finished) return;
+    race.finished = true;
+    race.celebrateLeft = RACE_CELEBRATE_SECONDS;
+    const locale = currentLocale;
+    const place = placeLabel(race.label, locale);
+    raceTarget.set(race.x, race.y, race.z);
+    // The first finish ring grows exactly to the win circle the beacon ring marks.
+    spawnCallRing(raceTarget, "play", RACE_WIN_RADIUS - 2.5);
+    raceTarget.y += 14;
+    spawnCallRing(raceTarget, "play", 60);
+    raceTarget.y -= 24;
+    spawnCallRing(raceTarget, "gather", 130);
+    let lead: WildBird | null = null;
+    let second: WildBird | null = null;
+    for (const bird of birds) {
+      if (bird.heroMode !== HERO_RACE) continue;
+      bird.heroTimer = RACE_CELEBRATE_SECONDS + 0.5;
+      bird.heroPhase = Math.atan2(bird.position.z - race.z, bird.position.x - race.x);
+      if (bird === winner) continue;
+      if (!lead) lead = bird;
+      else if (!second) second = bird;
+    }
+    if (winner === null) {
+      heroBag.shinies = Math.min(20, heroBag.shinies + 1);
+      race.winnerName = "hero";
+      pushEvent(
+        "economy",
+        "hero",
+        locale === "bn" ? "পাল্লায় জয়!" : "Race won!",
+        locale === "bn"
+          ? `${place}-এর পাল্লায় তুমি জিতেছ! +১ চকচকে জিনিস`
+          : `You won the race to ${place}! +1 shiny`,
+        "play",
+      );
+      if (lead) {
+        barkSoon(lead, "heroWin", true, false, 4);
+        onBirdCall(lead.birdId, false, 0.4);
+      }
+      if (second) queueBark(second, "raceLose", 1.8);
+    } else {
+      race.winnerName = birdName(winner, "en");
+      const species = speciesLabel(winner, locale);
+      pushEvent(
+        "flock",
+        "flock",
+        `${birdName(winner, locale)} · ${species}`,
+        locale === "bn"
+          ? `${species} ${birdName(winner, locale)} তোমাকে হারিয়ে আগে ${place}-এ পৌঁছে গেল`
+          : `${species} ${birdName(winner, locale)} beat you to ${place}`,
+        "play",
+      );
+      barkSoon(winner, "raceWin", true, false, 4);
+      onBirdCall(winner.birdId, false, 0.5);
+    }
+  };
+
+  const cancelRace = () => {
+    const locale = currentLocale;
+    const place = placeLabel(race.label, locale);
+    pushEvent(
+      "flock",
+      "flock",
+      locale === "bn" ? "পাল্লা থেমে গেল" : "Race called off",
+      locale === "bn"
+        ? `সময়মতো কেউ ${place}-এ পৌঁছাল না, সবাই যে যার পথে।`
+        : `Nobody reached ${place} in time — the racers drift off.`,
+      "play",
+    );
+    endRace();
+  };
+
+  const pickRaceTarget = (playerPos: THREE.Vector3) => {
+    let bestScore = Infinity;
+    let bestIndex = -1;
+    for (let s = 0; s < landmarkSites.length; s++) {
+      const site = landmarkSites[s];
+      const dx = site.x - playerPos.x;
+      const dz = site.z - playerPos.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist < 500 || dist > 1600) continue;
+      const ahead = (dx * hFwdX + dz * hFwdZ) / dist;
+      if (ahead < 0.35) continue;
+      const score = dist * (1.6 - ahead);
+      if (score < bestScore) {
+        bestScore = score;
+        bestIndex = s;
+      }
+    }
+    if (bestIndex >= 0) {
+      const site = landmarkSites[bestIndex];
+      race.x = site.x;
+      race.z = site.z;
+      race.y = Math.max(45, site.altitude + 20);
+      race.label = site.label;
+    } else {
+      race.x = playerPos.x + hFwdX * 900;
+      race.z = playerPos.z + hFwdZ * 900;
+      race.y = clamp(playerPos.y, 50, 160);
+      race.label = null;
+    }
+  };
+
+  // ---- Share -----------------------------------------------------------------------------
+  // Hero `share` drops a resource to nearby birds & earns reciprocal goodwill/gifts, once the
+  // nearest responder has flown its little loop round the hero.
+  const applyShareGift = (locale: Locale, responders: number, sharer: WildBird | null, playerPos: THREE.Vector3) => {
+    if (sharer) {
+      spawnCallRing(sharer.position, "share", 34);
+      onBirdCall(sharer.birdId, false, clamp(sharer.position.distanceTo(playerPos) / 360, 0.1, 0.8));
+    }
+    if (heroBag.food > 0) {
+      heroBag.food--;
+      flockBag.food++;
+      totalGifts++;
+      if (responders >= 2) {
+        heroBag.shinies++;
+        pushEvent(
+          "economy",
+          "hero",
+          locale === "bn" ? "উপহার বিনিময়" : "Gift exchanged",
+          locale === "bn"
+            ? "তুমি খাবার ভাগ করলে—কাকেরা খুশি হয়ে ১টি চকচকে জিনিস উপহার দিল!"
+            : "Shared 1 food — grateful crows gifted you +1 shiny!",
+          "share",
+        );
+      }
+    } else if (heroBag.twigs > 0) {
+      heroBag.twigs--;
+      const nest = nearestNest(playerPos.x, playerPos.z);
+      nest.twigs++;
+      const needed = nest.level * 5;
+      if (nest.twigs >= needed && nest.level < 5) {
+        nest.twigs = 0;
+        nest.level++;
+        nest.mesh.scale.setScalar(1 + (nest.level - 1) * 0.22);
+        drawNestPill(nest, currentLocale);
+      }
+      totalGifts++;
+      pushEvent(
+        "economy",
+        "hero",
+        locale === "bn" ? "বাসায় খড়কুটো" : "Nest contribution",
+        locale === "bn"
+          ? `${placeName("bn", nest.areaName)}-এর বাসায় খড়কুটো যোগ করলে (স্তর ${nest.level})`
+          : `Contributed a twig to the ${nest.areaName} nest (Lv ${nest.level})`,
+        "share",
+      );
+    } else if (flockBag.food > 0) {
+      flockBag.food--;
+      heroBag.food++;
+      totalGifts++;
+      pushEvent(
+        "economy",
+        "flock",
+        locale === "bn" ? "ঝাঁকের উপহার" : "Flock shared food",
+        locale === "bn" ? "কাছের পাখিরা তোমাকে ১টি খাবার দিল।" : "Nearby birds shared +1 food with you.",
+        "share",
+      );
+    }
+  };
+
+  const flushPendingShare = (playerPos: THREE.Vector3) => {
+    if (!pendingShare.bird) return;
+    const sharer = pendingShare.bird;
+    pendingShare.bird = null;
+    applyShareGift(pendingShare.locale, pendingShare.responders, sharer, playerPos);
+    if (sharer.heroMode === HERO_SHARE_LOOP) {
+      // Stay alongside a moment after the gift, then peel off.
+      sharer.heroMode = HERO_ESCORT;
+      sharer.heroTimer = 3;
+    }
+  };
+
+  // ---- Thermal ---------------------------------------------------------------------------
+  const endThermal = () => {
+    thermal.active = false;
+    thermalGroup.visible = false;
+    for (const bird of birds) if (bird.heroMode === HERO_SOAR) releaseHero(bird);
+  };
+
+  const getHeroLift = (playerPos: THREE.Vector3): number => {
+    if (!thermal.active || !enabled) return 0;
+    const r = Math.hypot(playerPos.x - thermal.x, playerPos.z - thermal.z);
+    if (r >= THERMAL_RADIUS) return 0;
+    const radial = 1 - (r / THERMAL_RADIUS) * (r / THERMAL_RADIUS);
+    const envelope = Math.min(1, thermal.age / 1.5) * Math.min(1, thermal.timeLeft / 3);
+    const top = thermal.baseY + THERMAL_HEIGHT;
+    const heightFade = 1 - THREE.MathUtils.smoothstep(playerPos.y, top - 60, top + 40);
+    return THERMAL_CORE_LIFT * radial * envelope * heightFade;
+  };
+
+  const resetHeroState = () => {
+    for (const bird of birds) {
+      if (bird.heroMode !== HERO_NONE) releaseHero(bird);
+      endReaction(bird, 0);
+      bird.pendingBark = null;
+    }
+    replySpeaker = null;
+    thinkingBird = null;
+    race.active = false;
+    race.finished = false;
+    beaconGroup.visible = false;
+    thermal.active = false;
+    thermalGroup.visible = false;
+    pendingShare.bird = null;
+    queuedBark.bird = null;
+    vignetteLeft = 0;
+    for (const bubble of bubbles) hideBubble(bubble);
+  };
+
   const reseedAround = (pos: THREE.Vector3, yaw: number) => {
     initializedAroundPlayer = true;
+    resetHeroState();
     for (const bird of birds) placeBirdAhead(bird, pos, yaw, true);
   };
 
@@ -718,7 +1573,12 @@ export function createNpcFlock(
     totalTrades++;
   };
 
-  const applyDirective = (directive: WildlifeDirective, playerPos: THREE.Vector3, locale: Locale) => {
+  const applyDirective = (
+    directive: WildlifeDirective,
+    playerPos: THREE.Vector3,
+    locale: Locale,
+    heroReply = false,
+  ): NpcSpeaker | null => {
     activeDirective = directive;
     if (directive.trade) {
       applyTrade(directive.trade);
@@ -736,7 +1596,7 @@ export function createNpcFlock(
       const count = activeBirdCount();
       const initiatorBird = birds
         .slice(0, count)
-        .filter((b) => b.birdId === plan.initiator)
+        .filter((b) => b.birdId === plan.initiator && b.heroMode === HERO_NONE)
         .sort((a, b) => a.position.distanceTo(playerPos) - b.position.distanceTo(playerPos))[0];
 
       if (initiatorBird) {
@@ -745,20 +1605,57 @@ export function createNpcFlock(
         onBirdCall(initiatorBird.birdId, false, dist01);
       }
 
+      // A roost the hero asked for by message applies to everyone; the director's own (night,
+      // storm) roost only to each species' seeded subset, so the sky never falls asleep at once.
+      const roostPlan = plan.activity === "roost_perch";
       const participantSet = new Set(plan.participants);
       let echoed = 0;
       for (let i = 0; i < count && i < birds.length; i++) {
         const b = birds[i];
         if (!participantSet.has(b.birdId)) continue;
+        // Hero calls outrank the director.
+        if (b.heroMode !== HERO_NONE) continue;
+        if (roostPlan && !heroReply && !b.roostEligible) continue;
         b.overrideBehavior = plan.activity;
         b.overrideTimer = 18;
-        b.perched = false;
+        if (!roostPlan) b.perched = false;
         if (b !== initiatorBird && echoed < 2 && b.position.distanceTo(playerPos) < 340) {
           echoed++;
           spawnCallRing(b.position, plan.callType, 34);
         }
       }
     }
+
+    if (!heroReply || !enabled) return null;
+    const text = (locale === "bn" ? directive.heroReplyBn : directive.heroReplyEn)?.trim();
+    if (!text) return null;
+    const target = directive.heroReplySpeaker ?? directive.groupPlan?.initiator ?? "all";
+    // The bird already "thinking" in front of the hero answers if it is the right species.
+    const thinker = thinkingBird;
+    thinkingBird = null;
+    const speaker = thinker && thinker.slot < activeBirdCount() && (target === "all" || thinker.birdId === target)
+      ? thinker
+      : pickSpeaker(target, playerPos);
+    if (thinker && thinker !== speaker && thinker.heroMode === HERO_ESCORT) releaseHero(thinker);
+    if (!speaker) return null;
+    // A bird already in the hero's V keeps its slot; anyone else flies up alongside to talk.
+    if (speaker.heroMode === HERO_GATHER) speaker.heroTimer = Math.max(speaker.heroTimer, 10);
+    else assignHero(speaker, HERO_ESCORT, 10);
+    return speakReply(speaker, text, locale, playerPos);
+  };
+
+  // Nearest-first candidates within a radius, into a reused array (sorting is fine at call time).
+  const collectCandidates = (playerPos: THREE.Vector3, radius: number): WildBird[] => {
+    callCandidates.length = 0;
+    const count = activeBirdCount();
+    for (let i = 0; i < count && i < birds.length; i++) {
+      const bird = birds[i];
+      if (race.active && bird.heroMode === HERO_RACE) continue;
+      if (bird.heroMode === HERO_ESCORT) continue;
+      if (bird.position.distanceTo(playerPos) <= radius) callCandidates.push(bird);
+    }
+    callCandidates.sort((a, b) => a.position.distanceToSquared(playerPos) - b.position.distanceToSquared(playerPos));
+    return callCandidates;
   };
 
   const emitHeroCall = (
@@ -766,113 +1663,183 @@ export function createNpcFlock(
     playerPos: THREE.Vector3,
     playerSpecies: BirdId,
     locale: Locale,
+    quiet = false,
   ): number => {
     if (!enabled) return 0;
     spawnCallRing(playerPos, callType, 70);
     onBirdCall(playerSpecies, true, 0.08);
+    hFwdX = -Math.sin(lastPlayerYaw);
+    hFwdZ = -Math.cos(lastPlayerYaw);
+    hRightX = Math.cos(lastPlayerYaw);
+    hRightZ = -Math.sin(lastPlayerYaw);
 
-    const count = activeBirdCount();
     let responders = 0;
-    let echoed = 0;
+    let answerer: WildBird | null = null;
 
-    for (let i = 0; i < count && i < birds.length; i++) {
-      const bird = birds[i];
-      const dist = bird.position.distanceTo(playerPos);
-      if (dist > 340) continue;
-
-      let nextBehavior: BirdBehavior | null = null;
-      if (callType === "gather") {
-        nextBehavior = "flock_player";
-      } else if (callType === "soar") {
-        if (bird.birdId === "chil" || bird.birdId === "crow" || bird.birdId === "tiya") {
-          nextBehavior = "soar_thermal";
-          bird.thermalCenterX = playerPos.x;
-          bird.thermalCenterZ = playerPos.z;
-        }
-      } else if (callType === "share") {
-        nextBehavior = "share_trade";
-      } else if (callType === "play") {
-        nextBehavior = "aerial_play";
-      } else if (callType === "roost") {
-        nextBehavior = bird.perched ? "flock_player" : "roost_perch";
+    if (callType === "gather") {
+      for (const bird of birds) if (bird.heroMode === HERO_GATHER) releaseHero(bird);
+      let list = collectCandidates(playerPos, CALL_RADIUS);
+      let n = Math.min(list.length, GATHER_MAX_BIRDS);
+      if (n < 4) {
+        // Too few in earshot: the nearest handful from further out fly in fast.
+        list = collectCandidates(playerPos, FAR_CALL_RADIUS);
+        n = Math.min(list.length, Math.max(n, 5));
       }
-
-      if (nextBehavior) {
-        bird.overrideBehavior = nextBehavior;
-        bird.overrideTimer = 15;
-        if (nextBehavior !== "roost_perch") bird.perched = false;
-        responders++;
-        if (echoed < 2) {
-          echoed++;
-          spawnCallRing(bird.position, callType, 36);
-          onBirdCall(bird.birdId, false, clamp(dist / 360, 0.15, 0.85));
+      for (let k = 0; k < n; k++) {
+        const bird = list[k];
+        const dist = bird.position.distanceTo(playerPos);
+        assignHero(bird, HERO_GATHER, GATHER_SECONDS + Math.max(0, dist - CALL_RADIUS) / 45, k);
+      }
+      responders = n;
+      answerer = n > 0 ? list[0] : null;
+    } else if (callType === "soar") {
+      for (const bird of birds) if (bird.heroMode === HERO_SOAR) releaseHero(bird);
+      thermal.active = true;
+      thermal.x = playerPos.x;
+      thermal.z = playerPos.z;
+      thermal.baseY = Math.max(0, playerPos.y - 180);
+      thermal.timeLeft = THERMAL_SECONDS;
+      thermal.age = 0;
+      thermalGroup.visible = true;
+      const list = collectCandidates(playerPos, CALL_RADIUS);
+      // Natural soarers first; if few answer, anyone else nearby joins the spiral.
+      let taken = 0;
+      for (let k = 0; k < list.length && taken < 10; k++) {
+        const bird = list[k];
+        if (bird.birdId !== "chil" && bird.birdId !== "crow" && bird.birdId !== "tiya") continue;
+        assignHero(bird, HERO_SOAR, THERMAL_SECONDS, taken);
+        bird.heroPhase = Math.atan2(bird.position.z - thermal.z, bird.position.x - thermal.x);
+        if (!answerer) answerer = bird;
+        taken++;
+      }
+      for (let k = 0; k < list.length && taken < 6; k++) {
+        const bird = list[k];
+        if (bird.heroMode === HERO_SOAR) continue;
+        assignHero(bird, HERO_SOAR, THERMAL_SECONDS, taken);
+        bird.heroPhase = Math.atan2(bird.position.z - thermal.z, bird.position.x - thermal.x);
+        if (!answerer) answerer = bird;
+        taken++;
+      }
+      responders = taken;
+      if (answerer) {
+        for (let k = 0; k < list.length; k++) {
+          if (list[k] !== answerer && list[k].heroMode === HERO_SOAR) {
+            queueBark(list[k], "thermal", 5);
+            break;
+          }
         }
       }
-    }
-
-    // Hero `share` call drops a resource to nearby birds & earns reciprocal goodwill/gifts!
-    if (callType === "share" && responders > 0) {
-      if (heroBag.food > 0) {
-        heroBag.food--;
-        flockBag.food++;
-        totalGifts++;
-        if (responders >= 2) {
-          heroBag.shinies++;
-          pushEvent(
-            "economy",
-            "hero",
-            locale === "bn" ? "উপহার বিনিময়" : "Gift exchanged",
-            locale === "bn"
-              ? "তুমি খাবার ভাগ করলে—কাকেরা খুশি হয়ে ১টি চকচকে জিনিস উপহার দিল!"
-              : "Shared 1 food — grateful crows gifted you +1 shiny!",
-            "share",
+    } else if (callType === "share") {
+      flushPendingShare(playerPos);
+      const list = collectCandidates(playerPos, CALL_RADIUS);
+      const n = Math.min(list.length, 6);
+      for (let k = 0; k < n; k++) {
+        const bird = list[k];
+        if (k === 0) {
+          assignHero(bird, HERO_SHARE_LOOP, 9, 0);
+          bird.heroPhase = Math.atan2(
+            (bird.position.x - playerPos.x) * hFwdX + (bird.position.z - playerPos.z) * hFwdZ,
+            (bird.position.x - playerPos.x) * hRightX + (bird.position.z - playerPos.z) * hRightZ,
           );
+        } else {
+          assignHero(bird, HERO_SHARE, 12, k - 1);
         }
-      } else if (heroBag.twigs > 0) {
-        heroBag.twigs--;
-        const nest = nearestNest(playerPos.x, playerPos.z);
-        nest.twigs++;
-        const needed = nest.level * 5;
-        if (nest.twigs >= needed && nest.level < 5) {
-          nest.twigs = 0;
-          nest.level++;
-          nest.mesh.scale.setScalar(1 + (nest.level - 1) * 0.22);
-          drawNestPill(nest, currentLocale);
-        }
-        totalGifts++;
-        pushEvent(
-          "economy",
-          "hero",
-          locale === "bn" ? "বাসায় খড়কুটো" : "Nest contribution",
-          locale === "bn"
-            ? `${placeName("bn", nest.areaName)}-এর বাসায় খড়কুটো যোগ করলে (স্তর ${nest.level})`
-            : `Contributed a twig to the ${nest.areaName} nest (Lv ${nest.level})`,
-          "share",
-        );
-      } else if (flockBag.food > 0) {
-        flockBag.food--;
-        heroBag.food++;
-        totalGifts++;
-        pushEvent(
-          "economy",
-          "flock",
-          locale === "bn" ? "ঝাঁকের উপহার" : "Flock shared food",
-          locale === "bn" ? "কাছের পাখিরা তোমাকে ১টি খাবার দিল।" : "Nearby birds shared +1 food with you.",
-          "share",
-        );
       }
+      responders = n;
+      answerer = n > 0 ? list[0] : null;
+      if (n > 0) {
+        pendingShare.bird = list[0];
+        pendingShare.timer = 9;
+        pendingShare.closeTime = 0;
+        pendingShare.responders = n;
+        pendingShare.locale = locale;
+      }
+    } else if (callType === "play") {
+      // A second Play during a race is ignored; the race already running is the answer.
+      if (race.active && !race.finished) return race.racers;
+      if (race.active) endRace();
+      let list = collectCandidates(playerPos, CALL_RADIUS);
+      if (list.length < 2) list = collectCandidates(playerPos, 700);
+      // Show-offs never miss a race.
+      list.sort((a, b) => (
+        a.position.distanceTo(playerPos) - (a.personality === "showoff" ? 150 : 0)
+        - (b.position.distanceTo(playerPos) - (b.personality === "showoff" ? 150 : 0))
+      ));
+      const n = Math.min(list.length, RACE_MAX_RACERS);
+      if (n > 0) {
+        pickRaceTarget(playerPos);
+        race.active = true;
+        race.finished = false;
+        race.timeLeft = RACE_SECONDS;
+        race.celebrateLeft = 0;
+        race.winnerName = null;
+        race.racers = n;
+        raceEverStarted = true;
+        beaconGroup.position.set(race.x, 0, race.z);
+        beaconRing.position.y = race.y;
+        beaconGroup.visible = true;
+        for (let k = 0; k < n; k++) assignHero(list[k], HERO_RACE, RACE_SECONDS + RACE_CELEBRATE_SECONDS + 1, k);
+        const place = placeLabel(race.label, locale);
+        pushEvent(
+          "flock",
+          "hero",
+          locale === "bn" ? `পাল্লা: ${place}` : `Race to ${place}!`,
+          locale === "bn"
+            ? `${n}টি পাখির সাথে ${place}-এর দিকে পাল্লা শুরু! আগে পৌঁছালে জিত—জোরে ওড়ো!`
+            : `${n} bird${n > 1 ? "s" : ""} racing you to ${place}. First there wins — boost!`,
+          "play",
+        );
+        if (!quiet) barkSoon(list[0], "raceStart", true, false, 6);
+        if (n > 1) queueBark(list[1], "call_play", 2.6);
+      }
+      responders = n;
+    } else if (callType === "roost") {
+      const list = collectCandidates(playerPos, CALL_RADIUS);
+      const n = Math.min(list.length, 10);
+      for (let k = 0; k < n; k++) assignHero(list[k], HERO_ROOST, ROOST_HERO_SECONDS, k);
+      responders = n;
+      answerer = n > 0 ? list[0] : null;
     }
 
+    // Echo rings and calls from the first couple of responders.
+    let echoed = 0;
+    for (let i = 0; i < birds.length && echoed < 2; i++) {
+      const bird = birds[i];
+      if (bird.heroMode === HERO_NONE || HERO_MODE_CALL[bird.heroMode] !== callType) continue;
+      if (bird.position.distanceTo(playerPos) > CALL_RADIUS) continue;
+      echoed++;
+      spawnCallRing(bird.position, callType, 36);
+      onBirdCall(bird.birdId, false, clamp(bird.position.distanceTo(playerPos) / 360, 0.15, 0.85));
+    }
+
+    // The answer is spoken once the bird is on screen (gather birds fly into view within seconds).
+    if (!quiet && answerer) barkSoon(answerer, `call_${callType}`, true, false, 6);
+    if (!quiet && responders === 0) {
+      pushEvent(
+        "hero_call",
+        "hero",
+        locale === "bn" ? "সাড়া নেই" : "No answer",
+        locale === "bn" ? "কাছে কোনো পাখি নেই, তোমার ডাক কেউ শুনল না" : "No birds close enough to hear you",
+        callType,
+      );
+    }
+    lastHeroCall = callType;
     return responders;
   };
 
   const setEnabled = (nextEnabled: boolean) => {
     enabled = nextEnabled;
     root.visible = enabled && templatesStarted;
+    if (!enabled) resetHeroState();
   };
 
   const setDensity = (nextDensity: FlockDensity) => {
     density = nextDensity;
+  };
+
+  const setAmbience = (night: boolean, wet: boolean) => {
+    ambienceNight = night;
+    ambienceWet = wet;
   };
 
   const relabel = (locale: Locale) => {
@@ -880,6 +1847,93 @@ export function createNpcFlock(
     for (const nest of nests) {
       nest.lastPaintKey = "";
       drawNestPill(nest, locale);
+    }
+  };
+
+  // Velocity-matching slot follower: hero velocity plus a bounded pull toward the slot, split
+  // into along-track (never reverses past 40% of hero speed) and cross-track parts.
+  const steerToSlot = (bird: WildBird, slotX: number, slotZ: number, heroSpeed: number, gain: number, maxCatch: number) => {
+    const ex = slotX - bird.position.x;
+    const ez = slotZ - bird.position.z;
+    const along = ex * hFwdX + ez * hFwdZ;
+    const cross = ex * hRightX + ez * hRightZ;
+    const a = heroSpeed + clamp(along * gain, -heroSpeed * 0.6, maxCatch);
+    const c = clamp(cross * gain * 1.15, -maxCatch, maxCatch);
+    steer.x = hFwdX * a + hRightX * c;
+    steer.z = hFwdZ * a + hRightZ * c;
+    return Math.hypot(steer.x, steer.z);
+  };
+
+  // A burst of perched birds lifting off together when the hero skims low and fast past them.
+  const flushGroup = (origin: WildBird, count: number, playerPos: THREE.Vector3) => {
+    flushCooldown = 4;
+    let lifted = 0;
+    for (let j = 0; j < count && j < birds.length; j++) {
+      const other = birds[j];
+      if (!other.perched || other.heroMode === HERO_ROOST) continue;
+      if (Math.hypot(other.position.x - origin.position.x, other.position.z - origin.position.z) > 45) continue;
+      other.perched = false;
+      other.perchPoint = null;
+      other.perchCooldown = 14;
+      other.position.y += 2.2;
+      other.verticalSpeed = 9;
+      other.startleTimer = 3 + seededUnit(other.seed * 5.3) * 1.2;
+      lifted++;
+    }
+    spawnCallRing(origin.position, "roost", 42);
+    onBirdCall(origin.birdId, false, clamp(origin.position.distanceTo(playerPos) / 360, 0.1, 0.8));
+    barkSoon(origin, "flushed", true, lifted >= 3, 3);
+  };
+
+  // One bounded bit of ambient business between two birds near the hero.
+  const startVignette = (playerPos: THREE.Vector3, count: number) => {
+    let a: WildBird | null = null;
+    let b: WildBird | null = null;
+    for (let i = 0; i < count && i < birds.length; i++) {
+      const bird = birds[i];
+      if (bird.heroMode !== HERO_NONE || bird.reaction !== REACT_NONE || bird.perched || bird.startleTimer > 0) continue;
+      const d = bird.position.distanceTo(playerPos);
+      if (d < 40 || d > 240 || bird.position.distanceTo(lastCameraPos) > BARK_RANGE - 20) continue;
+      // Only scenes the player can actually watch.
+      if (!inCameraView(bird.position.x, bird.position.y, bird.position.z, 0.8)) continue;
+      if (!a) a = bird;
+      else if (!b) b = bird;
+      else break;
+    }
+    if (!a) return;
+    const roll = Math.random();
+    if (!b || a.personality === "showoff" || roll < 0.3) {
+      a.reaction = REACT_LOOP;
+      a.reactionTimer = 6;
+      a.reactionX = a.position.x - Math.sin(a.yaw) * 14;
+      a.reactionZ = a.position.z - Math.cos(a.yaw) * 14;
+      a.reactionY = a.position.y;
+      a.orbitAngle = Math.atan2(a.position.z - a.reactionZ, a.position.x - a.reactionX);
+      vignetteLeft = 6;
+      tryBark(a, "vigLoop", true, true);
+    } else if (roll < 0.68) {
+      a.reaction = REACT_FLEE;
+      a.reactionTimer = 8;
+      a.reactionX = 0;
+      a.reactionPartner = b;
+      b.reaction = REACT_PURSUE;
+      b.reactionTimer = 8;
+      b.reactionPartner = a;
+      vignetteLeft = 8;
+      tryBark(a, "vigBicker", true, true, b);
+      queueBark(b, "vigBickerReply", 2.4, a);
+    } else {
+      a.reaction = REACT_PAIR_LEAD;
+      a.reactionTimer = 10;
+      // Heading away from the hero (forward is (-sin yaw, -cos yaw)), with a little spread.
+      a.reactionX = Math.atan2(-(a.position.x - playerPos.x), -(a.position.z - playerPos.z)) + (roll - 0.84) * 1.2;
+      a.reactionY = clamp(a.position.y + 15, 40, 300);
+      a.reactionPartner = b;
+      b.reaction = REACT_PAIR_WING;
+      b.reactionTimer = 10;
+      b.reactionPartner = a;
+      vignetteLeft = 10;
+      tryBark(a, "vigPair", true, true, b);
     }
   };
 
@@ -897,12 +1951,16 @@ export function createNpcFlock(
     flying,
     paused,
     reducedMotion,
+    resting,
+    playerSpecies,
   ) => {
     root.visible = flying && enabled;
     if (!flying || !enabled) return;
 
     if (!templatesStarted) ensureSpeciesTemplates();
     if (!initializedAroundPlayer) reseedAround(playerPos, playerYaw);
+    lastPlayerYaw = playerYaw;
+    lastCameraPos.copy(cameraPos);
     if (paused || dt <= 0) return;
 
     // Animate expanding 3D acoustic call rings and nest sky indicators.
@@ -951,12 +2009,141 @@ export function createNpcFlock(
       }
     }
 
-    // Autonomous bird-to-bird acoustic signaling: birds initiate spontaneous group activities!
     const count = activeBirdCount();
+    const fwdX = -Math.sin(playerYaw);
+    const fwdZ = -Math.cos(playerYaw);
+    const rightX = Math.cos(playerYaw);
+    const rightZ = -Math.sin(playerYaw);
+    hFwdX = fwdX;
+    hFwdZ = fwdZ;
+    hRightX = rightX;
+    hRightZ = rightZ;
+    globalBarkCooldown = Math.max(0, globalBarkCooldown - dt);
+    flushCooldown = Math.max(0, flushCooldown - dt);
+    vignetteLeft = Math.max(0, vignetteLeft - dt);
+
+    // Speech bubbles ride above their bird and fade with camera distance (no repaint here).
+    for (const bubble of bubbles) {
+      if (!bubble.active) continue;
+      const bird = bubble.bird;
+      if (!bird || bird.slot >= count) {
+        hideBubble(bubble);
+        continue;
+      }
+      const fresh = bubble.age === 0;
+      const camDist = bird.position.distanceTo(cameraPos);
+      if (bubble.hold > 0 && camDist > 120) {
+        // A reply from a bird still flying in: show it, but don't start its clock yet.
+        bubble.hold -= dt;
+        bubble.age = Math.min(bubble.age + dt, 0.3);
+      } else {
+        bubble.hold = 0;
+        bubble.age += dt;
+      }
+      if (bubble.age >= bubble.duration) {
+        hideBubble(bubble);
+        continue;
+      }
+      const near = bubble.reply ? 380 : BARK_RANGE;
+      const far = bubble.reply ? 650 : BARK_RANGE + 70;
+      const fade = Math.min(1, bubble.age / 0.2)
+        * Math.min(1, (bubble.duration - bubble.age) / 0.5)
+        * (1 - THREE.MathUtils.smoothstep(camDist, near, far));
+      bubble.sprite.visible = fade > 0.02;
+      bubble.material.opacity = fade;
+      // Constant on-screen size: with a ~58 deg FOV at 16:9 the view is ~1.86 x distance wide, so
+      // barks take ~22% and replies ~28% of the screen width (canvas incl. transparent margins).
+      // The label is UI: it eases toward its bird in camera space (so the hero's own speed adds no
+      // lag) and sizes from that eased distance, instead of copying every wingbeat and steering twitch.
+      bubbleTarget.set(bird.position.x - cameraPos.x, bird.position.y + 1.4 - cameraPos.y, bird.position.z - cameraPos.z);
+      bubbleError.copy(bubbleTarget).sub(bubble.offset).addScaledVector(bubble.drift, -dt);
+      if (fresh || dt <= 0 || bubbleError.length() > 12 + bubbleTarget.length() * 0.3) {
+        // First frame, or a camera cut / teleport: snap rather than sweep across the screen.
+        if (fresh || dt > 0) { bubble.offset.copy(bubbleTarget); bubble.drift.set(0, 0, 0); }
+      } else {
+        // Position-and-velocity follower: it tracks steady relative motion (a perched bird sliding
+        // past, a wingman holding station) exactly and only filters the frame-to-frame twitching.
+        const gain = 1 - Math.exp(-dt / BUBBLE_FOLLOW_TAU);
+        bubble.offset.addScaledVector(bubble.drift, dt).addScaledVector(bubbleError, gain);
+        bubble.drift.addScaledVector(bubbleError, (gain * gain) / ((2 - gain) * dt));
+      }
+      const width = Math.max(2.5, bubble.offset.length() * (bubble.reply ? 0.52 : 0.42));
+      bubble.sprite.scale.set(width, width * (BUBBLE_H / BUBBLE_W), 1);
+      bubble.sprite.position.copy(cameraPos).add(bubble.offset);
+    }
+
+    // Race: beacon pulse, hero finish check, timeout and the celebration loop.
+    if (race.active) {
+      const ringPulse = reducedMotion ? 1 : 1 + Math.sin(sceneTime * 3.1) * 0.08;
+      beaconRing.scale.setScalar(RACE_WIN_RADIUS * ringPulse);
+      beaconRingMat.opacity = reducedMotion ? 0.45 : 0.36 + Math.sin(sceneTime * 3.1) * 0.14;
+      beaconCoreMat.opacity = race.finished ? 0.5 : 0.34;
+      if (!race.finished) {
+        race.timeLeft -= dt;
+        if (Math.hypot(playerPos.x - race.x, playerPos.z - race.z) < RACE_WIN_RADIUS) finishRace(null);
+        else if (race.timeLeft <= 0) cancelRace();
+      } else {
+        race.celebrateLeft -= dt;
+        if (race.celebrateLeft <= 0) endRace();
+      }
+    }
+
+    // Thermal: a faint column and gently rising rings while it lasts.
+    if (thermal.active) {
+      thermal.age += dt;
+      thermal.timeLeft -= dt;
+      if (thermal.timeLeft <= 0) {
+        endThermal();
+      } else {
+        const envelope = Math.min(1, thermal.age / 1.5) * Math.min(1, thermal.timeLeft / 3);
+        thermalGroup.position.set(thermal.x, thermal.baseY, thermal.z);
+        thermalColumnMat.opacity = 0.06 * envelope;
+        for (let r = 0; r < thermalRings.length; r++) {
+          const ring = thermalRings[r];
+          if (reducedMotion) {
+            ring.visible = false;
+            continue;
+          }
+          const phase = (thermal.age * 0.16 + r / thermalRings.length) % 1;
+          ring.visible = true;
+          ring.position.y = phase * THERMAL_HEIGHT;
+          ring.scale.setScalar(THERMAL_RADIUS * (0.5 + phase * 0.35));
+          thermalRingMats[r].opacity = Math.sin(phase * Math.PI) * 0.2 * envelope;
+        }
+      }
+    }
+
+    // Share: the gift lands once the sharer has looped close round the hero for a moment.
+    if (pendingShare.bird) {
+      pendingShare.timer -= dt;
+      const sharer = pendingShare.bird;
+      if (sharer.position.distanceTo(playerPos) < 20) pendingShare.closeTime += dt;
+      if (pendingShare.closeTime > 2.2 || pendingShare.timer <= 0 || sharer.heroMode !== HERO_SHARE_LOOP) {
+        flushPendingShare(playerPos);
+        tryBark(sharer, "call_share", true);
+      }
+    }
+
+    if (queuedBark.bird) {
+      queuedBark.delay -= dt;
+      if (queuedBark.delay <= 0) {
+        const bird = queuedBark.bird;
+        queuedBark.bird = null;
+        if (bird.slot < count) tryBark(bird, queuedBark.trigger, true, false, queuedBark.partner);
+      }
+    }
+
+    // Autonomous bird-to-bird acoustic signaling: birds initiate spontaneous group activities,
+    // never touching birds that answer the hero or are busy reacting to it.
     autonomousCallCooldown -= dt;
     if (autonomousCallCooldown <= 0 && count > 0) {
-      autonomousCallCooldown = 11 + Math.random() * 7;
-      const nearby = birds.slice(0, count).filter((b) => !b.perched && b.position.distanceTo(playerPos) < 320);
+      autonomousCallCooldown = 7 + Math.random() * 5;
+      const nearby = birds.slice(0, count).filter((b) => (
+        !b.perched
+        && b.heroMode === HERO_NONE
+        && b.reaction === REACT_NONE
+        && b.position.distanceTo(playerPos) < 320
+      ));
       if (nearby.length >= 2) {
         const caller = nearby[Math.floor(Math.random() * nearby.length)];
         const callType: BirdCallType =
@@ -1007,20 +2194,61 @@ export function createNpcFlock(
       }
     }
 
-    const fwdX = -Math.sin(playerYaw);
-    const fwdZ = -Math.cos(playerYaw);
-    const rightX = Math.cos(playerYaw);
-    const rightZ = -Math.sin(playerYaw);
+    // Idle chatter: now and then a nearby bird (gossips most of all) says something in character.
+    idleBarkTimer -= dt;
+    if (idleBarkTimer <= 0) {
+      idleBarkTimer = 8 + Math.random() * 7;
+      let speaker: WildBird | null = null;
+      let bestScore = 0;
+      for (let i = 0; i < count && i < birds.length; i++) {
+        const bird = birds[i];
+        if (bird.heroMode === HERO_RACE || bird.barkCooldown > 0) continue;
+        if (bird.position.distanceTo(playerPos) > 120 || bird.position.distanceTo(cameraPos) > BARK_RANGE) continue;
+        if (!inCameraView(bird.position.x, bird.position.y + 2, bird.position.z, 0.85)) continue;
+        const score = Math.random() * (bird.personality === "gossip" ? 3 : 1);
+        if (score > bestScore) {
+          bestScore = score;
+          speaker = bird;
+        }
+      }
+      if (speaker) {
+        const roll = Math.random();
+        const trigger: BarkTrigger = ambienceWet && roll < 0.5 ? "rain"
+          : ambienceNight && roll < 0.5 ? "night"
+          : speaker.heroMode === HERO_SOAR ? "thermal"
+          : playerSpecies === "chil" && speaker.birdId === "crow" && roll < 0.7 ? "kiteHero"
+          : "idle";
+        tryBark(speaker, trigger);
+      }
+    }
+
+    // Ambient vignettes: one little scene at a time between two birds near the hero.
+    vignetteTimer -= dt;
+    if (vignetteTimer <= 0) {
+      vignetteTimer = 22 + Math.random() * 16;
+      if (vignetteLeft <= 0 && !resting) startVignette(playerPos, count);
+    }
+
     const wind = FOLIAGE_WIND_TARGET;
     const windScale = activeDirective.windSensitivity;
     const perches = (scene.userData.perches as Perch[] | undefined) ?? [];
     const focusLandmark = landmarkByKind(activeDirective.focusLandmark);
     const focusWorld = focusLandmark ? coordinatesToWorld(focusLandmark.lat, focusLandmark.lon) : null;
-    const playerFastPass = playerSpeed > 56 || playerVerticalSpeed < -8;
+    // A boost (54 m/s at full throttle) or a dive counts as a fast pass.
+    const playerFastPass = !resting && (playerSpeed > 46 || playerVerticalSpeed < -8);
+    const heroSteady = !resting && playerSpeed > 16 && playerSpeed < 50 && Math.abs(playerVerticalSpeed) < 4;
+    let tagBudget = 3 - tagAlongCount;
+    let mobBudget = 4 - mobCount;
+    let tagsThisFrame = 0;
+    let mobsThisFrame = 0;
+    let mobFed = false;
 
     for (let i = 0; i < birds.length; i++) {
       const bird = birds[i];
       if (i >= count) {
+        if (bird.heroMode !== HERO_NONE) releaseHero(bird);
+        if (bird.reaction !== REACT_NONE) endReaction(bird, 0);
+        bird.pendingBark = null;
         bird.group.visible = false;
         continue;
       }
@@ -1033,15 +2261,53 @@ export function createNpcFlock(
         bird.overrideTimer -= dt;
         if (bird.overrideTimer <= 0) bird.overrideBehavior = null;
       }
+      if (bird.heroMode !== HERO_NONE) {
+        bird.heroTimer -= dt;
+        if (bird.heroTimer <= 0) releaseHero(bird);
+      }
+      if (bird.reaction !== REACT_NONE) {
+        bird.reactionTimer -= dt;
+        const partner = bird.reactionPartner;
+        if (
+          bird.reactionTimer <= 0
+          || bird.heroMode !== HERO_NONE
+          || (partner !== null && (partner.reaction === REACT_NONE || partner.heroMode !== HERO_NONE || partner.slot >= count))
+          || ((bird.reaction === REACT_TAG || bird.reaction === REACT_MOB || bird.reaction === REACT_CHASE) && resting)
+        ) {
+          endReaction(bird, bird.reaction === REACT_TAG ? 25 : 18);
+        }
+      }
+      if (bird.reactionCooldown > 0) bird.reactionCooldown -= dt;
+      if (bird.barkCooldown > 0) bird.barkCooldown -= dt;
+      if (bird.pendingBark !== null) {
+        bird.pendingBarkTime -= dt;
+        if (
+          bird.pendingBarkTime <= 0
+          || tryBark(bird, bird.pendingBark, bird.pendingBarkPriority, bird.pendingBarkFeed, null, race.label)
+        ) {
+          bird.pendingBark = null;
+        }
+      }
+      const heroMode = bird.heroMode;
+      const heroLocked = heroMode !== HERO_NONE;
 
-      const baseBehavior: BirdBehavior = bird.overrideBehavior ?? dir?.behavior ?? ecology.defaultBehavior;
-      // Low energy gently nudges free-will birds to eat or soar/roost naturally.
-      const wantedBehavior: BirdBehavior = bird.energy < 24 ? "roost_perch" : baseBehavior;
+      let baseBehavior: BirdBehavior = bird.overrideBehavior ?? dir?.behavior ?? ecology.defaultBehavior;
+      // Only a seeded third of each species obeys a director's mass roost; the rest stay aloft.
+      if (baseBehavior === "roost_perch" && bird.overrideBehavior === null && !bird.roostEligible) {
+        baseBehavior = ecology.defaultBehavior;
+      }
+      // Low energy gently nudges free-will birds to eat or soar/roost naturally (never a hero call).
+      const wantedBehavior: BirdBehavior = !heroLocked && bird.energy < 24 ? "roost_perch" : baseBehavior;
       // With no roost in reach (water, parks), ride a thermal to recharge before searching again.
       if (bird.thermalRest > 0) bird.thermalRest = Math.max(0, bird.thermalRest - dt);
-      const behavior: BirdBehavior = wantedBehavior === "roost_perch" && bird.thermalRest > 0
+      let behavior: BirdBehavior = wantedBehavior === "roost_perch" && bird.thermalRest > 0
         ? "soar_thermal"
         : wantedBehavior;
+      if (heroLocked) {
+        behavior = heroMode === HERO_ROOST && bird.thermalRest > 0 ? "soar_thermal" : HERO_MODE_BEHAVIOR[heroMode];
+      } else if (bird.reaction !== REACT_NONE) {
+        behavior = REACTION_BEHAVIOR[bird.reaction];
+      }
       bird.activeBehavior = behavior;
       // A bird that gave up roosting releases its claimed spot for others.
       if (!bird.perched && bird.perchPoint && behavior !== "roost_perch") bird.perchPoint = null;
@@ -1052,7 +2318,15 @@ export function createNpcFlock(
       const distToPlayer = bird.position.distanceTo(playerPos);
       const aheadDot = dxPlayer * fwdX + dzPlayer * fwdZ;
 
-      if (flatDistToPlayer > 820 || (aheadDot < -360 && flatDistToPlayer > 460)) {
+      // Birds answering the hero or reacting to it are never teleported, unless absurdly far;
+      // racers never are (the race timeout bounds them).
+      const anchored = heroLocked || bird.reaction !== REACT_NONE;
+      const tooFar = anchored
+        ? heroMode !== HERO_RACE && flatDistToPlayer > 1500
+        : flatDistToPlayer > 820 || (aheadDot < -360 && flatDistToPlayer > 460);
+      if (tooFar) {
+        if (heroLocked) releaseHero(bird);
+        endReaction(bird, 0);
         placeBirdAhead(bird, playerPos, playerYaw, false);
       }
 
@@ -1067,6 +2341,7 @@ export function createNpcFlock(
           flockBag.food = Math.min(99, flockBag.food + 1);
           bird.energy = Math.min(100, bird.energy + 18);
           bird.carrying = "food";
+          if (Math.random() < 0.25) tryBark(bird, "found_food");
         } else if (behavior === "gather_twigs") {
           if (bird.carrying === "twigs") {
             const nest = nearestNest(bird.position.x, bird.position.z);
@@ -1090,10 +2365,12 @@ export function createNpcFlock(
             }
           } else {
             bird.carrying = "twigs";
+            if (Math.random() < 0.25) tryBark(bird, "found_twigs");
           }
         } else if (behavior === "collect_shinies") {
           flockBag.shinies = Math.min(99, flockBag.shinies + 1);
           bird.carrying = "shinies";
+          if (Math.random() < 0.25) tryBark(bird, "found_shinies");
         } else if (behavior === "share_trade" && bird.carrying) {
           bird.carrying = null;
           bird.energy = Math.min(100, bird.energy + 10);
@@ -1105,22 +2382,81 @@ export function createNpcFlock(
       if (bird.perched || behavior === "soar_thermal") {
         bird.energy = Math.min(100, bird.energy + dt * 3.4);
       } else {
-        bird.energy = Math.max(18, bird.energy - dt * (behavior === "aerial_play" ? 1.1 : 0.45));
+        bird.energy = Math.max(heroLocked ? 30 : 18, bird.energy - dt * (behavior === "aerial_play" ? 1.1 : 0.45));
       }
+      // Under a hero call energy never sags into the forced-roost band.
+      if (heroLocked && bird.energy < 30) bird.energy = 30;
 
-      if (distToPlayer < 48 && playerFastPass && bird.startleTimer <= 0 && bird.birdId !== "chil") {
+      // Moment-to-moment reactions to the hero, for free birds only.
+      if (!heroLocked && !bird.perched && bird.reaction === REACT_NONE && bird.reactionCooldown <= 0 && bird.startleTimer <= 0) {
+        const curiousCrow = bird.birdId === "crow" || bird.birdId === "tiya";
+        const bold = bird.personality === "cheeky" || bird.personality === "showoff";
+        if (playerSpecies === "chil" && bird.birdId === "crow" && flatDistToPlayer < 200 && !resting && mobBudget > 0) {
+          // Hero is a kite: crows mob it playfully instead of fleeing.
+          bird.reaction = REACT_MOB;
+          bird.reactionTimer = 8 + Math.random() * 4;
+          bird.reactionX = Math.atan2(dzPlayer, dxPlayer);
+          mobBudget--;
+          barkSoon(bird, "kiteHero", false, !mobFed && mobCount === 0, 6);
+          mobFed = true;
+        } else if (playerFastPass && curiousCrow && distToPlayer < 110 && (distToPlayer > 30 || bold)) {
+          // Dive-along / race-along: parakeets and crows chase alongside a boosting, diving hero.
+          const chance = bold ? 0.8 : bird.personality === "shy" ? 0.1 : 0.45;
+          if (Math.random() < chance) {
+            bird.reaction = REACT_CHASE;
+            bird.reactionTimer = 5 + Math.random() * 2.5;
+            if (Math.random() < 0.4) barkSoon(bird, "chase", false, false, 4);
+          } else {
+            bird.reactionCooldown = 8;
+          }
+        } else if (heroSteady && CURIOUS_SPECIES.has(bird.birdId) && flatDistToPlayer < 120 && Math.abs(bird.position.y - playerPos.y) < 60) {
+          // Tag-along: a curious bird joins as a loose wingman after a couple of steady seconds nearby.
+          bird.nearHeroTime += dt;
+          if (bird.nearHeroTime > 2 && tagBudget > 0) {
+            bird.nearHeroTime = 0;
+            if (seededUnit(bird.seed * 13.7 + Math.floor(sceneTime)) < PERSONALITY_TAG_CHANCE[bird.personality]) {
+              bird.reaction = REACT_TAG;
+              bird.reactionTimer = 10 + Math.random() * 10;
+              tagBudget--;
+              barkSoon(bird, "tagAlong", false, true, 8);
+            } else {
+              bird.reactionCooldown = 14;
+            }
+          }
+        } else {
+          bird.nearHeroTime = 0;
+        }
+      }
+      if (bird.reaction === REACT_TAG) tagsThisFrame++;
+      else if (bird.reaction === REACT_MOB) mobsThisFrame++;
+
+      // Startle: a fast pass scatters small birds, except those flying with or for the hero.
+      const startleImmune = heroLocked
+        || bird.reaction === REACT_TAG
+        || bird.reaction === REACT_CHASE
+        || bird.reaction === REACT_MOB;
+      if (bird.perched && !heroLocked && playerFastPass && flushCooldown <= 0
+        && flatDistToPlayer < 70 && playerPos.y < bird.position.y + 40) {
+        flushGroup(bird, count, playerPos);
+      } else if (!startleImmune && distToPlayer < 48 && playerFastPass && bird.startleTimer <= 0 && bird.birdId !== "chil") {
         bird.startleTimer = 4.2;
+        if (bird.reaction !== REACT_NONE) endReaction(bird);
         if (bird.perched) {
           bird.perched = false;
           bird.perchPoint = null;
           bird.perchCooldown = 14;
           bird.position.y += 2.2;
           bird.verticalSpeed = 8;
+        } else if (distToPlayer < 30 && (bird.personality === "grumpy" || Math.random() < 0.35)) {
+          tryBark(bird, "buzzed", false, bird.personality === "grumpy");
         }
       }
 
       if (bird.perched && bird.perchPoint) {
-        if ((behavior !== "roost_perch" && bird.energy > 68) || distToPlayer < 56) {
+        // Hero-called roosters hold their roof; and a perched hero never shoos its neighbours.
+        const holdRoost = heroMode === HERO_ROOST;
+        const crowded = !resting && distToPlayer < 56;
+        if (!holdRoost && ((behavior !== "roost_perch" && bird.energy > 68) || crowded)) {
           bird.perched = false;
           bird.perchPoint = null;
           bird.perchCooldown = 12;
@@ -1147,6 +2483,8 @@ export function createNpcFlock(
         }
       }
 
+      const layered = heroLocked || bird.reaction !== REACT_NONE;
+
       // Natural Boids separation, alignment, cohesion.
       sep.set(0, 0, 0);
       align.set(0, 0, 0);
@@ -1158,6 +2496,8 @@ export function createNpcFlock(
         if (i === j) continue;
         const other = birds[j];
         if (other.perched) continue;
+        // Formation slots are only ~5 m apart: let the slots, not separation, space the V.
+        if (heroMode === HERO_GATHER && other.heroMode === HERO_GATHER) continue;
         const dx = bird.position.x - other.position.x;
         const dy = bird.position.y - other.position.y;
         const dz = bird.position.z - other.position.z;
@@ -1179,25 +2519,287 @@ export function createNpcFlock(
       }
 
       steer.set(0, 0, 0);
-      if (sepCount > 0) steer.addScaledVector(sep, 26 / sepCount);
-      if (sameCount > 0) {
+      if (sepCount > 0 && !layered) steer.addScaledVector(sep, 26 / sepCount);
+      if (sameCount > 0 && !layered) {
         align.multiplyScalar(1 / sameCount);
         coh.multiplyScalar(1 / sameCount).sub(bird.position);
         steer.addScaledVector(align, 0.32 * (dir?.cohesion ?? 0.9));
         steer.addScaledVector(coh, 0.14 * (dir?.cohesion ?? 0.9));
       }
 
-      const speedMin = ecology.speedRange[0] * (dir?.speedScale ?? 1);
-      const speedMax = ecology.speedRange[1] * (dir?.speedScale ?? 1);
+      // Hero calls ignore the director's speed scaling.
+      const speedScale = heroLocked ? 1 : (dir?.speedScale ?? 1);
+      const speedMin = ecology.speedRange[0] * speedScale;
+      const speedMax = ecology.speedRange[1] * speedScale;
       let targetSpeed = (speedMin + speedMax) * 0.5;
       const baseAlt = (ecology.preferredAlt[0] + ecology.preferredAlt[1]) * 0.5 + (dir?.altitudeOffset ?? 0);
       let targetAlt = clamp(baseAlt + Math.sin(sceneTime * 0.35 + bird.seed * 3) * 14, 24, 960);
 
-      const effectiveBehavior: BirdBehavior = bird.startleTimer > 0 ? "scatter_evade" : behavior;
+      const effectiveBehavior: BirdBehavior = bird.startleTimer > 0 && !layered ? "scatter_evade" : behavior;
 
-      if (effectiveBehavior === "roost_perch" && bird.perchCooldown <= 0) {
+      // Tuning for layered (hero-call / reaction) flight; plain behaviours keep the old feel.
+      let custom = false;
+      let maxTurnRate = effectiveBehavior === "scatter_evade" ? 2.4 : effectiveBehavior === "aerial_play" ? 1.9 : 1.3;
+      let yawGain = 2.3;
+      let speedResponse = 2.6;
+      let vertGain = 0.9;
+      let vertMin = -11;
+      let vertMax = 14;
+      let vertFeed = 0;
+      let vertResponse = 3.4;
+      let minSpeed = 0;
+      let maxSpeed = 200;
+      let relaxRoof = false;
+      let closePush = true;
+
+      if (heroLocked && heroMode !== HERO_ROOST) {
+        custom = true;
+        closePush = false;
+        if (heroMode === HERO_GATHER || heroMode === HERO_SHARE || heroMode === HERO_ESCORT || heroMode === HERO_SHARE_LOOP) {
+          const k = Math.max(0, bird.heroSlot);
+          const row = Math.floor(k / 2);
+          if (resting || playerSpeed < 6) {
+            // Hero perched: wheel in a loose ring out in front of it, where the perched chase
+            // camera (4.2 m behind, looking along the hero's heading) can see them.
+            bird.heroPhase += dt * 0.55;
+            const ang = bird.heroPhase + k * 0.7;
+            const r = 8 + row * 2.5;
+            const gx = playerPos.x + fwdX * 28 + Math.cos(ang) * r;
+            const gz = playerPos.z + fwdZ * 28 + Math.sin(ang) * r;
+            steer.x = (gx - bird.position.x) * 0.8 - Math.sin(ang) * 14;
+            steer.z = (gz - bird.position.z) * 0.8 + Math.cos(ang) * 14;
+            targetSpeed = 18;
+            targetAlt = playerPos.y + 6 + row;
+            bird.slotError = 0;
+            maxTurnRate = 2.4;
+            minSpeed = 14;
+            maxSpeed = FORMATION_MAX_SPEED;
+          } else {
+            // Every slot sits AHEAD of the hero: the chase camera is only ~5-6.5 m behind it
+            // (FOV ~55-61 deg, 16:9), so anything level with or behind the hero is off screen.
+            let lateral: number;
+            let ahead: number;
+            let lift: number;
+            if (heroMode === HERO_ESCORT) {
+              // Reply speaker: ahead and to the right, a touch above, bubble clear of centre.
+              lateral = 5;
+              ahead = 9;
+              lift = 0.8;
+            } else if (heroMode === HERO_SHARE_LOOP) {
+              // A small loop centred a few metres in front of the hero.
+              bird.heroPhase += dt * 2.1;
+              lateral = Math.cos(bird.heroPhase) * 4.5;
+              ahead = 9 + Math.sin(bird.heroPhase) * 4.5;
+              lift = 1.2 + (reducedMotion ? 0 : Math.sin(bird.heroPhase * 0.5));
+            } else if (heroMode === HERO_SHARE) {
+              lateral = (k % 2 === 0 ? -1 : 1) * (7 + 3 * row);
+              ahead = 14 + 4 * row;
+              lift = 2.5;
+            } else {
+              // Gather wedge: hero at the rear point, slot k alternating left/right, each row
+              // further ahead, wider and a little higher so the birds read against the sky.
+              lateral = (k % 2 === 0 ? -1 : 1) * (3.5 + 3 * row);
+              ahead = 5 + 5 * row;
+              lift = 0.6 + 0.6 * row;
+              if (bird.heroTimer < 3) {
+                // Peel away gracefully over the last few seconds: fan out, forward and up.
+                const peel = 3 - bird.heroTimer;
+                lateral *= 1 + peel * 0.9;
+                ahead += peel * 4;
+                lift += peel * 3;
+              }
+            }
+            const slotX = playerPos.x + fwdX * ahead + rightX * lateral;
+            const slotZ = playerPos.z + fwdZ * ahead + rightZ * lateral;
+            const slotY = playerPos.y + lift;
+            const gap = Math.hypot(slotX - bird.position.x, slotZ - bird.position.z);
+            const catchUp = gap > 120 ? 60 : 30;
+            targetSpeed = steerToSlot(bird, slotX, slotZ, playerSpeed, heroMode === HERO_SHARE_LOOP ? 1.1 : 0.75, catchUp);
+            targetAlt = slotY;
+            vertFeed = playerVerticalSpeed;
+            bird.slotError = heroMode === HERO_GATHER ? Math.hypot(gap, slotY - bird.position.y) : 0;
+            maxTurnRate = 3;
+            yawGain = 4.2;
+            speedResponse = 4.5;
+            minSpeed = 12;
+            maxSpeed = gap > 120 ? SUMMON_MAX_SPEED : FORMATION_MAX_SPEED;
+          }
+          vertGain = 1.4;
+          vertMin = -26;
+          vertMax = 24;
+          vertResponse = 5.5;
+          relaxRoof = true;
+        } else if (heroMode === HERO_SOAR) {
+          const lane = Math.max(0, bird.heroSlot);
+          const radius = 26 + (lane % 4) * 14;
+          const cx = thermal.active ? thermal.x : bird.thermalCenterX;
+          const cz = thermal.active ? thermal.z : bird.thermalCenterZ;
+          const toCenter = Math.hypot(cx - bird.position.x, cz - bird.position.z);
+          targetSpeed = clamp(speedMin * 1.05, 20, 30);
+          bird.heroPhase += dt * (targetSpeed / radius);
+          const goalX = cx + Math.cos(bird.heroPhase) * radius;
+          const goalZ = cz + Math.sin(bird.heroPhase) * radius;
+          steer.x = (goalX - bird.position.x) * 0.6 - Math.sin(bird.heroPhase) * targetSpeed * 0.6;
+          steer.z = (goalZ - bird.position.z) * 0.6 + Math.cos(bird.heroPhase) * targetSpeed * 0.6;
+          const top = (thermal.active ? thermal.baseY : bird.position.y) + THERMAL_HEIGHT - 10;
+          targetAlt = toCenter > radius + 40
+            ? Math.max(bird.position.y, playerPos.y - 10)
+            : Math.min(bird.position.y + 6, top);
+          if (toCenter > radius + 40) targetSpeed = clamp(speedMax * 1.1, 30, 48);
+          maxTurnRate = 1.9;
+          vertMax = 8;
+        } else if (heroMode === HERO_RACE) {
+          if (!race.finished) {
+            const dx = race.x - bird.position.x;
+            const dz = race.z - bird.position.z;
+            const d = Math.max(0.1, Math.hypot(dx, dz));
+            if (race.active && d < RACE_WIN_RADIUS) finishRace(bird);
+            steer.x = (dx / d) * bird.raceSpeed;
+            steer.z = (dz / d) * bird.raceSpeed;
+            targetSpeed = bird.raceSpeed;
+            targetAlt = d < 250 ? race.y + 12 : clamp(bird.position.y, race.y + 12, race.y + 160);
+          } else {
+            // Victory laps round the target before the racers disperse.
+            bird.heroPhase += dt * 1.3;
+            const ang = bird.heroPhase + bird.heroSlot * 1.05;
+            const r = 34 + (bird.heroSlot % 3) * 8;
+            const gx = race.x + Math.cos(ang) * r;
+            const gz = race.z + Math.sin(ang) * r;
+            steer.x = (gx - bird.position.x) * 0.6 - Math.sin(ang) * 20;
+            steer.z = (gz - bird.position.z) * 0.6 + Math.cos(ang) * 20;
+            targetAlt = race.y + 25 + (reducedMotion ? 0 : Math.sin(ang * 2 + bird.heroSlot) * 8);
+            targetSpeed = 30;
+          }
+          maxTurnRate = 2.2;
+          speedResponse = 2;
+          maxSpeed = 60;
+          vertMin = -16;
+          vertMax = 16;
+        }
+      } else if (!heroLocked && bird.reaction !== REACT_NONE) {
+        custom = true;
+        const reaction = bird.reaction;
+        const partner = bird.reactionPartner;
+        if (reaction === REACT_TAG || reaction === REACT_CHASE || reaction === REACT_MOB) {
+          closePush = false;
+          // Positions are ahead of the hero so the chase camera actually sees them.
+          let lateral: number;
+          let ahead: number;
+          let lift: number;
+          let gain: number;
+          let catchUp: number;
+          if (reaction === REACT_TAG) {
+            lateral = bird.wingSide * (5 + bird.formationRank * 2 + (bird.personality === "shy" ? 3 : 0));
+            ahead = 10 + bird.formationRank * 3;
+            lift = 2.5 + bird.formationRank * 0.3;
+            if (bird.reactionTimer < 2.5) {
+              const peel = 2.5 - bird.reactionTimer;
+              lateral *= 1 + peel * 0.8;
+              lift += peel * 3;
+            }
+            gain = 0.45;
+            catchUp = 26;
+            maxTurnRate = 2.4;
+            yawGain = 3.2;
+            speedResponse = 3.4;
+            maxSpeed = 70;
+            vertFeed = playerVerticalSpeed * 0.6;
+          } else if (reaction === REACT_CHASE) {
+            lateral = bird.wingSide * (4 + bird.formationRank * 1.8);
+            ahead = 5 + bird.formationRank * 2.5;
+            lift = 1 + bird.formationRank * 0.3;
+            gain = 0.8;
+            catchUp = 40;
+            maxTurnRate = 2.8;
+            yawGain = 4;
+            speedResponse = 4.2;
+            maxSpeed = 78;
+            vertFeed = playerVerticalSpeed;
+          } else {
+            // Crows mobbing a kite hero wheel round a point 14 m ahead of it.
+            bird.reactionX += dt * 1.7;
+            const r = 5 + bird.formationRank;
+            lateral = Math.cos(bird.reactionX) * r;
+            ahead = 14 + Math.sin(bird.reactionX) * r;
+            lift = 2 + (reducedMotion ? 0 : Math.sin(bird.reactionX * 1.5) * 2);
+            gain = 0.9;
+            catchUp = 40;
+            maxTurnRate = 3;
+            yawGain = 4;
+            speedResponse = 4;
+            maxSpeed = 76;
+            vertFeed = playerVerticalSpeed * 0.8;
+          }
+          const slotX = playerPos.x + fwdX * ahead + rightX * lateral;
+          const slotZ = playerPos.z + fwdZ * ahead + rightZ * lateral;
+          targetSpeed = steerToSlot(bird, slotX, slotZ, Math.max(playerSpeed, 14), gain, catchUp);
+          targetAlt = playerPos.y + lift;
+          minSpeed = 14;
+          vertGain = 1.2;
+          vertMin = -22;
+          vertMax = 22;
+          vertResponse = 5;
+          relaxRoof = true;
+        } else if (reaction === REACT_FLEE) {
+          bird.reactionX += dt;
+          const goalX = playerPos.x + fwdX * 90 + rightX * Math.sin(bird.reactionX * 1.6) * 70;
+          const goalZ = playerPos.z + fwdZ * 90 + rightZ * Math.sin(bird.reactionX * 1.6) * 70;
+          steer.x = (goalX - bird.position.x) * 0.5;
+          steer.z = (goalZ - bird.position.z) * 0.5;
+          targetSpeed = speedMax * 1.12;
+          targetAlt = clamp(playerPos.y + 8 + Math.sin(bird.reactionX * 2.2) * 10, 30, 600);
+          maxTurnRate = 2.6;
+        } else if (reaction === REACT_PURSUE && partner) {
+          const goalX = partner.position.x + partner.velocity.x * 0.6;
+          const goalZ = partner.position.z + partner.velocity.z * 0.6;
+          const gap = Math.hypot(goalX - bird.position.x, goalZ - bird.position.z);
+          steer.x = goalX - bird.position.x;
+          steer.z = goalZ - bird.position.z;
+          targetSpeed = clamp(partner.speed * 1.06 + (gap > 20 ? 6 : 0), speedMin, speedMax * 1.3);
+          targetAlt = partner.position.y;
+          maxTurnRate = 2.6;
+        } else if (reaction === REACT_LOOP) {
+          bird.orbitAngle += dt * 2.3;
+          const goalX = bird.reactionX + Math.cos(bird.orbitAngle) * 14;
+          const goalZ = bird.reactionZ + Math.sin(bird.orbitAngle) * 14;
+          steer.x = (goalX - bird.position.x) * 0.9 - Math.sin(bird.orbitAngle) * 22;
+          steer.z = (goalZ - bird.position.z) * 0.9 + Math.cos(bird.orbitAngle) * 22;
+          targetAlt = bird.reactionY + Math.sin(bird.orbitAngle) * 12;
+          targetSpeed = 30;
+          maxTurnRate = 3.2;
+          vertMin = -18;
+          vertMax = 18;
+        } else if (reaction === REACT_PAIR_LEAD) {
+          steer.x = -Math.sin(bird.reactionX) * 30;
+          steer.z = -Math.cos(bird.reactionX) * 30;
+          targetAlt = bird.reactionY;
+          targetSpeed = speedMax;
+        } else if (reaction === REACT_PAIR_WING && partner) {
+          const pfX = -Math.sin(partner.yaw);
+          const pfZ = -Math.cos(partner.yaw);
+          const slotX = partner.position.x + -pfZ * 6 - pfX * 3;
+          const slotZ = partner.position.z + pfX * 6 - pfZ * 3;
+          steer.x = partner.velocity.x + (slotX - bird.position.x) * 0.8;
+          steer.z = partner.velocity.z + (slotZ - bird.position.z) * 0.8;
+          targetSpeed = clamp(Math.hypot(steer.x, steer.z), speedMin, speedMax * 1.4);
+          targetAlt = partner.position.y;
+          maxTurnRate = 2.4;
+        }
+      } else if (effectiveBehavior === "roost_perch" && bird.perchCooldown <= 0) {
         if (!bird.perchPoint) {
-          bird.perchPoint = findNearbyRoofPerch(grid, perches, bird, count);
+          if (heroMode === HERO_ROOST) {
+            // Roost near the hero; when the hero is itself perched, the first few settle close by.
+            // ...searching around a point 25 m ahead of it, inside the perched camera's view.
+            const closeBy = resting && bird.heroSlot < 4;
+            bird.perchPoint = closeBy
+              ? findNearbyRoofPerch(grid, perches, bird, count, playerPos.x + fwdX * 25, playerPos.z + fwdZ * 25, 40, playerPos)
+              : findNearbyRoofPerch(grid, perches, bird, count, playerPos.x, playerPos.z, 175, resting ? playerPos : null);
+            if (!bird.perchPoint && closeBy) {
+              bird.perchPoint = findNearbyRoofPerch(grid, perches, bird, count, playerPos.x, playerPos.z, 175, playerPos);
+            }
+          } else {
+            bird.perchPoint = findNearbyRoofPerch(grid, perches, bird, count);
+          }
           if (!bird.perchPoint) bird.thermalRest = THERMAL_REST_SECONDS;
         }
         if (bird.perchPoint) {
@@ -1207,6 +2809,8 @@ export function createNpcFlock(
           const perchDist = Math.hypot(toX, toY, toZ);
           if (perchDist < 6.5) {
             bird.perched = true;
+            // Hero-called roosters sit the full hold from the moment they land.
+            if (heroMode === HERO_ROOST) bird.heroTimer = ROOST_HERO_SECONDS;
             bird.speed = 0;
             bird.verticalSpeed = 0;
             continue;
@@ -1214,7 +2818,8 @@ export function createNpcFlock(
           steer.x += toX * 0.45;
           steer.z += toZ * 0.45;
           targetAlt = bird.perchPoint.y + 3;
-          targetSpeed = clamp(perchDist * 0.75, 11, speedMin);
+          targetSpeed = clamp(perchDist * 0.75, 11, Math.max(speedMin, heroMode === HERO_ROOST ? 30 : 0));
+          if (heroMode === HERO_ROOST) closePush = false;
         }
       } else if (effectiveBehavior === "flock_player" || effectiveBehavior === "share_trade") {
         const rank = bird.formationRank;
@@ -1226,7 +2831,7 @@ export function createNpcFlock(
         steer.z += (slotZ - bird.position.z) * 0.55 + fwdZ * 16;
         targetAlt = clamp(playerPos.y + 2 + rank * 1.4 + bob, 26, 1_050);
         const gap = Math.hypot(slotX - bird.position.x, slotZ - bird.position.z);
-        targetSpeed = clamp(playerSpeed + clamp((gap - 12) * 0.45, -8, 22), 20, 64);
+        targetSpeed = clamp(playerSpeed + clamp((gap - 12) * 0.45, -8, 22), 20, 70);
       } else if (effectiveBehavior === "gather_twigs") {
         const nest = nearestNest(playerPos.x, playerPos.z);
         const distNest = Math.hypot(nest.position.x - bird.position.x, nest.position.z - bird.position.z);
@@ -1308,9 +2913,13 @@ export function createNpcFlock(
         targetAlt = clamp(THREE.MathUtils.lerp(baseAlt, playerPos.y, 0.3), 28, 300);
       }
 
+      // Light separation for layered birds (formation mates already skipped in the boids pass).
+      if (layered && sepCount > 0) steer.addScaledVector(sep, 6 / sepCount);
+
       const affinity = dir?.playerAffinity ?? 0;
       if (
-        effectiveBehavior !== "flock_player"
+        !layered
+        && effectiveBehavior !== "flock_player"
         && effectiveBehavior !== "share_trade"
         && effectiveBehavior !== "scatter_evade"
         && effectiveBehavior !== "roost_perch"
@@ -1322,7 +2931,7 @@ export function createNpcFlock(
         steer.z += ((playerPos.z + fwdZ * 45 - bird.position.z) / flatDistToPlayer) * affinity * 12;
       }
 
-      if (distToPlayer < 11 && distToPlayer > 0.01) {
+      if (closePush && distToPlayer < 11 && distToPlayer > 0.01) {
         const push = (11 - distToPlayer) * 4.5;
         steer.x += (dxPlayer / distToPlayer) * push;
         steer.z += (dzPlayer / distToPlayer) * push;
@@ -1336,11 +2945,11 @@ export function createNpcFlock(
         ? Math.atan2(-desiredVel.x, -desiredVel.z)
         : bird.yaw;
       const yawErr = wrapAngle(desiredYaw - bird.yaw);
-      const maxTurnRate = effectiveBehavior === "scatter_evade" ? 2.4 : effectiveBehavior === "aerial_play" ? 1.9 : 1.3;
-      const yawDelta = clamp(yawErr * 2.3, -maxTurnRate, maxTurnRate) * dt;
+      const yawDelta = clamp(yawErr * yawGain, -maxTurnRate, maxTurnRate) * dt;
       bird.yaw = wrapAngle(bird.yaw + yawDelta);
 
-      bird.speed = THREE.MathUtils.lerp(bird.speed, targetSpeed, 1 - Math.exp(-2.6 * dt));
+      if (custom) targetSpeed = clamp(targetSpeed, minSpeed, maxSpeed);
+      bird.speed = THREE.MathUtils.lerp(bird.speed, targetSpeed, 1 - Math.exp(-speedResponse * dt));
 
       const lookX = bird.position.x - Math.sin(bird.yaw) * 28;
       const lookZ = bird.position.z - Math.cos(bird.yaw) * 28;
@@ -1348,11 +2957,14 @@ export function createNpcFlock(
         rooftopClearance(grid, bird.position.x, bird.position.z),
         rooftopClearance(grid, lookX, lookZ),
       );
+      // Layered flight follows the hero low over roofs: clearance top+6 instead of top+10.
+      const roofFloor = relaxRoof ? minRoofY - 4 : minRoofY;
       const safeAlt = effectiveBehavior === "skim_water" && openWater(bird.position.x, bird.position.z)
         ? Math.max(targetAlt, 8)
-        : Math.max(targetAlt, minRoofY);
-      const desiredVertical = clamp((safeAlt - bird.position.y) * 0.9, -11, 14);
-      bird.verticalSpeed = THREE.MathUtils.lerp(bird.verticalSpeed, desiredVertical, 1 - Math.exp(-3.4 * dt));
+        : Math.max(targetAlt, roofFloor);
+      const feed = safeAlt === targetAlt ? vertFeed : Math.max(0, vertFeed);
+      const desiredVertical = clamp((safeAlt - bird.position.y) * vertGain + feed, vertMin, vertMax);
+      bird.verticalSpeed = THREE.MathUtils.lerp(bird.verticalSpeed, desiredVertical, 1 - Math.exp(-vertResponse * dt));
 
       const vx = -Math.sin(bird.yaw) * bird.speed;
       const vz = -Math.cos(bird.yaw) * bird.speed;
@@ -1375,7 +2987,9 @@ export function createNpcFlock(
 
       if (visibleInRange && bird.mixer && bird.flapAction && bird.glideAction && bird.restAction) {
         const climbDrive = clamp(bird.verticalSpeed / 7.5, 0, 1);
-        const burst = effectiveBehavior === "scatter_evade" ? 0.55 : effectiveBehavior === "soar_thermal" ? -0.1 : 0;
+        const burst = effectiveBehavior === "scatter_evade" || (custom && bird.speed > 45)
+          ? 0.55
+          : effectiveBehavior === "soar_thermal" ? -0.1 : 0;
         const cadence = reducedMotion
           ? 0
           : Math.max(0, Math.sin(sceneTime * (1.35 + spec.flapRate * 0.85) + bird.seed * 4.7) - 0.32) * 1.15;
@@ -1389,6 +3003,8 @@ export function createNpcFlock(
         bird.mixer.update(dt);
       }
     }
+    tagAlongCount = tagsThisFrame;
+    mobCount = mobsThisFrame;
   };
 
   const getSnapshots = (playerPos: THREE.Vector3): NpcBirdSnapshot[] => {
@@ -1453,6 +3069,99 @@ export function createNpcFlock(
 
   const drainEvents = () => eventQueue.splice(0);
 
+  // On-demand diagnostics (allocates; never called per frame).
+  const getDebugState = (playerPos: THREE.Vector3): NpcDebugState => {
+    const count = activeBirdCount();
+    let responders = 0;
+    let secondsLeft = 0;
+    let formationCount = 0;
+    let slotErrorSum = 0;
+    let slotErrorMax = 0;
+    let perched = 0;
+    let roosting = 0;
+    let tagAlongs = 0;
+    let climbers = 0;
+    let racers = 0;
+    let formationInView = 0;
+    for (let i = 0; i < count && i < birds.length; i++) {
+      const bird = birds[i];
+      if (bird.heroMode === HERO_GATHER && inCameraView(bird.position.x, bird.position.y, bird.position.z, 1)) {
+        formationInView++;
+      }
+      if (bird.heroMode !== HERO_NONE && HERO_MODE_CALL[bird.heroMode] === lastHeroCall) {
+        responders++;
+        secondsLeft = Math.max(secondsLeft, bird.heroTimer);
+      }
+      if (bird.heroMode === HERO_GATHER) {
+        formationCount++;
+        slotErrorSum += bird.slotError;
+        slotErrorMax = Math.max(slotErrorMax, bird.slotError);
+      }
+      if (bird.heroMode === HERO_RACE) racers++;
+      if (bird.perched) perched++;
+      if (bird.activeBehavior === "roost_perch") roosting++;
+      if (bird.reaction === REACT_TAG) tagAlongs++;
+      if (
+        bird.heroMode === HERO_SOAR
+        && thermal.active
+        && Math.hypot(bird.position.x - thermal.x, bird.position.z - thermal.z) < THERMAL_RADIUS + 20
+      ) climbers++;
+    }
+    let visibleBubbles = 0;
+    for (const bubble of bubbles) if (bubble.active && bubble.sprite.visible) visibleBubbles++;
+    const speaker = replySpeaker;
+    const speakerVisible = speaker !== null
+      && inCameraView(speaker.position.x, speaker.position.y, speaker.position.z, 1);
+    let replyBubble: SpeechBubble | null = null;
+    for (const bubble of bubbles) {
+      if (bubble.active && bubble.reply && !bubble.thinking && bubble.bird === speaker) replyBubble = bubble;
+    }
+    let replyBubbleInView: boolean | null = null;
+    if (replyBubble && speaker) {
+      // Check the bubble sprite's bottom corners and top centre (sprite is anchored at its bottom).
+      const w = replyBubble.sprite.scale.x;
+      const h = replyBubble.sprite.scale.y;
+      const bx = replyBubble.sprite.position.x;
+      const by = replyBubble.sprite.position.y;
+      const bz = replyBubble.sprite.position.z;
+      replyBubbleInView = inCameraView(bx - hRightX * w * 0.5, by, bz - hRightZ * w * 0.5, 1)
+        && inCameraView(bx + hRightX * w * 0.5, by, bz + hRightZ * w * 0.5, 1)
+        && inCameraView(bx, by + h, bz, 1);
+    }
+    const round1 = (value: number) => Math.round(value * 10) / 10;
+    return {
+      heroCall: lastHeroCall && responders > 0
+        ? { type: lastHeroCall, responders, secondsLeft: round1(secondsLeft) }
+        : null,
+      formation: {
+        count: formationCount,
+        meanSlotError: formationCount > 0 ? round1(slotErrorSum / formationCount) : 0,
+        maxSlotError: round1(slotErrorMax),
+        inView: formationInView,
+      },
+      race: raceEverStarted
+        ? {
+            active: race.active && !race.finished,
+            target: race.label ?? "beacon",
+            targetDistance: Math.round(Math.hypot(playerPos.x - race.x, playerPos.z - race.z)),
+            racers,
+            winner: race.winnerName,
+          }
+        : null,
+      thermal: thermal.active
+        ? { active: true, lift: round1(getHeroLift(playerPos)), climbers }
+        : null,
+      perched,
+      roosting,
+      tagAlongs,
+      bubbles: visibleBubbles,
+      lastBark,
+      lastReply: lastReply ? { ...lastReply, inView: speakerVisible } : null,
+      speakerInView: replyBubble ? speakerVisible : null,
+      replyBubbleInView,
+    };
+  };
+
   const dispose = () => {
     disposed = true;
     for (const bird of birds) {
@@ -1479,6 +3188,18 @@ export function createNpcFlock(
     }
     ringGeom.dispose();
     for (const ring of rings) ring.mesh.material.dispose();
+    for (const bubble of bubbles) {
+      bubble.texture.dispose();
+      bubble.material.dispose();
+    }
+    beaconOuterGeom.dispose();
+    beaconCoreGeom.dispose();
+    beaconOuterMat.dispose();
+    beaconCoreMat.dispose();
+    beaconRingMat.dispose();
+    thermalColumnGeom.dispose();
+    thermalColumnMat.dispose();
+    for (const mat of thermalRingMats) mat.dispose();
     scene.remove(root);
   };
 
@@ -1493,6 +3214,10 @@ export function createNpcFlock(
     relabel,
     getSnapshots,
     getEconomy,
+    getHeroLift,
+    showThinking,
+    setAmbience,
+    getDebugState,
     drainEvents,
     dispose,
   };

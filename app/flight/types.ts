@@ -2,7 +2,8 @@ import type { createFrameSamples } from "./frame-samples";
 import type { Conditions } from "../atmosphere/seasons";
 import type { Lens } from "./photography";
 import type { CameraMode } from "./camera-mode";
-import type { BirdBehavior, BirdCallType, FlockDensity, FlockEconomySnapshot, FlockFeedEvent, NpcBirdSnapshot, WildlifeDirective } from "./npc-types";
+import type { BirdId } from "./birds";
+import type { BirdBehavior, BirdCallType, FlockDensity, FlockEconomySnapshot, FlockFeedEvent, NpcBirdSnapshot, NpcDebugState, NpcSpeaker, WildlifeDirective } from "./npc-types";
 import type { LandmarkModuleStats } from "../world/landmark-data";
 
 // Discrete flight verbs, shared by the keyboard handler and the touch HUD so both
@@ -28,8 +29,13 @@ export type FlightActions = {
   readNpcSnapshots: () => NpcBirdSnapshot[];
   readNpcEconomy: () => FlockEconomySnapshot;
   drainNpcEvents: () => FlockFeedEvent[];
-  applyNpcDirective: (directive: WildlifeDirective) => void;
-  emitHeroCall: (callType: BirdCallType) => number;
+  /** `heroReply` marks a directive answering the hero's message: one named bird then speaks it. */
+  applyNpcDirective: (directive: WildlifeDirective, heroReply?: boolean) => NpcSpeaker | null;
+  /** Shows a "…" bubble over the bird most likely to answer while a message is in flight. */
+  npcThinking: (target: BirdId | "all") => void;
+  /** Night and rain colour what the wild birds grumble about. */
+  setNpcAmbience: (night: boolean, wet: boolean) => void;
+  emitHeroCall: (callType: BirdCallType, quiet?: boolean) => number;
   setNpcsEnabled: (enabled: boolean) => void;
   setNpcDensity: (density: FlockDensity) => void;
 };
@@ -66,6 +72,6 @@ export type BirdFlightWindow = Window & {
       count: number;
       nearbyCount: number;
       behaviors: Record<string, BirdBehavior>;
-    };
+    } & NpcDebugState;
   };
 };

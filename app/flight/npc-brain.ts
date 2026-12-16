@@ -169,19 +169,20 @@ export function generateLocalWildlifeDirective(
   let observationBn = `${areaBn}-এর আকাশে চিল উষ্ণ হাওয়ায় ভাসছে, কাক চকচকে জিনিস খুঁজছে আর শালিক বাসার খড়কুটো জমিয়ে নিচ্ছে।`;
 
   if (stormy || night) {
+    // Only the small songbirds turn in (and the flock applies even that to a seeded subset);
+    // crows, kites and parakeets keep the sky busy so night and rain never feel empty.
     directives.doel.behavior = "roost_perch";
     directives.shalik.behavior = "roost_perch";
-    directives.tiya.behavior = "roost_perch";
     if (night) directives.machhranga.behavior = "roost_perch";
     groupPlan = {
       initiator: "doel",
-      participants: ["doel", "shalik", "tiya"],
+      participants: night ? ["doel", "shalik", "machhranga"] : ["doel", "shalik"],
       callType: "roost",
       activity: "roost_perch",
       targetLandmark: null,
       resourceFocus: null,
-      summaryEn: `Magpie-robins called nearby flocks to roost together on sheltered roofs over ${areaEn}.`,
-      summaryBn: `দোয়েল ডেকে আশেপাশের পাখিদের ${areaBn}-এর নিরাপদ ছাদ ও গাছে একসাথে বিশ্রামে নামাল।`,
+      summaryEn: `Magpie-robins and mynas tucked in on sheltered roofs over ${areaEn}, while crows and parakeets kept circling.`,
+      summaryBn: `দোয়েল আর শালিক ${areaBn}-এর নিরাপদ ছাদে বিশ্রামে নামল, কাক আর টিয়া তখনও আকাশে চক্কর দিচ্ছে।`,
     };
     observationEn = groupPlan.summaryEn;
     observationBn = groupPlan.summaryBn;
@@ -233,6 +234,7 @@ export function generateLocalWildlifeDirective(
   // Handle direct Hero text message to the NPCs (works offline even without an API key!).
   let heroReplyEn: string | undefined;
   let heroReplyBn: string | undefined;
+  let heroReplySpeaker: BirdId | undefined;
   let trade: TradeTransfer | null = null;
 
   if (heroText && heroText.trim()) {
@@ -246,6 +248,9 @@ export function generateLocalWildlifeDirective(
     const leadNameBn = STRINGS.bn[birdById(leadBird).name];
     const heroBag = economy?.heroBag ?? { food: 2, twigs: 2, shinies: 1 };
     const matchedLm = matchLandmarkInText(clean);
+    // One bird answers in the first person: the addressed species, else whoever suits the topic.
+    const speakerFor = (fallback: BirdId): BirdId => (targetSpecies !== "all" ? targetSpecies : fallback);
+    const variant = clean.length % 2;
 
     if (/\b(?:trade|swap|barter|exchange|shiny|shinies|gift|share|offer|give)\b|বিনিময়|উপহার|ভাগ|চকচকে/i.test(lower)) {
       const giveShiny = heroBag.shinies > 0 && !/\b(?:food|twig)\s+(?:for|to)\b/i.test(lower);
@@ -285,8 +290,17 @@ export function generateLocalWildlifeDirective(
         summaryEn: `${leadNameEn}s answered your call and swooped in to trade resources mid-air.`,
         summaryBn: `${leadNameBn} তোমার ডাকে সাড়া দিয়ে আকাশেই জিনিস বিনিময় করতে এগিয়ে এল।`,
       };
-      heroReplyEn = `${leadNameEn}s dip their wings eagerly—${trade.noteEn}.`;
-      heroReplyBn = `${leadNameBn} আনন্দে ডানা নাড়ল—${trade.noteBn}।`;
+      if (giveShiny) {
+        heroReplyEn = "Ooh, shiny! Two bites and a twig for it — deal, friend. Pleasure doing business!";
+        heroReplyBn = "ওহ, চকচকে! এর বদলে দুটো খাবার আর একটা কাঠি—চুক্তি পাকা, বন্ধু!";
+      } else if (heroBag.food > 0) {
+        heroReplyEn = "Food for me? You're the best. Here — a shiny and a twig, fair and square.";
+        heroReplyBn = "আমার জন্য খাবার? তুমি সেরা! নাও—একটা চকচকে জিনিস আর একটা কাঠি, একদম ন্যায্য।";
+      } else {
+        heroReplyEn = "Empty pockets? Never mind — have a bite on me. You'd do the same.";
+        heroReplyBn = "ঝুলি খালি? চিন্তা নেই—আমার তরফ থেকে একটু খাবার নাও। তুমিও তো দিতে।";
+      }
+      heroReplySpeaker = speakerFor("crow");
     } else if (/\b(?:nest|twig|build|branch|home)\b|বাসা|খড়|ডাল/i.test(lower)) {
       for (const b of chosenList) {
         directives[b].behavior = "gather_twigs";
@@ -302,8 +316,13 @@ export function generateLocalWildlifeDirective(
         summaryEn: `${leadNameEn}s rallied nearby flocks to gather twigs and upgrade Dhaka's nest sites.`,
         summaryBn: `${leadNameBn} কাছের ঝাঁককে ডেকে ঢাকার বাসা বানানোর জন্য খড়কুটো সংগ্রহ শুরু করল।`,
       };
-      heroReplyEn = `${leadNameEn}s chirp in agreement and fan out to collect twigs for the nearest nest!`;
-      heroReplyBn = `${leadNameBn} সম্মতি জানিয়ে কাছের বাসার জন্য খড়কুটো খুঁজতে ছড়িয়ে পড়ল!`;
+      heroReplyEn = variant
+        ? "Twigs? Say no more — I know every loose branch from here to the nest!"
+        : "On it! I'll bring the twigs, you bring the good company.";
+      heroReplyBn = variant
+        ? "খড়কুটো? আর বলতে হবে না—এখান থেকে বাসা পর্যন্ত সব আলগা ডাল আমার চেনা!"
+        : "এখনই যাচ্ছি! কাঠি আমি আনছি, তুমি শুধু সঙ্গে থাকো।";
+      heroReplySpeaker = speakerFor("shalik");
     } else if (/\b(?:food|hungry|eat|fish|forage|fruit|grain)\b|খাবার|ক্ষুধা|মাছ|ফল/i.test(lower)) {
       for (const b of chosenList) {
         directives[b].behavior = b === "machhranga" ? "skim_water" : "forage_food";
@@ -319,8 +338,13 @@ export function generateLocalWildlifeDirective(
         summaryEn: `${leadNameEn}s signaled a joint foraging sweep across rooftops, parks, and water.`,
         summaryBn: `${leadNameBn} পার্ক, ছাদ ও জলের ধারে একসাথে খাবার খোঁজার ডাক দিল।`,
       };
-      heroReplyEn = `${leadNameEn}s call the flock down toward parks and lakebanks to forage together.`;
-      heroReplyBn = `${leadNameBn} ঝাঁককে ডেকে পার্ক ও লেকের ধারে খাবার খুঁজতে নামল।`;
+      heroReplyEn = variant
+        ? "Hungry? Follow me — I know a fig tree that never disappoints."
+        : "Snack run! The lakeside stalls drop the best crumbs around noon. Come on!";
+      heroReplyBn = variant
+        ? "খিদে পেয়েছে? আমার পিছু পিছু এসো—একটা ডুমুর গাছ চিনি, কখনো ঠকায় না।"
+        : "খাবারের অভিযান! দুপুরে লেকের ধারের দোকানগুলোয় সেরা গুঁড়ো পড়ে। চলো!";
+      heroReplySpeaker = speakerFor("tiya");
     } else if (/\b(?:play|race|chase|tag|loop|fun|dance|swoop)\b|খেলা|দৌড়|পাল্লা|চক্কর/i.test(lower)) {
       for (const b of chosenList) {
         directives[b].behavior = "aerial_play";
@@ -337,8 +361,13 @@ export function generateLocalWildlifeDirective(
         summaryEn: `${leadNameEn}s launched a playful aerial chase around your wings!`,
         summaryBn: `${leadNameBn} তোমার ডানার চারপাশে আনন্দের আকাশ-খেলা শুরু করল!`,
       };
-      heroReplyEn = `${leadNameEn}s burst into looping swoops around you—a friendly aerial game is on!`;
-      heroReplyBn = `${leadNameBn} তোমার চারপাশে চক্কর কেটে দারুণ আকাশ-খেলা শুরু করেছে!`;
+      heroReplyEn = variant
+        ? "A game? You're on! Try to keep up — I don't slow down for anyone!"
+        : "Tag, you're it! Ha — catch me if your wings can manage it!";
+      heroReplyBn = variant
+        ? "খেলা? চলো তাহলে! পারলে তাল রাখো—আমি কারও জন্য গতি কমাই না!"
+        : "ছুঁয়ে দিলাম, এবার তুমি! হা হা—ডানায় জোর থাকলে ধরো দেখি!";
+      heroReplySpeaker = speakerFor("tiya");
     } else if (/\b(?:roost|rest|sleep|land|perch|tired)\b|বিশ্রাম|নামো|বসো|ঘুম/i.test(lower)) {
       for (const b of chosenList) {
         directives[b].behavior = "roost_perch";
@@ -354,8 +383,9 @@ export function generateLocalWildlifeDirective(
         summaryEn: `${leadNameEn}s echoed a soft roost call and glided down to share nearby rooftops.`,
         summaryBn: `${leadNameBn} মৃদু ডাক দিয়ে কাছের ছাদ ও গাছে বিশ্রামের জন্য নেমে এল।`,
       };
-      heroReplyEn = `${leadNameEn}s soften their wingbeats and spiral down to perch on nearby roofs.`;
-      heroReplyBn = `${leadNameBn} গতি কমিয়ে কাছের ছাদে বসে বিশ্রাম নিতে নামছে।`;
+      heroReplyEn = "A rest sounds perfect. I'll save you the warm spot by the water tank.";
+      heroReplyBn = "বিশ্রাম? দারুণ হয়! পানির ট্যাংকের পাশের গরম জায়গাটা তোমার জন্য রাখলাম।";
+      heroReplySpeaker = speakerFor("doel");
     } else if (/\b(?:thermal|soar|high|cloud|climb|wind)\b|মেঘ|উপরে|হাওয়া|চিল/i.test(lower)) {
       for (const b of ["chil", ...chosenList] as BirdId[]) {
         directives[b].behavior = "soar_thermal";
@@ -372,8 +402,9 @@ export function generateLocalWildlifeDirective(
         summaryEn: `Kites and nearby flocks caught a rising thermal column together above ${areaEn}.`,
         summaryBn: `চিল ও কাছের পাখিরা ${areaBn}-এর ওপর উষ্ণ হাওয়ায় একসাথে উঁচুতে উঠছে।`,
       };
-      heroReplyEn = `Kites whistle overhead and widen their circles, inviting your wings into the updraft.`;
-      heroReplyBn = `উপরে চিলেরা শিস দিয়ে চক্কর বড় করল, তোমাকেও উষ্ণ হাওয়ায় ভাসার ডাক দিচ্ছে।`;
+      heroReplyEn = "Feel that warm air? Circle with me — the city looks tiny from up top.";
+      heroReplyBn = "গরম হাওয়াটা টের পাচ্ছ? আমার সাথে চক্কর দাও—ওপর থেকে শহরটা কত ছোট লাগে!";
+      heroReplySpeaker = speakerFor("chil");
     } else if (matchedLm) {
       focusLandmark = matchedLm.kind;
       for (const b of chosenList) {
@@ -392,11 +423,13 @@ export function generateLocalWildlifeDirective(
         summaryEn: `${leadNameEn}s banked together in a streaming flock toward ${lmNameEn}.`,
         summaryBn: `${leadNameBn} ঝাঁক বেঁধে ${lmNameBn}-এর দিকে উড়াল দিল।`,
       };
-      heroReplyEn = `${leadNameEn}s bank in unison and stream ahead toward ${lmNameEn}!`;
-      heroReplyBn = `${leadNameBn} একসাথে ঘুরে ${lmNameBn}-এর দিকে এগিয়ে চলেছে!`;
+      heroReplyEn = `${lmNameEn}? Love it there! Race you — last one buys the jhalmuri.`;
+      heroReplyBn = `${lmNameBn}? ওখানে যেতে দারুণ লাগে! চলো পাল্লা—যে শেষে পৌঁছাবে, ঝালমুড়ি তার ঘাড়ে।`;
+      heroReplySpeaker = speakerFor("tiya");
     } else if (/\b(?:free|whatever|anything|own thing|decide|choose)\b|ইচ্ছেমতো|নিজের\s*মতো|যা\s*ইচ্ছে|ইচ্ছে|ইচ্ছা/i.test(lower)) {
-      heroReplyEn = `The flock takes the hint—${observationEn}`;
-      heroReplyBn = `পাখিরা নিজের ইচ্ছেমতো উড়ছে—${observationBn}`;
+      heroReplyEn = "Free to do as we please? Then I'm off to find something shiny. Come along!";
+      heroReplyBn = "যা ইচ্ছে তাই? তাহলে আমি চললাম চকচকে কিছু খুঁজতে। সঙ্গে এসো!";
+      heroReplySpeaker = speakerFor("crow");
     } else {
       for (const b of chosenList) {
         directives[b].behavior = "flock_player";
@@ -412,8 +445,13 @@ export function generateLocalWildlifeDirective(
         summaryEn: `${leadNameEn}s answered your message and formed a loose V-formation off your wings.`,
         summaryBn: `${leadNameBn} তোমার বার্তায় সাড়া দিয়ে তোমার ডানার পাশে ঝাঁক বেঁধে উড়ছে।`,
       };
-      heroReplyEn = `${leadNameEn}s answer with an echoing call and swing smoothly onto your wingtips!`;
-      heroReplyBn = `${leadNameBn} পাল্টা ডাক দিয়ে তোমার ডানার পাশেই ভেসে চলল!`;
+      heroReplyEn = variant
+        ? "Hey, I hear you! Scooting onto your wingtip — lead the way."
+        : "Oh, hello! Didn't see you there. Where are we flying today?";
+      heroReplyBn = variant
+        ? "এই যে, শুনছি তো! তোমার ডানার পাশে চলে এলাম—পথ দেখাও।"
+        : "আরে, তুমি! খেয়ালই করিনি। আজ কোন দিকে উড়ছি আমরা?";
+      heroReplySpeaker = speakerFor("crow");
     }
 
     observationEn = groupPlan.summaryEn;
@@ -429,6 +467,7 @@ export function generateLocalWildlifeDirective(
     observationBn,
     heroReplyEn,
     heroReplyBn,
+    heroReplySpeaker,
     trade,
   };
 }
@@ -468,7 +507,7 @@ export function buildWildlifeDirectorPrompt(
     lines.push(
       `THE HERO BIRD JUST SENT A TEXT MESSAGE (addressed to "${targetSpecies}"): ${JSON.stringify(heroText.trim())}`,
       "React authentically! The birds are free to enthusiastically join, propose a fun twist, offer or execute a fair resource trade/gift via `trade` (respecting heroBag counts so hero never goes negative; deltas between -3 and +3), or politely do something else if tired/stormy.",
-      "Include concise, vivid `heroReplyEn` and `heroReplyBn` (1–2 sentences describing how the birds respond/communicate back to the Hero).",
+      `Reply as ONE wild bird speaking directly to the hero in the first person ("I", "me", "you"): in character, playful, warm, no narration or stage directions, each at most 140 characters, in \`heroReplyEn\` and natural colloquial Bengali in \`heroReplyBn\`. Name that bird's species in \`heroReplySpeaker\` (one of: ${BIRDS.map((b) => b.id).join(", ")})${targetSpecies !== "all" ? `; it must be "${targetSpecies}", the species the hero addressed` : ""}.`,
     );
   } else {
     lines.push(
@@ -477,7 +516,7 @@ export function buildWildlifeDirectorPrompt(
   }
 
   lines.push(
-    'Respond ONLY with valid JSON: {"directives":{"crow":{"behavior":"...","altitudeOffset":0,"speedScale":1,"cohesion":1,"playerAffinity":0.3,"intentNoteEn":"short 3-5 words","intentNoteBn":"সংক্ষিপ্ত উদ্দেশ্য"},"doel":{...},"shalik":{...},"chil":{...},"tiya":{...},"machhranga":{...}},"groupPlan":{"initiator":"crow","participants":["crow","shalik"],"callType":"share","activity":"gather_twigs","targetLandmark":null,"resourceFocus":"twigs","summaryEn":"1 short sentence","summaryBn":"বাংলায় ১ বাক্য"},"trade":null|{"heroDelta":{"food":0,"twigs":0,"shinies":0},"flockDelta":{"food":0,"twigs":0,"shinies":0},"noteEn":"...","noteBn":"..."},"windSensitivity":1,"focusLandmark":null,"observationEn":"1 concise sentence","observationBn":"বাংলায় ১ বাক্য","heroReplyEn":"optional","heroReplyBn":"optional"}',
+    'Respond ONLY with valid JSON: {"directives":{"crow":{"behavior":"...","altitudeOffset":0,"speedScale":1,"cohesion":1,"playerAffinity":0.3,"intentNoteEn":"short 3-5 words","intentNoteBn":"সংক্ষিপ্ত উদ্দেশ্য"},"doel":{...},"shalik":{...},"chil":{...},"tiya":{...},"machhranga":{...}},"groupPlan":{"initiator":"crow","participants":["crow","shalik"],"callType":"share","activity":"gather_twigs","targetLandmark":null,"resourceFocus":"twigs","summaryEn":"1 short sentence","summaryBn":"বাংলায় ১ বাক্য"},"trade":null|{"heroDelta":{"food":0,"twigs":0,"shinies":0},"flockDelta":{"food":0,"twigs":0,"shinies":0},"noteEn":"...","noteBn":"..."},"windSensitivity":1,"focusLandmark":null,"observationEn":"1 concise sentence","observationBn":"বাংলায় ১ বাক্য","heroReplyEn":"optional, first person, ≤140 chars","heroReplyBn":"ঐচ্ছিক, উত্তম পুরুষে (আমি), ≤১৪০ অক্ষর","heroReplySpeaker":"crow"}',
   );
 
   return lines.join("\n");
@@ -535,6 +574,7 @@ export function parseWildlifeDirectiveResponse(
       observationBn: baseline.observationBn,
       heroReplyEn: baseline.heroReplyEn,
       heroReplyBn: baseline.heroReplyBn,
+      heroReplySpeaker: baseline.heroReplySpeaker,
       trade: baseline.trade,
     };
   }
@@ -648,6 +688,16 @@ export function parseWildlifeDirectiveResponse(
   const heroReplyBn = typeof parsed.heroReplyBn === "string" && parsed.heroReplyBn.trim()
     ? parsed.heroReplyBn.trim().slice(0, 240)
     : baseline.heroReplyBn;
+  // The speaker must be a real species: the addressed one if the hero picked one, else the
+  // model's choice, else the plan's initiator.
+  const addressed = knownTargetSpecies(targetSpecies);
+  const heroReplySpeaker: BirdId | undefined = !heroSpoke
+    ? undefined
+    : addressed !== "all"
+      ? addressed
+      : typeof parsed.heroReplySpeaker === "string" && VALID_BIRDS.has(parsed.heroReplySpeaker as BirdId)
+        ? (parsed.heroReplySpeaker as BirdId)
+        : (groupPlan?.initiator ?? baseline.heroReplySpeaker);
 
   return {
     directives,
@@ -658,6 +708,7 @@ export function parseWildlifeDirectiveResponse(
     observationBn,
     heroReplyEn,
     heroReplyBn,
+    heroReplySpeaker,
     trade,
   };
 }

@@ -643,6 +643,7 @@ export function useFlightScene({
             count: snaps.length,
             nearbyCount: snaps.filter((snap) => snap.distance <= 350).length,
             behaviors,
+            ...npcFlock.getDebugState(crow.position),
           };
         })(),
       };
@@ -970,8 +971,10 @@ export function useFlightScene({
       readNpcSnapshots: () => npcFlock.getSnapshots(crow.position),
       readNpcEconomy: () => npcFlock.getEconomy(crow.position),
       drainNpcEvents: () => npcFlock.drainEvents(),
-      applyNpcDirective: (directive) => npcFlock.applyDirective(directive, crow.position, localeRef.current),
-      emitHeroCall: (callType) => npcFlock.emitHeroCall(callType, crow.position, birdRef.current, localeRef.current),
+      applyNpcDirective: (directive, heroReply) => npcFlock.applyDirective(directive, crow.position, localeRef.current, heroReply),
+      npcThinking: (target) => npcFlock.showThinking(target, crow.position),
+      setNpcAmbience: (night, wet) => npcFlock.setAmbience(night, wet),
+      emitHeroCall: (callType, quiet) => npcFlock.emitHeroCall(callType, crow.position, birdRef.current, localeRef.current, quiet),
       setNpcsEnabled: (nextEnabled) => {
         npcsEnabled = nextEnabled;
         npcFlock.setEnabled(nextEnabled);
@@ -1368,7 +1371,13 @@ export function useFlightScene({
         const lift = Math.min(14, (MIN_FLIGHT_ALTITUDE + 1 - crow.position.y) * 2);
         verticalSpeed = THREE.MathUtils.lerp(verticalSpeed, Math.max(lift, targetVerticalSpeed), 1 - Math.exp(-4 * dt));
       } else {
-        verticalSpeed = THREE.MathUtils.lerp(verticalSpeed, targetVerticalSpeed, 1 - Math.exp(-verticalResponse * dt));
+        // Hero-called thermal (npc-flock Soar): one bounded additive lift, at most ~5.5 m/s at the
+        // core, only in normal free flight. `active` already excludes lens, pause and resting; it is
+        // off during a committed landing and eased out toward the ceiling like a held climb.
+        const thermalLift = active && !landingCommit
+          ? Math.min(6, npcFlock.getHeroLift(crow.position)) * ceilingClimbScale
+          : 0;
+        verticalSpeed = THREE.MathUtils.lerp(verticalSpeed, targetVerticalSpeed + thermalLift, 1 - Math.exp(-verticalResponse * dt));
       }
       if (active && lowOverWater && !dive.submerged) {
         const hydro = stepWaterHydrodynamics(crow.position.y, speed, verticalSpeed, true, dt);
@@ -2278,7 +2287,7 @@ export function useFlightScene({
 
       const visibilityAnchor = inspectionTarget ?? crow.position;
       cityLife?.(visibilityAnchor, buildingColliderGrid, sceneTime, flyingRef.current, reducedMotion);
-      npcFlock.update(dt, sceneTime, crow.position, yaw, speed, verticalSpeed, activeCamera.position, buildingColliderGrid, openWater, wooded, flyingRef.current, pausedRef.current, reducedMotion);
+      npcFlock.update(dt, sceneTime, crow.position, yaw, speed, verticalSpeed, activeCamera.position, buildingColliderGrid, openWater, wooded, flyingRef.current, pausedRef.current, reducedMotion, restingRef.current, birdRef.current);
       NIGHT_WINDOW_FOCUS.value.set(visibilityAnchor.x, visibilityAnchor.z);
       if (lens) sky.position.copy(activeCamera.position);
       else sky.position.copy(camera.position);

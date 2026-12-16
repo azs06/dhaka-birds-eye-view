@@ -184,7 +184,34 @@ export type WildlifeDirective = {
   observationBn: string;
   heroReplyEn?: string;
   heroReplyBn?: string;
+  /** Species of the one bird that speaks `heroReplyEn/Bn` to the hero, in the first person. */
+  heroReplySpeaker?: BirdId;
   trade?: TradeTransfer | null;
+};
+
+/** A named wild bird that just spoke to the hero (returned so the UI can skip a duplicate feed line). */
+export type NpcSpeaker = {
+  name: string;
+  birdId: BirdId;
+  text: string;
+};
+
+/** On-demand debug view of the wild flock's hero-call, race, thermal and chatter state. */
+export type NpcDebugState = {
+  heroCall: { type: BirdCallType; responders: number; secondsLeft: number } | null;
+  /** inView: gather birds inside the approximate chase-camera frustum. */
+  formation: { count: number; meanSlotError: number; maxSlotError: number; inView: number };
+  race: { active: boolean; target: string; targetDistance: number; racers: number; winner: string | null } | null;
+  thermal: { active: boolean; lift: number; climbers: number } | null;
+  perched: number;
+  roosting: number;
+  tagAlongs: number;
+  bubbles: number;
+  lastBark: { name: string; species: BirdId; text: string } | null;
+  lastReply: { name: string; species: BirdId; text: string; inView: boolean } | null;
+  /** While a reply bubble is up: is its speaker (and the whole bubble) on screen? null otherwise. */
+  speakerInView: boolean | null;
+  replyBubbleInView: boolean | null;
 };
 
 export type NpcWorldContext = {

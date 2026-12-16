@@ -108,6 +108,13 @@ export function useNpcFlock({
     setFeed((prev) => [item, ...prev].slice(0, 18));
   }, []);
 
+  // Pull the flock's own events (race starts, named replies, "no answer") in right away
+  // instead of waiting for the 800 ms tick.
+  const pullFlockEvents = useCallback(() => {
+    const newEvents = flightActionsRef.current?.drainNpcEvents() ?? [];
+    if (newEvents.length > 0) setFeed((prev) => [...newEvents.reverse(), ...prev].slice(0, 18));
+  }, [flightActionsRef]);
+
   useEffect(() => {
     flightActionsRef.current?.setNpcsEnabled(settings.npcsVisible);
     flightActionsRef.current?.setNpcDensity(settings.density);
@@ -216,16 +223,20 @@ export function useNpcFlock({
     const responders = flightActionsRef.current?.emitHeroCall(callType) ?? 0;
     const nextEcon = flightActionsRef.current?.readNpcEconomy();
     if (nextEcon) setEconomy(nextEcon);
-    appendFeed({
-      kind: "hero_call",
-      actor: "hero",
-      title: locale === "bn" ? "তোমার ডাক" : "Hero call",
-      detail: locale === "bn"
-        ? `${responders}টি পাখি সাড়া দিয়েছে`
-        : `${responders} nearby bird${responders === 1 ? "" : "s"} answered`,
-      callType,
-    });
-  }, [appendFeed, flightActionsRef, locale]);
+    // With nobody in earshot the flock itself posts "No birds close enough to hear you".
+    if (responders > 0) {
+      appendFeed({
+        kind: "hero_call",
+        actor: "hero",
+        title: locale === "bn" ? "তোমার ডাক" : "Hero call",
+        detail: locale === "bn"
+          ? `${responders}টি পাখি সাড়া দিয়েছে`
+          : `${responders} nearby bird${responders === 1 ? "" : "s"} answered`,
+        callType,
+      });
+    }
+    pullFlockEvents();
+  }, [appendFeed, flightActionsRef, locale, pullFlockEvents]);
 
   const sendHeroText = useCallback(async (rawText: string, targetSpecies: BirdId | "all" = "all") => {
     const text = rawText.trim();
@@ -233,7 +244,9 @@ export function useNpcFlock({
     sendingTextRef.current = true;
     setSendingText(true);
 
-    flightActionsRef.current?.emitHeroCall("gather");
+    // A quiet courtesy gather: no "no answer" line and no answer bark on this path.
+    flightActionsRef.current?.emitHeroCall("gather", true);
+    flightActionsRef.current?.npcThinking(targetSpecies);
     appendFeed({
       kind: "hero_text",
       actor: "hero",
@@ -267,42 +280,52 @@ export function useNpcFlock({
       const next = await response.json() as WildlifeDirective;
       if (seq !== requestSeqRef.current) return;
       lastDirectorAtRef.current = Date.now();
-      flightActionsRef.current?.applyNpcDirective(next);
+      // A named bird speaks the reply (bubble + feed line); only fall back to a "Flock" line
+      // when no bird could (flock hidden, no scene yet).
+      const speaker = flightActionsRef.current?.applyNpcDirective(next, true) ?? null;
       setDirective(next);
       const nextEcon = flightActionsRef.current?.readNpcEconomy();
       if (nextEcon) setEconomy(nextEcon);
 
-      const reply = locale === "bn"
-        ? (next.heroReplyBn || next.observationBn)
-        : (next.heroReplyEn || next.observationEn);
-      appendFeed({
-        kind: "flock",
-        actor: "flock",
-        title: locale === "bn" ? "ঝাঁক" : "Flock",
-        detail: reply,
-        callType: next.groupPlan?.callType,
-      });
+      if (!speaker) {
+        const reply = locale === "bn"
+          ? (next.heroReplyBn || next.observationBn)
+          : (next.heroReplyEn || next.observationEn);
+        appendFeed({
+          kind: "flock",
+          actor: "flock",
+          title: locale === "bn" ? "ঝাঁক" : "Flock",
+          detail: reply,
+          callType: next.groupPlan?.callType,
+        });
+      }
+      pullFlockEvents();
     } catch {
       if (seq !== requestSeqRef.current) return;
       lastDirectorAtRef.current = Date.now();
       const fallback = generateLocalWildlifeDirective(worldContext, text, targetSpecies);
-      flightActionsRef.current?.applyNpcDirective(fallback);
+      const speaker = flightActionsRef.current?.applyNpcDirective(fallback, true) ?? null;
       setDirective(fallback);
-      appendFeed({
-        kind: "flock",
-        actor: "flock",
-        title: locale === "bn" ? "ঝাঁক" : "Flock",
-        detail: locale === "bn" ? (fallback.heroReplyBn || fallback.observationBn) : (fallback.heroReplyEn || fallback.observationEn),
-      });
+      if (!speaker) {
+        appendFeed({
+          kind: "flock",
+          actor: "flock",
+          title: locale === "bn" ? "ঝাঁক" : "Flock",
+          detail: locale === "bn" ? (fallback.heroReplyBn || fallback.observationBn) : (fallback.heroReplyEn || fallback.observationEn),
+        });
+      }
+      pullFlockEvents();
     } finally {
       sendingTextRef.current = false;
       setSendingText(false);
     }
-  }, [appendFeed, buildWorldContext, flightActionsRef, locale]);
+  }, [appendFeed, buildWorldContext, flightActionsRef, locale, pullFlockEvents]);
 
   useEffect(() => {
     if (!flying) return;
     const tick = () => {
+      // Night and rain colour what the wild birds grumble about.
+      flightActionsRef.current?.setNpcAmbience(!skyIsDay, weather.mode === "rain" || weather.mode === "storm");
       const nextSnaps = flightActionsRef.current?.readNpcSnapshots() ?? [];
       setSnapshots(nextSnaps);
       const nextEcon = flightActionsRef.current?.readNpcEconomy();
