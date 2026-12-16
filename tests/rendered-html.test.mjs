@@ -1384,3 +1384,81 @@ test("linear OSM waterways are clipped outside river polygons and layered below 
   assert.ok(Number.isFinite(areaY) && Number.isFinite(lineY));
   assert.ok(lineY > 0.3 && lineY < areaY, `waterway y=${lineY} must sit between park paths (0.28) and water areas (${areaY})`);
 });
+
+test("Dhaka watercraft meshes use smooth lofted hulls, stay within circuit bounds and wire night lanterns", async () => {
+  const {
+    BOAT_SPECS,
+    buildLoftedHullGeometry,
+    createBoatGeometry,
+    createBoatMaterial,
+    createBoatWakeGeometry,
+    createBoatWakeMaterial,
+    NOUKA_HULL_STATIONS,
+  } = await import("../app/world/boats.ts");
+
+  const material = createBoatMaterial();
+  assert.ok(material.userData.nightGlowIntensity > 1);
+  assert.equal(material.customProgramCacheKey(), "dhaka-boat-pbr-v1");
+  material.dispose();
+
+  const wakeGeo = createBoatWakeGeometry();
+  wakeGeo.computeBoundingBox();
+  assert.ok(wakeGeo.boundingBox.max.z >= 7 && wakeGeo.boundingBox.min.z <= -17, "wake covers bow collar through trailing wash");
+  const wakeMat = createBoatWakeMaterial();
+  assert.ok(wakeMat.uniforms.uTime && wakeMat.uniforms.uDay);
+  wakeGeo.dispose();
+  wakeMat.dispose();
+
+  // Lofted hulls must produce outward-facing normals on starboard (+X), port (-X) and keel (-Y).
+  const hull = buildLoftedHullGeometry(NOUKA_HULL_STATIONS, { rings: 5 });
+  const pos = hull.getAttribute("position");
+  const norm = hull.getAttribute("normal");
+  let starboardOut = 0;
+  let portOut = 0;
+  let keelDown = 0;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i);
+    const nx = norm.getX(i), ny = norm.getY(i), nz = norm.getZ(i);
+    assert.ok(Number.isFinite(nx) && Number.isFinite(ny) && Number.isFinite(nz), "hull normals are finite");
+    if (x > 0.5 && nx > 0.2) starboardOut++;
+    if (x < -0.5 && nx < -0.2) portOut++;
+    if (Math.abs(x) < 0.05 && y < -0.2 && ny < -0.5) keelDown++;
+  }
+  assert.ok(starboardOut > 5 && portOut > 5 && keelDown > 2, `outward hull normals (${starboardOut}, ${portOut}, ${keelDown})`);
+  hull.dispose();
+
+  for (const kind of ["nouka", "water-taxi", "trawler"]) {
+    const spec = BOAT_SPECS[kind];
+    const geometry = createBoatGeometry(kind);
+    geometry.computeBoundingBox();
+    const { min, max } = geometry.boundingBox;
+    assert.ok(Math.max(-min.z, max.z) <= 7.0 + 1e-6, `${kind} stays inside [-7, +7] route hull envelope (${min.z}..${max.z})`);
+    assert.ok(Math.max(-min.x, max.x) <= spec.beam / 2 + 0.15, `${kind} beam ${min.x}..${max.x}`);
+    assert.ok(min.y <= -0.1 && min.y >= -spec.draft - 0.15, `${kind} hull sits in water (${min.y})`);
+    assert.ok(max.y <= spec.height + 0.15, `${kind} height ${max.y}`);
+
+    const normal = geometry.getAttribute("normal");
+    const paint = geometry.getAttribute("aPaint");
+    const roughness = geometry.getAttribute("aRoughness");
+    const glow = geometry.getAttribute("aGlow");
+    assert.ok(normal && paint && roughness && glow, `${kind} surface attributes`);
+    let hasPaint = false;
+    let hasGlow = false;
+    for (let i = 0; i < paint.count; i++) {
+      assert.ok(Number.isFinite(normal.getX(i)) && Number.isFinite(normal.getY(i)) && Number.isFinite(normal.getZ(i)));
+      if (paint.getX(i) > 0.5) hasPaint = true;
+      if (glow.getX(i) + glow.getY(i) + glow.getZ(i) > 0.5) hasGlow = true;
+    }
+    assert.ok(hasPaint, `${kind} has per-instance paintable canopy/livery`);
+    assert.ok(hasGlow, `${kind} has night lanterns / lit cabin windows`);
+    const triangles = geometry.getAttribute("position").count / 3;
+    assert.ok(triangles > 180 && triangles < 3200, `${kind} triangle count ${triangles}`);
+    geometry.dispose();
+  }
+
+  // Sadarghat launches & moored nouka use sculpted lofted hulls and arched canopies rather than rotated boxes.
+  const sadarghatSource = await readFile(new URL("../app/world/dhaka-landmarks/builders/sadarghat-terminal.ts", import.meta.url), "utf8");
+  assert.match(sadarghatSource, /buildLoftedHullGeometry\(/);
+  assert.match(sadarghatSource, /buildArchedCanopyGeometry\(/);
+  assert.doesNotMatch(sadarghatSource, /rotation\.y = Math\.PI \/ 4/);
+});
