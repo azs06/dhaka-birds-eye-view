@@ -30,6 +30,8 @@ type SettingsPanelProps = {
   backToStart: () => void;
   toggleHud: (panel: HudPanel) => void;
   radioActive: boolean;
+  npcActive: boolean;
+  npcNearby: boolean;
   panelHead: (title: string) => ReactNode;
   sheetNote: ReactNode;
 };
@@ -37,7 +39,7 @@ type SettingsPanelProps = {
 export function SettingsPanel({
   flightActionsRef, locale, t, driftOn, journey, chooseJourney, cameraMode, hudOpen, setHudOpen, soundOn, touchDevice, soundVolume,
   windVolume, changeWindVolume, selectedStationText, toggleRadio, changeSoundVolume, toggleDrift, toggleSound, togglePause, backToStart,
-  toggleHud, radioActive, panelHead, sheetNote,
+  toggleHud, radioActive, npcActive, npcNearby, panelHead, sheetNote,
 }: SettingsPanelProps) {
   return (
     <div className={`hud-w hud-more${hudOpen === "more" ? " open" : ""}`}>
@@ -61,6 +63,17 @@ export function SettingsPanel({
           title={selectedStationText.name}
         >
           {radioActive ? <span className="eq" aria-hidden="true"><i /><i /><i /></span> : <HudIcon name="radio" />}
+        </button>
+        <button
+          type="button"
+          className={`hud-chip icon hud-npc-quick${npcActive ? " active" : ""}${npcNearby ? " nearby" : ""}`}
+          onClick={() => toggleHud("npc")}
+          aria-expanded={hudOpen === "npc"}
+          aria-controls="hud-npc"
+          aria-label={t.npcOpen}
+          title={t.npcOpen}
+        >
+          <HudIcon name="flock" />
         </button>
         <button type="button" className="hud-chip icon" onClick={() => toggleHud("map")} aria-expanded={hudOpen === "map"} aria-controls="flight-map" aria-label={t.mapOpen} title={t.mapOpen}>
           <HudIcon name="map" />

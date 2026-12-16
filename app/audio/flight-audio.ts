@@ -24,6 +24,8 @@ export type FlightAudio = {
   setWindVolume: (volume: number) => void;
   /** Which species the player is, so its own call is heard close by. */
   setBird: (id: string) => void;
+  /** Play a species call immediately for Hero/NPC sky communication. */
+  birdCall: (species: string, isOwn?: boolean, distance01?: number) => void;
   /** Output level right now, for checking the mix without ears. */
   probe: () => { state: string; rms: number; peak: number; above250: number; clips: number; lastCall: string };
   dispose: () => void;
@@ -750,6 +752,52 @@ export function createFlightAudio(initiallyMuted = false): FlightAudio {
     },
     setBird(id) {
       playerSpecies = id;
+    },
+    birdCall(species, isOwn = false, distance01 = 0.25) {
+      if (!enabled || paused || !context || !natureGain) return;
+      const clips = recordedCalls.get(species) ?? recordedCalls.get(playerSpecies) ?? recordedCalls.get("doel");
+      if (clips?.length) {
+        const buffer = clips[Math.floor(Math.random() * clips.length)];
+        const d = clamp(isOwn ? 0.08 : distance01, 0.05, 0.95);
+        const source = context.createBufferSource();
+        source.buffer = buffer;
+        source.playbackRate.value = isOwn ? 0.98 + Math.random() * 0.06 : 0.94 + Math.random() * 0.1;
+        const air = filter(context, "lowpass", 7_600 - d * 4_400, 0.35);
+        const peakGain = (species === "crow" ? 0.65 : 0.95) * (isOwn ? 0.52 : 0.44 - d * 0.24);
+        const now = context.currentTime;
+        const gain = context.createGain();
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(Math.max(0.025, peakGain), now + 0.025);
+        const panner = context.createStereoPanner();
+        panner.pan.value = isOwn ? 0 : Math.random() * 1.2 - 0.6;
+        source.connect(air).connect(gain).connect(panner).connect(natureGain);
+        source.onended = () => {
+          gain.disconnect();
+          panner.disconnect();
+        };
+        source.start();
+        lastCall = `${species}${isOwn ? " (signal)" : " (echo)"}`;
+      } else {
+        // Gentle synthesized chirp fallback before recordings finish decoding.
+        const now = context.currentTime;
+        const osc = context.createOscillator();
+        const gain = context.createGain();
+        osc.type = "sine";
+        const baseFreq = isOwn ? 1_480 : 1_850 + Math.random() * 400;
+        osc.frequency.setValueAtTime(baseFreq, now);
+        osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.24, now + 0.09);
+        osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.92, now + 0.22);
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(isOwn ? 0.08 : 0.05, now + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
+        osc.connect(gain).connect(natureGain);
+        osc.onended = () => {
+          osc.disconnect();
+          gain.disconnect();
+        };
+        osc.start(now);
+        osc.stop(now + 0.26);
+      }
     },
     setWindVolume(next) {
       windVolume = clamp(next, 0, 1);

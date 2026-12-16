@@ -47,6 +47,8 @@ Cloudflare Worker.
 | `E` | `LAND` | Land, commit to a guided approach, or take off |
 | `P` / `Esc` | pause button | Pause. `Esc` closes the topmost panel first |
 | `R` / `[` `]` | radio panel | Radio power / tune station |
+| `N` | flock button | Wild birds, Dhaka nests & Hero messages |
+| `1`–`5` | flock panel | Hero bird calls (Gather, Soar, Share, Play, Roost) |
 
 ## The welcome screen
 
@@ -111,6 +113,31 @@ The models are generated, not hand-made. `scripts/create-birds.mjs` describes
 each species as proportions, feather shapes, colours and markings, and
 `npm run assets:birds` rebuilds every file in `public/models/`. `app/flight/birds.ts`
 lists them for the game.
+
+## Wild birds, nests & server-side AI
+
+Living flocks of all six Bangladeshi species—house crows, rose-ringed parakeets,
+black kites, common mynas, white-throated kingfishers, and Oriental magpie-robins—fly
+freely around you across Dhaka. Birds have full non-destructive freedom to
+forage **food**, haul **twigs** to build and upgrade communal Dhaka **nests**
+(marked in 3D, on the MiniMap, and in the **Nests & flock** tab), collect
+**shinies**, trade and gift resources with each other and with you, ride
+thermals, play in the air, or roost together.
+
+- **Bird-to-bird communication**: NPCs emit real spatial bird calls and subtle
+  expanding 3D acoustic rings to rally flockmates into shared activities.
+- **Hero calls (`1`–`5`)**: Press `1` Gather, `2` Soar, `3` Share/Gift, `4` Play,
+  or `5` Roost to signal nearby birds directly in the sky.
+- **Hero text communication (`N`)**: Open **Wild birds (`N`)** to send messages
+  to nearby flocks (propose a trade, rally a nest build, race to a landmark, or
+  tell them to do whatever they want) and follow live flock activity and nest
+  progress.
+- **Server-side AI configuration (API-only, never exposed in the UI)**:
+  Set `DEEPSEEK_API_KEY` (or `NPC_AI_API_KEY`, `OPENROUTER_API_KEY`,
+  `GEMINI_API_KEY`, `OPENAI_API_KEY`) along with optional `NPC_AI_MODEL`,
+  `NPC_AI_PROVIDER`, and `NPC_AI_BASE_URL` in `.env.local` (dev) or Cloudflare
+  Worker secrets (`npx wrangler secret put DEEPSEEK_API_KEY`). Without a server
+  key, `/api/npc` automatically runs the local flock brain.
 
 ## Sound
 

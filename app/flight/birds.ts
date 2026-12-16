@@ -45,7 +45,7 @@ const BIRD_STORAGE_KEY = "bev-bird";
 const birdListeners = new Set<() => void>();
 let chosenBird: BirdId | null = null;
 
-function isBirdId(value: string | null | undefined): value is BirdId {
+export function isBirdId(value: string | null | undefined): value is BirdId {
   return BIRDS.some((bird) => bird.id === value);
 }
 

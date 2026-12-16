@@ -1,0 +1,349 @@
+import { type RefObject, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { WeatherSnapshot } from "../atmosphere/weather-types";
+import type { BirdId } from "../flight/birds";
+import { generateLocalWildlifeDirective } from "../flight/npc-brain";
+import {
+  DEFAULT_NPC_FLOCK_SETTINGS,
+  type BirdCallType,
+  type FlockEconomySnapshot,
+  type FlockFeedEvent,
+  type NpcBirdSnapshot,
+  type NpcFlockSettings,
+  type NpcWorldContext,
+  type WildlifeDirective,
+} from "../flight/npc-types";
+import type { FlightActions } from "../flight/types";
+import type { Locale } from "../i18n";
+import { readSavedNpcSettings, saveNpcSettings, subscribeToNpcSettings } from "./browser-preferences";
+
+const DIRECTOR_INTERVAL_MS = 28_000;
+const DEFAULT_AREA = "Hatirjheel Lake";
+
+// One key for "has the director's world changed?", shared by the poller and the request itself.
+function directorContextKey(playerBird: BirdId, areaLabel: string, weatherMode: string, isDay: boolean) {
+  return `${playerBird}|${areaLabel || DEFAULT_AREA}|${weatherMode}|${isDay}`;
+}
+
+const EMPTY_ECONOMY: FlockEconomySnapshot = {
+  heroBag: { food: 2, twigs: 2, shinies: 1 },
+  flockBag: { food: 6, twigs: 4, shinies: 3 },
+  nests: [],
+  totalTrades: 0,
+  totalGifts: 0,
+  averageEnergy: 80,
+};
+
+export function useNpcFlock({
+  flightActionsRef,
+  flying,
+  paused,
+  locale,
+  birdId,
+  areaLabel,
+  nearestLandmark,
+  weather,
+  skyPresetId,
+  skyIsDay,
+}: {
+  flightActionsRef: RefObject<FlightActions | null>;
+  flying: boolean;
+  paused: boolean;
+  locale: Locale;
+  birdId: BirdId;
+  areaLabel: string;
+  nearestLandmark: string;
+  weather: WeatherSnapshot;
+  skyPresetId: string;
+  skyIsDay: boolean;
+}) {
+  const settings = useSyncExternalStore(
+    subscribeToNpcSettings,
+    readSavedNpcSettings,
+    () => DEFAULT_NPC_FLOCK_SETTINGS,
+  );
+  const [snapshots, setSnapshots] = useState<NpcBirdSnapshot[]>([]);
+  const [economy, setEconomy] = useState<FlockEconomySnapshot>(EMPTY_ECONOMY);
+  const [feed, setFeed] = useState<FlockFeedEvent[]>([]);
+  const [directive, setDirective] = useState<WildlifeDirective>(() => generateLocalWildlifeDirective({
+    locale: "en",
+    playerBird: "crow",
+    area: DEFAULT_AREA,
+    nearestLandmark: "",
+    altitude: 130,
+    speed: 44,
+    verticalSpeed: 0,
+    resting: false,
+    waterNearby: 0.5,
+    wooded: false,
+    weatherMode: "clear",
+    weatherLabel: "Clear",
+    temperature: 30,
+    windSpeed: 10,
+    skyPreset: "live",
+    isDay: true,
+  }));
+  const [directing, setDirecting] = useState(false);
+  const [sendingText, setSendingText] = useState(false);
+
+  const settingsRef = useRef(settings);
+  const directingRef = useRef(false);
+  const sendingTextRef = useRef(false);
+  // Every /api/npc request takes the next number; only the latest one may apply its directive.
+  const requestSeqRef = useRef(0);
+  const lastDirectorAtRef = useRef(0);
+  const lastContextKeyRef = useRef("");
+  const recentHeroCallRef = useRef<BirdCallType | null>(null);
+  const feedSeqRef = useRef(0);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  const appendFeed = useCallback((entry: Omit<FlockFeedEvent, "eventId" | "timestamp">) => {
+    const item: FlockFeedEvent = {
+      ...entry,
+      eventId: `ui-${++feedSeqRef.current}`,
+      timestamp: Date.now(),
+    };
+    setFeed((prev) => [item, ...prev].slice(0, 18));
+  }, []);
+
+  useEffect(() => {
+    flightActionsRef.current?.setNpcsEnabled(settings.npcsVisible);
+    flightActionsRef.current?.setNpcDensity(settings.density);
+  }, [settings.density, settings.npcsVisible, flightActionsRef]);
+
+  const updateSettings = useCallback((patch: Partial<NpcFlockSettings>) => {
+    const next = { ...settingsRef.current, ...patch };
+    settingsRef.current = next;
+    saveNpcSettings(next);
+    if (patch.npcsVisible !== undefined) {
+      flightActionsRef.current?.setNpcsEnabled(patch.npcsVisible);
+    }
+    if (patch.density !== undefined) {
+      flightActionsRef.current?.setNpcDensity(patch.density);
+    }
+  }, [flightActionsRef]);
+
+  const buildWorldContext = useCallback((): NpcWorldContext => {
+    const flight = flightActionsRef.current?.readFlightSnapshot() ?? {
+      altitude: 130,
+      speed: 44,
+      verticalSpeed: 0,
+      resting: false,
+      waterNearby: 0.4,
+      wooded: false,
+    };
+    const econ = flightActionsRef.current?.readNpcEconomy();
+    return {
+      locale,
+      playerBird: birdId,
+      area: areaLabel || DEFAULT_AREA,
+      nearestLandmark,
+      altitude: flight.altitude,
+      speed: flight.speed,
+      verticalSpeed: flight.verticalSpeed,
+      resting: flight.resting,
+      waterNearby: flight.waterNearby,
+      wooded: flight.wooded,
+      weatherMode: weather.mode,
+      weatherLabel: weather.label,
+      temperature: weather.temperature,
+      windSpeed: weather.windSpeed,
+      skyPreset: skyPresetId,
+      isDay: skyIsDay,
+      economy: econ,
+      recentHeroCall: recentHeroCallRef.current,
+    };
+  }, [areaLabel, birdId, flightActionsRef, locale, nearestLandmark, skyIsDay, skyPresetId, weather]);
+
+  const refreshDirective = useCallback(async (recordFeed = false) => {
+    // A hero message in flight must not be superseded by a background refresh.
+    if (directingRef.current || sendingTextRef.current || !settingsRef.current.npcsVisible) return;
+    const worldContext = buildWorldContext();
+    lastDirectorAtRef.current = Date.now();
+    lastContextKeyRef.current = directorContextKey(
+      worldContext.playerBird,
+      worldContext.area,
+      worldContext.weatherMode,
+      worldContext.isDay,
+    );
+
+    const seq = ++requestSeqRef.current;
+    directingRef.current = true;
+    setDirecting(true);
+    try {
+      const response = await fetch("/api/npc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "direct",
+          worldContext,
+        }),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const next = await response.json() as WildlifeDirective;
+      // A newer request (e.g. a hero message) has taken over; drop this stale reply.
+      if (seq !== requestSeqRef.current) return;
+      flightActionsRef.current?.applyNpcDirective(next);
+      setDirective(next);
+      if (recordFeed) {
+        const summary = locale === "bn"
+          ? (next.groupPlan?.summaryBn ?? next.observationBn)
+          : (next.groupPlan?.summaryEn ?? next.observationEn);
+        appendFeed({
+          kind: "flock",
+          actor: "flock",
+          title: locale === "bn" ? "ঝাঁক" : "Flock",
+          detail: summary,
+          callType: next.groupPlan?.callType,
+        });
+      }
+    } catch {
+      if (seq !== requestSeqRef.current) return;
+      const fallback = generateLocalWildlifeDirective(worldContext);
+      flightActionsRef.current?.applyNpcDirective(fallback);
+      setDirective(fallback);
+    } finally {
+      directingRef.current = false;
+      setDirecting(false);
+    }
+  }, [appendFeed, buildWorldContext, flightActionsRef, locale]);
+
+  const emitHeroCall = useCallback((callType: BirdCallType) => {
+    if (!settingsRef.current.npcsVisible) return;
+    recentHeroCallRef.current = callType;
+    const responders = flightActionsRef.current?.emitHeroCall(callType) ?? 0;
+    const nextEcon = flightActionsRef.current?.readNpcEconomy();
+    if (nextEcon) setEconomy(nextEcon);
+    appendFeed({
+      kind: "hero_call",
+      actor: "hero",
+      title: locale === "bn" ? "তোমার ডাক" : "Hero call",
+      detail: locale === "bn"
+        ? `${responders}টি পাখি সাড়া দিয়েছে`
+        : `${responders} nearby bird${responders === 1 ? "" : "s"} answered`,
+      callType,
+    });
+  }, [appendFeed, flightActionsRef, locale]);
+
+  const sendHeroText = useCallback(async (rawText: string, targetSpecies: BirdId | "all" = "all") => {
+    const text = rawText.trim();
+    if (!text || sendingTextRef.current || !settingsRef.current.npcsVisible) return;
+    sendingTextRef.current = true;
+    setSendingText(true);
+
+    flightActionsRef.current?.emitHeroCall("gather");
+    appendFeed({
+      kind: "hero_text",
+      actor: "hero",
+      title: locale === "bn" ? "তুমি" : "You",
+      detail: text,
+    });
+
+    const worldContext = buildWorldContext();
+    // Taking a new sequence number makes any in-flight background refresh stale, and pushing
+    // lastDirectorAt forward keeps the poller from starting a new one straight away.
+    const seq = ++requestSeqRef.current;
+    lastDirectorAtRef.current = Date.now();
+    lastContextKeyRef.current = directorContextKey(
+      worldContext.playerBird,
+      worldContext.area,
+      worldContext.weatherMode,
+      worldContext.isDay,
+    );
+    try {
+      const response = await fetch("/api/npc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "message",
+          message: text,
+          targetSpecies,
+          worldContext,
+        }),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const next = await response.json() as WildlifeDirective;
+      if (seq !== requestSeqRef.current) return;
+      lastDirectorAtRef.current = Date.now();
+      flightActionsRef.current?.applyNpcDirective(next);
+      setDirective(next);
+      const nextEcon = flightActionsRef.current?.readNpcEconomy();
+      if (nextEcon) setEconomy(nextEcon);
+
+      const reply = locale === "bn"
+        ? (next.heroReplyBn || next.observationBn)
+        : (next.heroReplyEn || next.observationEn);
+      appendFeed({
+        kind: "flock",
+        actor: "flock",
+        title: locale === "bn" ? "ঝাঁক" : "Flock",
+        detail: reply,
+        callType: next.groupPlan?.callType,
+      });
+    } catch {
+      if (seq !== requestSeqRef.current) return;
+      lastDirectorAtRef.current = Date.now();
+      const fallback = generateLocalWildlifeDirective(worldContext, text, targetSpecies);
+      flightActionsRef.current?.applyNpcDirective(fallback);
+      setDirective(fallback);
+      appendFeed({
+        kind: "flock",
+        actor: "flock",
+        title: locale === "bn" ? "ঝাঁক" : "Flock",
+        detail: locale === "bn" ? (fallback.heroReplyBn || fallback.observationBn) : (fallback.heroReplyEn || fallback.observationEn),
+      });
+    } finally {
+      sendingTextRef.current = false;
+      setSendingText(false);
+    }
+  }, [appendFeed, buildWorldContext, flightActionsRef, locale]);
+
+  useEffect(() => {
+    if (!flying) return;
+    const tick = () => {
+      const nextSnaps = flightActionsRef.current?.readNpcSnapshots() ?? [];
+      setSnapshots(nextSnaps);
+      const nextEcon = flightActionsRef.current?.readNpcEconomy();
+      if (nextEcon) setEconomy(nextEcon);
+
+      const newEvents = flightActionsRef.current?.drainNpcEvents() ?? [];
+      if (newEvents.length > 0) {
+        setFeed((prev) => [...newEvents.reverse(), ...prev].slice(0, 18));
+      }
+
+      if (paused || !settingsRef.current.npcsVisible || directingRef.current || sendingTextRef.current) return;
+
+      const now = Date.now();
+      const contextKey = directorContextKey(birdId, areaLabel, weather.mode, skyIsDay);
+      const contextChanged = contextKey !== lastContextKeyRef.current;
+      const elapsed = now - lastDirectorAtRef.current;
+
+      if (lastDirectorAtRef.current === 0 || elapsed >= DIRECTOR_INTERVAL_MS || (contextChanged && elapsed >= 14_000)) {
+        void refreshDirective(lastDirectorAtRef.current > 0);
+      }
+    };
+
+    tick();
+    const timer = window.setInterval(tick, 800);
+    return () => window.clearInterval(timer);
+  }, [areaLabel, birdId, flightActionsRef, flying, paused, refreshDirective, skyIsDay, weather.mode]);
+
+  const nearbyCount = snapshots.filter((s) => s.distance <= 350).length;
+
+  return {
+    settings,
+    updateSettings,
+    snapshots,
+    economy,
+    feed,
+    nearbyCount,
+    directive,
+    directing,
+    sendingText,
+    emitHeroCall,
+    sendHeroText,
+    refreshDirective,
+  };
+}

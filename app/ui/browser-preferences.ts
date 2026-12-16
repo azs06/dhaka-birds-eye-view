@@ -2,6 +2,11 @@ import { DEFAULT_SOUND_VOLUME, DEFAULT_WIND_VOLUME } from "../audio/flight-audio
 import * as THREE from "three";
 import { type BirdId, readBird } from "../flight/birds";
 import { type CameraMode, parseCameraModeParam } from "../flight/camera-mode";
+import {
+  DEFAULT_NPC_FLOCK_SETTINGS,
+  type FlockDensity,
+  type NpcFlockSettings,
+} from "../flight/npc-types";
 import { duskPainting, resolveSky, solarPosition } from "../atmosphere/sky";
 import { clamp } from "../lib/math";
 
@@ -33,6 +38,51 @@ export function noopSubscribe() {
 export const SOUND_VOLUME_KEY = "bev-sound-volume";
 export const WIND_VOLUME_KEY = "bev-wind-volume";
 export const MUTED_KEY = "bev-sound-muted";
+export const NPC_SETTINGS_KEY = "bev-npc-flock";
+
+const VALID_FLOCK_DENSITIES = new Set<FlockDensity>(["calm", "lively", "rich"]);
+const npcSettingsListeners = new Set<() => void>();
+let cachedNpcSettings: NpcFlockSettings | null = null;
+
+export function readSavedNpcSettings(): NpcFlockSettings {
+  if (cachedNpcSettings) return cachedNpcSettings;
+  try {
+    const raw = window.localStorage.getItem(NPC_SETTINGS_KEY);
+    if (!raw) {
+      cachedNpcSettings = { ...DEFAULT_NPC_FLOCK_SETTINGS };
+      return cachedNpcSettings;
+    }
+    const parsed = JSON.parse(raw) as Partial<NpcFlockSettings>;
+    const density: FlockDensity = parsed.density && VALID_FLOCK_DENSITIES.has(parsed.density)
+      ? parsed.density
+      : DEFAULT_NPC_FLOCK_SETTINGS.density;
+    cachedNpcSettings = {
+      npcsVisible: parsed.npcsVisible !== false,
+      density,
+    };
+    return cachedNpcSettings;
+  } catch {
+    cachedNpcSettings = { ...DEFAULT_NPC_FLOCK_SETTINGS };
+    return cachedNpcSettings;
+  }
+}
+
+export function saveNpcSettings(next: NpcFlockSettings) {
+  cachedNpcSettings = next;
+  try {
+    window.localStorage.setItem(NPC_SETTINGS_KEY, JSON.stringify(next));
+  } catch {
+    // Storage can be unavailable in private browsing. Keep the session setting.
+  }
+  npcSettingsListeners.forEach((listener) => listener());
+}
+
+export function subscribeToNpcSettings(listener: () => void) {
+  npcSettingsListeners.add(listener);
+  return () => {
+    npcSettingsListeners.delete(listener);
+  };
+}
 
 function readLevel(key: string, fallback: number, max: number) {
   try {

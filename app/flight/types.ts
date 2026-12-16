@@ -2,6 +2,7 @@ import type { createFrameSamples } from "./frame-samples";
 import type { Conditions } from "../atmosphere/seasons";
 import type { Lens } from "./photography";
 import type { CameraMode } from "./camera-mode";
+import type { BirdBehavior, BirdCallType, FlockDensity, FlockEconomySnapshot, FlockFeedEvent, NpcBirdSnapshot, WildlifeDirective } from "./npc-types";
 import type { LandmarkModuleStats } from "../world/landmark-data";
 
 // Discrete flight verbs, shared by the keyboard handler and the touch HUD so both
@@ -23,6 +24,14 @@ export type FlightActions = {
   setLens: (next: Lens | null) => void;
   capturePhoto: (postcard?: string) => Promise<Blob | null>;
   readView: () => { lat: number; lon: number; alt: number; yaw: number };
+  readFlightSnapshot: () => { altitude: number; speed: number; verticalSpeed: number; resting: boolean; waterNearby: number; wooded: boolean };
+  readNpcSnapshots: () => NpcBirdSnapshot[];
+  readNpcEconomy: () => FlockEconomySnapshot;
+  drainNpcEvents: () => FlockFeedEvent[];
+  applyNpcDirective: (directive: WildlifeDirective) => void;
+  emitHeroCall: (callType: BirdCallType) => number;
+  setNpcsEnabled: (enabled: boolean) => void;
+  setNpcDensity: (density: FlockDensity) => void;
 };
 export type BirdFlightWindow = Window & {
   __birdFlightDiagnostics?: () => {
@@ -51,6 +60,12 @@ export type BirdFlightWindow = Window & {
       distance: number;
       committed: boolean;
       position: { x: number; y: number; z: number };
+    };
+    npcs: {
+      enabled: boolean;
+      count: number;
+      nearbyCount: number;
+      behaviors: Record<string, BirdBehavior>;
     };
   };
 };

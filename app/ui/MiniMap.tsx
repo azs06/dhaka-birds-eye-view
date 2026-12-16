@@ -1,4 +1,6 @@
 import { type Dispatch, type ReactNode, type RefObject, type SetStateAction } from "react";
+import { birdById } from "../flight/birds";
+import type { NestSiteSnapshot, NpcBirdSnapshot } from "../flight/npc-types";
 import { type Strings, type Locale, fill, placeName } from "../i18n";
 import { clamp } from "../lib/math";
 import { FLIGHT_EXTENT, coordinatesToWorld } from "../world/geo";
@@ -27,13 +29,16 @@ type MiniMapProps = {
   touchDevice: boolean;
   mapStatus: MapStatus;
   skyIsDay: boolean;
+  npcSnapshots: NpcBirdSnapshot[];
+  nestSites: NestSiteSnapshot[];
+  npcsVisible: boolean;
   panelHead: (title: string) => ReactNode;
   sheetNote: ReactNode;
 };
 
 export function MiniMap({
   mapBirdRef, landmarkRangeRef, focusLandmarkRef, locale, t, setInspecting, hudOpen, nearestLandmark,
-  touchDevice, mapStatus, skyIsDay, panelHead, sheetNote,
+  touchDevice, mapStatus, skyIsDay, npcSnapshots, nestSites, npcsVisible, panelHead, sheetNote,
 }: MiniMapProps) {
   return (
     <div className={`hud-w hud-map${hudOpen === "map" ? " open" : ""}`} data-daylight={skyIsDay ? "day" : "night"}>
@@ -71,6 +76,37 @@ export function MiniMap({
             {WATER_LANDMARKS.filter((landmark) => landmark.minimap).map((landmark) => (
               <span key={landmark.label} className="map-river" lang="en" title={placeName(locale, landmark.label)} style={mapPosition(landmark.lat, landmark.lon)}>{landmark.shortLabel}</span>
             ))}
+            {npcsVisible && nestSites.map((nest) => (
+              <span
+                key={nest.nestId}
+                className="map-nest"
+                title={fill(t.npcNestSummary, {
+                  place: placeName(locale, nest.areaName),
+                  level: String(nest.level),
+                  twigs: String(nest.twigs),
+                  need: String(nest.nextLevelTwigs),
+                })}
+                style={{
+                  left: `${50 + clamp(nest.worldX / FLIGHT_EXTENT.x, -1, 1) * 43}%`,
+                  top: `${50 + clamp(nest.worldZ / FLIGHT_EXTENT.z, -1, 1) * 43}%`,
+                }}
+              />
+            ))}
+            {npcsVisible && npcSnapshots.map((npc, index) => {
+              const species = birdById(npc.birdId);
+              const flocking = npc.behavior === "flock_player";
+              return (
+                <span
+                  key={`${npc.birdId}-${index}`}
+                  className={`map-npc${flocking ? " active" : ""}`}
+                  title={t[species.name]}
+                  style={{
+                    left: `${50 + clamp(npc.worldX / FLIGHT_EXTENT.x, -1, 1) * 43}%`,
+                    top: `${50 + clamp(npc.worldZ / FLIGHT_EXTENT.z, -1, 1) * 43}%`,
+                  }}
+                />
+              );
+            })}
             <div ref={mapBirdRef} className="map-bird" />
           </div>
         </div>
