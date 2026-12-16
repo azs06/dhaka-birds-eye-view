@@ -9,20 +9,7 @@ import { WORLD_MESH_CELL_SIZE } from "./mesh-batches";
 import { groundRunsOfRoad } from "./transit-corridors";
 import type { MapPoint, OsmMapData } from "./types";
 
-/**
- * Drawn width of a non-area OSM waterway (0 = not drawn). The bundled map
- * carries no waterway tags, so total length stands in for them: Old Dhaka's
- * web of short, mostly covered drains is skipped, streams and khals draw
- * narrow, and only long lines (canals, river centrelines) keep 8 m.
- */
-export function waterLineWidth(points: MapPoint[]) {
-  let length = 0;
-  for (let index = 1; index < points.length; index++) {
-    length += Math.hypot(points[index][0] - points[index - 1][0], points[index][1] - points[index - 1][1]);
-  }
-  if (length < 400) return 0;
-  return length < 1_500 ? 3 : 8;
-}
+export { clipWaterwayOutsideAreas, waterLineWidth } from "./waterways";
 
 export function proceduralFallbackRoads(): OsmMapData["roads"] {
   const roads: OsmMapData["roads"] = [];
