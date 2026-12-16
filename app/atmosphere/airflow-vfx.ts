@@ -276,7 +276,7 @@ export function createAirflowVfx(scene: THREE.Scene, crow: THREE.Group): Airflow
       ribbon.visible = smoothedTrailOpacity > 0.012 && trailPrimed;
       if (ribbon.visible) {
         ribbonUniforms.uOpacity.value = smoothedTrailOpacity * 0.16;
-        const widthScale = 0.048 + smoothedTrailOpacity * 0.036;
+        const widthScale = 0.012 + smoothedTrailOpacity * 0.009;
         writeRibbonWing(leftHistory, 0, cameraPosition, widthScale);
         writeRibbonWing(rightHistory, 1, cameraPosition, widthScale);
         ribbonPosAttr.needsUpdate = true;

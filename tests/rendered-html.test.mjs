@@ -1067,3 +1067,248 @@ test("flight ships only the WebGL renderer", async () => {
   assert.match(source, /new THREE\.WebGLRenderer\(/);
   assert.doesNotMatch(source, /three\/(webgpu|tsl)|WebGPURenderer|navigator\.gpu/);
 });
+
+test("traffic reserves scaled bodies throughout a tick and separates overpasses", async () => {
+  const { Vector3 } = await import("three");
+  const { TrafficSpace } = await import("../app/world/traffic-space.ts");
+  const space = new TrafficSpace();
+  function pose(x, z, heading = 0, y = 2.25) {
+    const position = new Vector3(x, y, z);
+    return {
+      position, previousPosition: position.clone(), heading, previousHeading: heading,
+      sizeScale: 1, model: { length: 6.2, width: 3, height: 1.55, cabinHeight: 1.15 },
+    };
+  }
+
+  const bus = pose(31, 0);
+  bus.model.length = 11.5;
+  bus.sizeScale = 1.2;
+  space.place(bus, bus.position);
+  assert.equal(space.canPlace(pose(40, 0)), false, "bus extends into next grid cell");
+  assert.equal(space.canPlace(pose(42, 0)), true);
+  assert.equal(space.canPlace(pose(31, 4, Math.PI)), true, "opposing lane");
+  assert.equal(space.canPlace(pose(31, 0, Math.PI / 2, 12)), true, "overpass");
+  assert.equal(space.canPlace(pose(31, 0)), false, "occupied spawn");
+
+  const crossing = pose(31, 5.5, Math.PI / 2);
+  assert.equal(space.canPlace(crossing), true);
+  crossing.previousPosition.z = -2;
+  assert.equal(space.canPlace(crossing), false, "interpolated crossing");
+  space.place(bus, new Vector3(-100, 2.25, 0));
+  bus.previousPosition.copy(bus.position);
+  assert.equal(space.canPlace(crossing), true, "old cell released");
+});
+
+test("pedal rickshaws fit their traffic footprint and hold back following cars", async () => {
+  const { Vector3 } = await import("three");
+  const { createRickshaws, rickshaw } = await import("../app/world/rickshaw.ts");
+  const { TrafficSpace } = await import("../app/world/traffic-space.ts");
+  const mesh = createRickshaws(2);
+  mesh.geometry.computeBoundingBox();
+  const { min, max } = mesh.geometry.boundingBox;
+  assert.ok(Math.max(-min.x, max.x) <= rickshaw.length / 2);
+  assert.ok(Math.max(-min.z, max.z) <= rickshaw.width / 2);
+  assert.ok(min.y >= -rickshaw.height / 2 - 1e-6);
+  assert.ok(max.y <= rickshaw.height / 2 + rickshaw.cabinHeight);
+
+  const space = new TrafficSpace();
+  const rider = {
+    position: new Vector3(), previousPosition: new Vector3(),
+    heading: 0, previousHeading: 0, sizeScale: 1, model: rickshaw,
+  };
+  space.place(rider, rider.position);
+  const follower = {
+    ...rider, previousPosition: new Vector3(-7, 0, 0), position: new Vector3(-5, 0, 0),
+    model: { length: 6.2, width: 3, height: 1.55, cabinHeight: 1.15 },
+  };
+  assert.equal(space.canPlace(follower), false);
+  space.place(rider, new Vector3(1, 0, 0));
+  assert.equal(space.canPlace(follower), true);
+  mesh.dispose();
+  mesh.geometry.dispose();
+  mesh.material.dispose();
+});
+
+test("a water dive needs open water ahead and surfaces once per held descent", async () => {
+  const { clearDivePath, WaterDive, WATER_LEVEL, DIVE_FLOOR } = await import("../app/flight/water-dive.ts");
+  const lake = (x, z) => Math.abs(x) < 60 && Math.abs(z) < 60;
+  assert.equal(clearDivePath(lake, 0, 0, 0, 29), true);
+  assert.equal(clearDivePath(lake, 0, 0, 0, 54), false, "boost needs more room");
+  assert.equal(clearDivePath(lake, 45, 0, -Math.PI / 2, 29), false, "near bank");
+  assert.equal(clearDivePath((x, z) => lake(x, z) && Math.abs(z + 18) > 5, 0, 0, 0, 29), false, "bridge");
+
+  const dive = new WaterDive();
+  assert.equal(dive.update(WATER_LEVEL, true, false), undefined);
+  assert.equal(dive.update(WATER_LEVEL, true, true), "entry");
+  assert.equal(dive.update(DIVE_FLOOR, true, true), undefined);
+  assert.equal(dive.update(WATER_LEVEL + 0.1, true, true), "exit");
+  dive.update(10, true, true);
+  assert.ok(dive.recovering);
+  dive.update(10, false, true);
+  assert.equal(dive.recovering, false);
+  assert.equal(dive.update(WATER_LEVEL, true, true), "entry");
+  dive.update(10, false, false);
+  assert.equal(dive.submerged, false);
+});
+
+test("playable birds glide at 2–3 metres and plant their feet on a perch", async () => {
+  const { AnimationMixer, Box3, Vector3 } = await import("three");
+  const { GLTFLoader } = await import("three/examples/jsm/loaders/GLTFLoader.js");
+  const { buildWingChain, disposeBirdModel } = await import("../app/flight/bird-rig.ts");
+  for (const bird of BIRDS) {
+    const file = await readFile(new URL(`../public${bird.model}`, import.meta.url));
+    const { scene, animations } = await new GLTFLoader().parseAsync(Uint8Array.from(file).buffer, "");
+    scene.scale.setScalar(bird.wingspan / bird.modelSpan);
+    const left = buildWingChain(scene, "L", -1);
+    const right = buildWingChain(scene, "R", 1);
+    assert.ok(left && right, `${bird.id} wing joints`);
+    const mixer = new AnimationMixer(scene);
+    const glide = mixer.clipAction(animations.find(clip => clip.name === "Glide")).play();
+    for (const phase of [0, 0.25, 0.5, 0.75]) {
+      mixer.setTime(phase * glide.getClip().duration);
+      const span = new Box3().setFromObject(scene, true).getSize(new Vector3()).x;
+      assert.ok(span >= 2 && span <= 3, `${bird.id} glide span ${span}`);
+      const tips = right.tipAnchor.getWorldPosition(new Vector3()).x - left.tipAnchor.getWorldPosition(new Vector3()).x;
+      assert.ok(Math.abs(span - tips) < 0.08, `${bird.id} tips ${tips} vs span ${span}`);
+    }
+    glide.setEffectiveWeight(0.04);
+    mixer.clipAction(animations.find(clip => clip.name === "Rest")).play().setEffectiveWeight(0.96);
+    scene.position.y = bird.perchHeight;
+    mixer.update(0.1);
+    scene.updateMatrixWorld(true);
+    for (const side of ["L", "R"]) {
+      const foot = scene.getObjectByName("FootJoint" + side);
+      const height = new Box3().setFromObject(foot, true).min.y;
+      assert.ok(Math.abs(height) < 0.015, `${bird.id} foot height ${height}`);
+    }
+    disposeBirdModel(scene);
+  }
+});
+
+test("a low dive camera keeps its near plane clear of the lake", async () => {
+  const { waterNearPlane, WATER_LEVEL } = await import("../app/flight/water-dive.ts");
+  // The first-person height limit, the failing chase frame, and normal flight.
+  for (const height of [WATER_LEVEL + 0.65, 1.74, 3.5, 10]) {
+    const near = waterNearPlane(height);
+    assert.ok(near > 0);
+    // Even pointed down, the near plane's lower edge cannot reach the water.
+    assert.ok(height - near / Math.cos(33 * Math.PI / 180) > 0.53);
+  }
+  assert.equal(waterNearPlane(10), 2);
+});
+
+test("diving posture does not compound on constant Glide tracks and dives clear landmark clearings and banks", async () => {
+  const { AnimationMixer, Euler, Quaternion } = await import("three");
+  const { GLTFLoader } = await import("three/examples/jsm/loaders/GLTFLoader.js");
+  const { buildBirdRig, captureRigPose, disposeBirdModel, restoreRigPose } = await import("../app/flight/bird-rig.ts");
+  const { DIVE_FLOOR, diveFloorAltitude } = await import("../app/flight/water-dive.ts");
+
+  const collidersSource = await readFile(new URL("../app/world/colliders.ts", import.meta.url), "utf8");
+  const clearingTop = Number(collidersSource.match(/LANDMARK_CLEARING_TOP\s*=\s*(-?\d+(?:\.\d+)?)/)?.[1]);
+  assert.ok(clearingTop + 5.5 < DIVE_FLOOR, `clearing collider ${clearingTop} stays below submerged dives`);
+  assert.equal(diveFloorAltitude(10, false, 10, 1 / 60), 10);
+  assert.equal(diveFloorAltitude(4, true, 10, 1 / 60), DIVE_FLOOR);
+  const bankStep = diveFloorAltitude(4, false, 10, 1 / 60);
+  assert.ok(bankStep > 4 && bankStep < 4.5, `smooth bank floor ${bankStep}`);
+  assert.ok(diveFloorAltitude(-0.5, false, 10, 1 / 60) >= 2, "clears ground/roads when crossing a bank");
+
+  const audioSource = await readFile(new URL("../app/audio/flight-audio.ts", import.meta.url), "utf8");
+  const splashBody = audioSource.match(/splash\(strength[^)]*\)\s*\{[\s\S]*?\n    \},/)?.[0] ?? "";
+  assert.match(splashBody, /shape\.frequency\.setValueAtTime\(2400,\s*now\)/);
+  assert.match(splashBody, /envelope\.gain\.setValueAtTime\(0,\s*now\)/);
+
+  const file = await readFile(new URL(`../public${BIRDS[0].model}`, import.meta.url));
+  const { scene, animations } = await new GLTFLoader().parseAsync(Uint8Array.from(file).buffer, "");
+  const rig = buildBirdRig(scene);
+  assert.ok(rig.wingL && rig.wingR);
+  const mixer = new AnimationMixer(scene);
+  mixer.clipAction(animations.find(clip => clip.name === "Glide")).play().setEffectiveWeight(1);
+  const delta = new Quaternion().setFromEuler(new Euler(0, 0.14, 0.06, "YXZ"));
+  let firstForearm = null;
+  for (let frame = 0; frame < 30; frame++) {
+    restoreRigPose(rig);
+    mixer.update(1 / 60);
+    captureRigPose(rig);
+    rig.wingL.forearm.quaternion.multiply(delta);
+    rig.wingL.shoulder.scale.x *= 0.84;
+    if (!firstForearm) firstForearm = rig.wingL.forearm.quaternion.clone();
+  }
+  assert.ok(firstForearm.equals(rig.wingL.forearm.quaternion), "forearm rotation stayed stable");
+  assert.ok(Math.abs(rig.wingL.shoulder.scale.x - 0.84) < 1e-5, "shoulder scale stayed stable");
+  disposeBirdModel(scene);
+});
+
+test("all Dhaka vehicle meshes fit their traffic footprints with wheels grounded and night lights wired", async () => {
+  const { createVehicleGeometry, createVehicleMaterial, VEHICLE_SPECS } = await import("../app/world/vehicles.ts");
+  const { createRickshawGeometry } = await import("../app/world/rickshaw.ts");
+
+  const material = createVehicleMaterial();
+  assert.ok(material.userData.nightGlowIntensity > 1);
+  material.dispose();
+
+  for (const kind of ["car", "van", "bus", "truck", "cng", "rickshaw"]) {
+    const spec = VEHICLE_SPECS[kind];
+    const geometry = kind === "rickshaw" ? createRickshawGeometry() : createVehicleGeometry(kind);
+    geometry.computeBoundingBox();
+    const { min, max } = geometry.boundingBox;
+    assert.ok(Math.max(-min.x, max.x) <= spec.length / 2 + 1e-6, `${kind} length ${min.x}..${max.x}`);
+    assert.ok(Math.max(-min.z, max.z) <= spec.width / 2 + 1e-6, `${kind} width ${min.z}..${max.z}`);
+    assert.ok(Math.abs(min.y - -spec.height / 2) < 0.02, `${kind} tires grounded at ${min.y} vs ${-spec.height / 2}`);
+    assert.ok(max.y <= spec.height / 2 + spec.cabinHeight + 1e-6, `${kind} height ${max.y}`);
+
+    const paint = geometry.getAttribute("aPaint");
+    const roughness = geometry.getAttribute("aRoughness");
+    const glow = geometry.getAttribute("aGlow");
+    assert.ok(paint && roughness && glow, `${kind} surface attributes`);
+    let hasPaint = false;
+    let hasGlow = false;
+    for (let i = 0; i < paint.count; i++) {
+      if (paint.getX(i) > 0.5) hasPaint = true;
+      if (glow.getX(i) + glow.getY(i) + glow.getZ(i) > 0.5) hasGlow = true;
+    }
+    assert.ok(hasPaint, `${kind} has paintable body panels`);
+    assert.ok(hasGlow, `${kind} has night lights`);
+    const triangles = geometry.getAttribute("position").count / 3;
+    assert.ok(triangles > 40 && triangles < 1500, `${kind} triangle count ${triangles}`);
+    geometry.dispose();
+  }
+});
+
+test("water hydrodynamics scale plunge depth, quadratic drag, buoyancy and splash energy with impact", async () => {
+  const { DIVE_FLOOR, splashEnergy, stepWaterHydrodynamics, WaterDive, WATER_LEVEL } = await import("../app/flight/water-dive.ts");
+
+  function plungeDepth(entrySpeed, entryVy) {
+    let y = WATER_LEVEL - 0.02;
+    let speed = entrySpeed;
+    let vy = entryVy;
+    let maxDepth = 0;
+    for (let i = 0; i < 180 && y <= WATER_LEVEL; i++) {
+      const next = stepWaterHydrodynamics(y, speed, vy, true, 1 / 60);
+      assert.ok(next.speed <= speed + 1e-9, "water drag slows forward speed");
+      speed = next.speed;
+      vy = next.verticalSpeed;
+      y = Math.max(DIVE_FLOOR, y + vy / 60);
+      maxDepth = Math.max(maxDepth, WATER_LEVEL - y);
+    }
+    assert.ok(y > WATER_LEVEL, "buoyancy returns bird to the surface");
+    return { maxDepth, exitSpeed: speed, exitVy: vy };
+  }
+
+  const gentle = plungeDepth(22, -4);
+  const steep = plungeDepth(50, -15);
+  assert.ok(steep.maxDepth > gentle.maxDepth + 0.8, `steep ${steep.maxDepth} deeper than gentle ${gentle.maxDepth}`);
+  assert.ok(splashEnergy(54, -15, "entry") > splashEnergy(22, -4, "entry") + 0.5);
+  assert.ok(splashEnergy(16, 11, "exit") > splashEnergy(15, 3, "exit") + 0.25);
+
+  const skim = stepWaterHydrodynamics(WATER_LEVEL + 1, 28, -2, true, 1 / 60);
+  assert.ok(skim.skim > 0.7 && skim.submersion === 0);
+  assert.ok(skim.verticalSpeed > -2, "ground effect gently cushions shallow water skim");
+
+  const dive = new WaterDive();
+  assert.equal(dive.update(WATER_LEVEL - 0.4, true, true), "entry");
+  assert.equal(dive.update(WATER_LEVEL - 1.1, true, true), undefined);
+  assert.equal(dive.update(WATER_LEVEL + 0.2, true, true), "exit");
+  assert.ok(dive.wetness > 0.8);
+  dive.decayWetness(2.5);
+  assert.equal(dive.wetness, 0);
+});

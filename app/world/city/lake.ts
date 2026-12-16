@@ -1,3 +1,5 @@
+import { pointInPolygon } from "../../lib/math";
+import type { MapPoint } from "../types";
 import { createWaterMaterial } from "../water";
 import * as THREE from "three";
 import type { WaterRibbon } from "../types";
@@ -18,6 +20,9 @@ export function addHatirjheelLake(city: CityContext) {
   top.slice(1).forEach((p) => waterShape.lineTo(p.x, p.y));
   bottom.reverse().forEach((p) => waterShape.lineTo(p.x, p.y));
   waterShape.closePath();
+  const bank = [...top, ...bottom].map(({ x, y }): MapPoint => [x, -y]);
+  scene.userData.openWater = (x: number, z: number) =>
+    Math.abs(x + 590) > 22 && Math.abs(x + 70) > 22 && Math.abs(x - 510) > 22 && pointInPolygon(x, z, bank);
   const water = new THREE.Mesh(
     new THREE.ShapeGeometry(waterShape),
     createWaterMaterial({
@@ -30,7 +35,7 @@ export function addHatirjheelLake(city: CityContext) {
       polygonOffsetFactor: 2,
       polygonOffsetUnits: 2,
       alphaHash: true,
-    }, [[...top, ...bottom].map(({ x, y }) => [x, -y])]),
+    }, [bank]),
   );
   water.rotation.x = -Math.PI / 2;
   water.position.y = 0.45;

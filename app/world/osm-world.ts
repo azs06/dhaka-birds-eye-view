@@ -339,6 +339,14 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     const key = clearanceKey(Math.floor(x / clearanceCellSize), Math.floor(z / clearanceCellSize));
     return (waterAreaClearanceGrid.get(key) ?? []).some((points) => pointInPolygon(x, z, points));
   };
+  const openWater = (x: number, z: number) => {
+    if (!inWaterAreaOsm(x, z)) return false;
+    const key = clearanceKey(Math.floor(x / clearanceCellSize), Math.floor(z / clearanceCellSize));
+    for (const road of roadClearanceGrid.get(key) ?? []) {
+      if (distanceToSegmentSquared(x, z, road.x1, road.z1, road.x2, road.z2) <= road.radius ** 2) return false;
+    }
+    return true;
+  };
   let shoreHorizonCount = 0;
   for (const feature of data.water) {
     if (shoreHorizonCount >= 620) break;
@@ -431,5 +439,5 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     }
     root.visible = true;
   };
-  return { colliders, roofs, mapRoofs: waterAreaMaterial.mapRoofs, reveal, dispose, hasRoads: data.roads.length > 0 };
+  return { colliders, roofs, openWater, mapRoofs: waterAreaMaterial.mapRoofs, reveal, dispose, hasRoads: data.roads.length > 0 };
 }

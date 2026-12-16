@@ -10,10 +10,10 @@ export type BuildingCollider = {
   /** Landmark colliders only: clear ground procedural plots keep from it, in metres. */
   gap?: number;
 };
-// Top of a landmark "clearing" collider: low enough that the bird's
-// `y < top + 5.5` strike test never fires, so it only keeps generic buildings
-// and trees off a landmark's plaza or lawn.
-export const LANDMARK_CLEARING_TOP = -6;
+// Top of a landmark "clearing" collider: well below DIVE_FLOOR - 5.5 so the
+// bird's `y < top + 5.5` strike test never fires even during a water dive,
+// keeping it strictly for blocking generic buildings and trees on plazas/lawns.
+export const LANDMARK_CLEARING_TOP = -20;
 export type Perch = {
   position: THREE.Vector3;
   label: string;

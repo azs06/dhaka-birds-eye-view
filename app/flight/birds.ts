@@ -13,11 +13,11 @@ export type Bird = {
   note: keyof Strings;
   // Body, accent and bill colours, shown as a swatch beside the name.
   swatch: [string, string, string];
-  // Real sizes run from a 19 cm robin to a 60 cm kite. They are compressed
-  // here so the smallest is still readable from the chase camera.
-  scale: number;
-  // How far to shift the perched model so its feet, not the crow's, meet the roof.
-  restLift: number;
+  // World metres at full glide, and the same span in the unscaled GLB.
+  wingspan: number;
+  modelSpan: number;
+  // Body origin above the toes in the blended rest pose, in metres.
+  perchHeight: number;
   // Wingbeat speed relative to the crow, and how much of the cruise is flapping
   // rather than gliding: a kite soars, a parakeet never stops beating.
   flapRate: number;
@@ -25,12 +25,12 @@ export type Bird = {
 };
 
 export const BIRDS: Bird[] = [
-  { id: "crow", model: "/models/dhaka-house-crow.glb", name: "birdCrow", note: "birdCrowNote", swatch: ["#1d232b", "#82827d", "#14171a"], scale: 0.92, restLift: 0, flapRate: 0.86, cruiseFlap: 0.1 },
-  { id: "doel", model: "/models/bird-doel.glb", name: "birdDoel", note: "birdDoelNote", swatch: ["#1c2333", "#eeece4", "#15171b"], scale: 0.74, restLift: -0.25, flapRate: 1.12, cruiseFlap: 0.18 },
-  { id: "shalik", model: "/models/bird-shalik.glb", name: "birdShalik", note: "birdShalikNote", swatch: ["#74513a", "#1f2126", "#e6b422"], scale: 0.8, restLift: -0.14, flapRate: 1.02, cruiseFlap: 0.15 },
-  { id: "chil", model: "/models/bird-chil.glb", name: "birdChil", note: "birdChilNote", swatch: ["#6c4c36", "#a98b68", "#dcb63c"], scale: 1.1, restLift: 0.2, flapRate: 0.66, cruiseFlap: 0.04 },
-  { id: "tiya", model: "/models/bird-tiya.glb", name: "birdTiya", note: "birdTiyaNote", swatch: ["#62b03c", "#3fa9a6", "#d43c30"], scale: 0.82, restLift: -0.17, flapRate: 1.1, cruiseFlap: 0.18 },
-  { id: "machhranga", model: "/models/bird-machhranga.glb", name: "birdMachhranga", note: "birdMachhrangaNote", swatch: ["#2aa6c8", "#8d4c2b", "#d2422e"], scale: 0.8, restLift: -0.16, flapRate: 1.05, cruiseFlap: 0.16 },
+  { id: "crow", model: "/models/dhaka-house-crow.glb", name: "birdCrow", note: "birdCrowNote", swatch: ["#1d232b", "#82827d", "#14171a"], wingspan: 2.55, modelSpan: 12.524, perchHeight: 0.254, flapRate: 0.86, cruiseFlap: 0.1 },
+  { id: "doel", model: "/models/bird-doel.glb", name: "birdDoel", note: "birdDoelNote", swatch: ["#1c2333", "#eeece4", "#15171b"], wingspan: 2.02, modelSpan: 10.862, perchHeight: 0.222, flapRate: 1.12, cruiseFlap: 0.18 },
+  { id: "shalik", model: "/models/bird-shalik.glb", name: "birdShalik", note: "birdShalikNote", swatch: ["#74513a", "#1f2126", "#e6b422"], wingspan: 2.25, modelSpan: 11.506, perchHeight: 0.243, flapRate: 1.02, cruiseFlap: 0.15 },
+  { id: "chil", model: "/models/bird-chil.glb", name: "birdChil", note: "birdChilNote", swatch: ["#6c4c36", "#a98b68", "#dcb63c"], wingspan: 2.98, modelSpan: 15.776, perchHeight: 0.236, flapRate: 0.66, cruiseFlap: 0.04 },
+  { id: "tiya", model: "/models/bird-tiya.glb", name: "birdTiya", note: "birdTiyaNote", swatch: ["#62b03c", "#3fa9a6", "#d43c30"], wingspan: 2.4, modelSpan: 11.817, perchHeight: 0.24, flapRate: 1.1, cruiseFlap: 0.18 },
+  { id: "machhranga", model: "/models/bird-machhranga.glb", name: "birdMachhranga", note: "birdMachhrangaNote", swatch: ["#2aa6c8", "#8d4c2b", "#d2422e"], wingspan: 2.12, modelSpan: 10.908, perchHeight: 0.236, flapRate: 1.05, cruiseFlap: 0.16 },
 ];
 
 export const DEFAULT_BIRD: BirdId = "crow";
