@@ -1,4 +1,4 @@
-import { clearDivePath, diveFloorAltitude, WaterDive, WATER_LEVEL, waterNearPlane } from "./water-dive";
+import { clearDivePath, diveFloorAltitude, splashEnergy, stepWaterHydrodynamics, WaterDive, WATER_LEVEL, waterNearPlane } from "./water-dive";
 import { createShadowRefresh } from "./shadow-refresh";
 import { createMainThreadYielder } from "../lib/scheduling";
 import { createFrameSamples } from "./frame-samples";
@@ -6,7 +6,7 @@ import { createViewFrustum } from "../world/view-culling";
 import { soundscapeAt } from "../audio/soundscape";
 import { drawPostcard, photoCamera, type Lens } from "./photography";
 import { previewWeather, readConditions } from "../atmosphere/seasons";
-import { createDiveSpray, waterSky } from "../world/water";
+import { createDiveSpray, WATER_WAKE_SLOTS, waterSky } from "../world/water";
 import { createCinema } from "../atmosphere/cinema";
 import { journeys, journeyIds, type Journey } from "./journeys";
 import { type Dispatch, type RefObject, type SetStateAction, useEffect } from "react";
@@ -234,6 +234,11 @@ export function useFlightScene({
     const spray = createDiveSpray(scene);
     const splashes = waterSky.uWaterSplash.value;
     for (const ring of splashes) ring.z = 10;
+    const wakes = waterSky.uWaterWake.value;
+    for (const wake of wakes) wake.z = 10;
+    let wakeCursor = 0;
+    let wakeTimer = 0;
+    let mistTimer = 0;
     let cityLife: ReturnType<typeof addCityLife> | undefined;
     relabelRef.current = (nextLocale) => (scene.userData.relabel as ((locale: Locale) => void) | undefined)?.(nextLocale);
     relabelRef.current(localeRef.current);
@@ -895,7 +900,9 @@ export function useFlightScene({
         const world = coordinatesToWorld(lat, lon);
         crow.position.set(world.x, alt, world.y);
         dive.reset();
+        spray.reset();
         for (const ring of splashes) ring.z = 10;
+        for (const wake of wakes) wake.z = 10;
         // Face the middle of the city so the attract orbit opens on the skyline
         // rather than on the empty edge of the map.
         yaw = Math.atan2(world.x, world.y);
@@ -1184,7 +1191,8 @@ export function useFlightScene({
       smoothedTurn = !active ? 0 : landingCommit ? turn : THREE.MathUtils.lerp(smoothedTurn, turn, inputBlend);
       smoothedClimb = !active ? 0 : landingCommit ? 0 : THREE.MathUtils.lerp(smoothedClimb, climb, inputBlend);
 
-      const targetYawRate = smoothedTurn * (landingCommit ? 0.58 + speed / 180 : 0.44 + speed / 210);
+      const waterTurnDamp = dive.submerged ? 0.45 : 1;
+      const targetYawRate = smoothedTurn * (landingCommit ? 0.58 + speed / 180 : 0.44 + speed / 210) * waterTurnDamp;
       yawRate = THREE.MathUtils.lerp(yawRate, targetYawRate, 1 - Math.pow(landingCommit ? 0.82 : 0.88, dt * 60));
       yaw += yawRate * dt;
       flapKick = Math.max(0, flapKick - dt * 1.45);
@@ -1214,6 +1222,8 @@ export function useFlightScene({
       // over a river or converting a dive into a zoom-climb feels buoyant and real.
       if (!active || braking) {
         swoopMomentum = Math.max(0, swoopMomentum - 10 * dt);
+      } else if (dive.submerged) {
+        swoopMomentum = Math.max(0, swoopMomentum - 28 * dt);
       } else if (verticalSpeed < -2) {
         const diveFeed = clamp((-verticalSpeed - 2) / 18, 0, 1);
         swoopMomentum = Math.min(12, swoopMomentum + diveFeed * 11 * dt);
@@ -1301,11 +1311,22 @@ export function useFlightScene({
                 : smoothedClimb < -0.02
                   ? 1.65
                   : 1.95;
-      if (active && pullOut) {
+      let waterSkim = 0;
+      if (active && lowOverWater && dive.submerged) {
+        const hydro = stepWaterHydrodynamics(crow.position.y, speed, verticalSpeed, true, dt);
+        verticalSpeed = hydro.verticalSpeed;
+        speed = hydro.speed;
+        waterSkim = hydro.skim;
+      } else if (active && pullOut) {
         const lift = Math.min(14, (MIN_FLIGHT_ALTITUDE + 1 - crow.position.y) * 2);
         verticalSpeed = THREE.MathUtils.lerp(verticalSpeed, Math.max(lift, targetVerticalSpeed), 1 - Math.exp(-4 * dt));
       } else {
         verticalSpeed = THREE.MathUtils.lerp(verticalSpeed, targetVerticalSpeed, 1 - Math.exp(-verticalResponse * dt));
+      }
+      if (active && lowOverWater && !dive.submerged) {
+        const hydro = stepWaterHydrodynamics(crow.position.y, speed, verticalSpeed, true, dt);
+        verticalSpeed = hydro.verticalSpeed;
+        waterSkim = hydro.skim;
       }
       const verticalAccel = dt > 1e-4 ? (verticalSpeed - previousVerticalSpeed) / dt : 0;
       previousVerticalSpeed = verticalSpeed;
@@ -1322,7 +1343,7 @@ export function useFlightScene({
             0.44,
           );
       pitch = THREE.MathUtils.lerp(pitch, targetPitch, 1 - Math.pow(0.88, dt * 60));
-      const targetRoll = smoothedTurn * 0.36;
+      const targetRoll = smoothedTurn * (dive.submerged ? 0.14 : 0.36);
       roll = THREE.MathUtils.lerp(roll, targetRoll, 1 - Math.pow(0.87, dt * 60));
       const diveEnergy = Math.max(clamp(-verticalSpeed * 0.58, 0, 11), swoopMomentum);
       const climbCost = clamp(verticalSpeed * 0.28, 0, 6);
@@ -1346,9 +1367,9 @@ export function useFlightScene({
           ? Math.min(BRAKE_SPEED, assistedTarget)
           : assistedTarget;
       const throttleResponse = braking ? 3.4 : boost ? 1.7 : THREE.MathUtils.lerp(1.2, 2.8, approachBlend);
-      speed = active && dive.submerged
-        ? THREE.MathUtils.lerp(speed, 9, 1 - Math.exp(-6 * dt))
-        : THREE.MathUtils.lerp(speed, targetSpeed, 1 - Math.exp(-throttleResponse * dt));
+      if (!(active && lowOverWater && dive.submerged)) {
+        speed = THREE.MathUtils.lerp(speed, targetSpeed, 1 - Math.exp(-throttleResponse * dt));
+      }
 
       horizontalForward.set(-Math.sin(yaw), 0, -Math.cos(yaw));
       forward.set(horizontalForward.x, clamp(verticalSpeed / Math.max(speed, 1), -0.52, 0.48), horizontalForward.z).normalize();
@@ -1424,15 +1445,80 @@ export function useFlightScene({
         crow.position.y = floorAltitude;
         verticalSpeed = Math.max(verticalSpeed, 0);
       }
-      if (!pausedRef.current && !lens) for (const ring of splashes) ring.z += dt;
+      if (!pausedRef.current && !lens) {
+        for (const ring of splashes) ring.z += dt;
+        for (const wake of wakes) wake.z += dt;
+      }
       if (active) {
+        dive.decayWetness(dt);
         const crossing = dive.update(crow.position.y, diveHeld, overWater);
         if (crossing) {
-          const strength = crossing === "entry" ? 1 : 0.65;
-          const ring = splashes[crossing === "entry" ? 0 : 1];
+          const isEntry = crossing === "entry";
+          const strength = splashEnergy(speed, verticalSpeed, crossing);
+          if (isEntry) {
+            dive.entryEnergy = strength;
+            // Water impact impulse bleeds entry velocity and jolts the lens slightly.
+            speed = Math.max(7.5, speed * (1 - 0.14 * Math.min(1, strength)));
+            if (!reducedMotion) cameraKick = Math.max(cameraKick, 0.04 + strength * 0.06);
+          } else {
+            // Vigorous emergence wingbeats break surface tension on climb-out.
+            flapKick = Math.max(flapKick, 0.55 + dive.wetness * 0.35);
+          }
+          const ring = splashes[isEntry ? 0 : 1];
           ring.set(crow.position.x, crow.position.z, 0, reducedMotion ? 0 : strength);
-          if (!reducedMotion) spray.emit(ring);
-          flightAudio.splash(strength);
+          if (!reducedMotion) {
+            spray.emitSplash(
+              crow.position.x,
+              crow.position.z,
+              horizontalForward.x * speed,
+              horizontalForward.z * speed,
+              strength,
+              isEntry,
+            );
+          }
+          flightAudio.splash(strength, isEntry);
+        }
+        if (!pausedRef.current && !lens && !reducedMotion) {
+          // Stamp expanding wake rings along the bird's path while submerged or skimming.
+          if (overWater && (dive.submerged || waterSkim > 0.12)) {
+            wakeTimer += dt;
+            const wakeStep = dive.submerged ? 0.085 : 0.12;
+            if (wakeTimer >= wakeStep) {
+              wakeTimer = 0;
+              const downwash = Math.max(0, strokeLiftSignal) * 0.45;
+              const wakeStrength = dive.submerged
+                ? 0.95
+                : waterSkim * (0.42 + downwash) * clamp(speed / 24, 0.35, 1.15);
+              wakes[wakeCursor].set(crow.position.x, crow.position.z, 0, wakeStrength);
+              wakeCursor = (wakeCursor + 1) % WATER_WAKE_SLOTS;
+            }
+          }
+          // Emit surface-skimming mist and wet droplets shedding off the wings after breach.
+          const skimmingSurface = overWater && !dive.submerged && crow.position.y < WATER_LEVEL + 1.45 && speed > 10;
+          const sheddingWater = !dive.submerged && dive.wetness > 0.08;
+          if (skimmingSurface || sheddingWater) {
+            mistTimer += dt;
+            if (mistTimer >= 0.045) {
+              mistTimer = 0;
+              const sideX = -horizontalForward.z;
+              const sideZ = horizontalForward.x;
+              if (skimmingSurface) {
+                spray.emitTrail(
+                  crow.position.x, crow.position.y, crow.position.z,
+                  horizontalForward.x * speed, verticalSpeed, horizontalForward.z * speed,
+                  sideX, sideZ, birdTraits.wingspan, 3, true,
+                );
+              }
+              if (sheddingWater) {
+                const drops = Math.max(1, Math.round(dive.wetness * 4));
+                spray.emitTrail(
+                  crow.position.x, crow.position.y, crow.position.z,
+                  horizontalForward.x * speed, verticalSpeed, horizontalForward.z * speed,
+                  sideX, sideZ, birdTraits.wingspan, drops, false,
+                );
+              }
+            }
+          }
         }
       }
       if (!pausedRef.current && !lens) spray.update(dt);
@@ -1469,8 +1555,9 @@ export function useFlightScene({
         const diveSuppression = clamp(diveIntent * 0.92 + diveVelFactor * 0.88, 0, 1);
         const brakeFlap = active && braking && speed > BRAKE_SPEED + 3 ? 0.36 : 0;
         const cruiseFlap = birdTraits.cruiseFlap * (1 - diveSuppression) + (boost && diveSuppression < 0.4 ? 0.24 * (1 - diveSuppression) : 0);
-        const desiredFlapWeight = active
-          ? (flapKick > 0 ? 0.96 : clamp(Math.max(climbFlap, cruiseFlap, brakeFlap), 0, 0.94))
+        const wetFlap = !dive.submerged ? dive.wetness * 0.45 : 0;
+        const desiredFlapWeight = active && !dive.submerged
+          ? (flapKick > 0 ? 0.96 : clamp(Math.max(climbFlap, cruiseFlap, brakeFlap, wetFlap), 0, 0.94))
           : 0;
         const flapWeight = THREE.MathUtils.lerp(flapAction.getEffectiveWeight(), desiredFlapWeight, 1 - Math.pow(0.84, dt * 60));
         flapAction.setEffectiveWeight(flapWeight);
@@ -2071,7 +2158,7 @@ export function useFlightScene({
           flightEffectRef.current.style.transform = `scale(${1 + effectStrength * 0.012})`;
         }
       }
-      flightAudio.setFlight(restingRef.current ? 0 : speed, crow.position.y, restingRef.current ? 0 : verticalSpeed, restingRef.current, waterNearby, wooded);
+      flightAudio.setFlight(restingRef.current ? 0 : speed, crow.position.y, restingRef.current ? 0 : verticalSpeed, restingRef.current, waterNearby, wooded, dive.submerged);
       if (compassRef.current) {
         // Forward is (-sin yaw, 0, -cos yaw), so the true compass bearing
         // (clockwise from north) is -yaw — using +yaw mirrors east and west.

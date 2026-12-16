@@ -1,6 +1,7 @@
 import { DECK_HALF, deckY, HATIRJHEEL_WAYS } from "./hatirjheel-deck";
-import { createRickshaws, rickshaw } from "./rickshaw";
+import { createRickshawGeometry } from "./rickshaw";
 import { TrafficSpace, type TrafficPose } from "./traffic-space";
+import { createVehicleGeometry, createVehicleMaterial, VEHICLE_SPECS, type VehicleKind, type VehicleSpec } from "./vehicles";
 import * as THREE from "three";
 import { ELEVATED_ROAD_GROUND } from "./elevated-roads";
 import { clamp, seededRandom } from "../lib/math";
@@ -16,22 +17,18 @@ export type TrafficSimulation = {
   readonly vehicleCount: number;
   readonly tickHz: number;
 };
-// Dimensions in metres. The local +X end is the front of the vehicle.
-const car = { length: 6.2, width: 3, height: 1.55, cabinLength: 3.15, cabinHeight: 1.15, cabinOffset: 0 };
-const van = { length: 7, width: 3, height: 1.6, cabinLength: 5.8, cabinHeight: 1.8, cabinOffset: -0.35 };
-const bus = { length: 11.5, width: 3, height: 1.8, cabinLength: 11, cabinHeight: 2, cabinOffset: 0 };
-const truck = { length: 9, width: 3, height: 1.65, cabinLength: 2.8, cabinHeight: 1.95, cabinOffset: 3 };
-function vehicleModel(sample: number, major: boolean) {
-  if (sample < 0.6) return car;
-  if (sample < 0.8 || !major) return van;
-  return sample < 0.92 ? bus : truck;
+function motorModel(sample: number, major: boolean): VehicleSpec {
+  if (sample < 0.56) return VEHICLE_SPECS.car;
+  if (sample < 0.78 || !major) return VEHICLE_SPECS.van;
+  return sample < 0.91 ? VEHICLE_SPECS.bus : VEHICLE_SPECS.truck;
 }
 
 type TrafficVehicle = TrafficPose & {
-  model: typeof car | typeof rickshaw;
+  model: VehicleSpec;
+  color: THREE.Color;
   route: MapPoint[];
   onLakeBridge: boolean;
-  /** Height of the vehicle's centre at each route point (elevated decks), or null on the ground. */
+  /** Height of the road deck surface at each route point (elevated decks), or null on the ground. */
   routeY: number[] | null;
   /** Index into the elevated routes (one-way decks run on into the next chain), or -1. */
   elevatedRoute: number;
@@ -63,7 +60,7 @@ const TRAFFIC_MAX_CATCH_UP_STEPS = 2;
 // to the cap, on top of the ground traffic.
 const TRAFFIC_ELEVATED_METERS_PER_VEHICLE = 90;
 const TRAFFIC_ELEVATED_MAX_VEHICLES = 320;
-const TRAFFIC_GROUND_Y = 2.25;
+const TRAFFIC_GROUND_SURFACE_Y = ELEVATED_ROAD_GROUND - 0.03;
 
 function selectTrafficRoads(roads: OsmMapData["roads"]) {
   const majorKinds = new Set(["motorway", "trunk", "primary", "secondary"]);
@@ -152,7 +149,7 @@ function elevatedTrafficRoutes(): ElevatedTrafficRoute[] {
     const maxScale = Math.min(1.25, (laneSpacing - 0.15) / 3);
     return {
       points: chain.rings.map((ring) => [ring.x, ring.z] as MapPoint),
-      ys: chain.rings.map((ring) => ring.top + chain.lift + (TRAFFIC_GROUND_Y - ELEVATED_ROAD_GROUND)),
+      ys: chain.rings.map((ring) => ring.top + chain.lift),
       length: chain.length,
       oneWay,
       laneOffsets,
@@ -231,7 +228,6 @@ export function createTrafficSimulation(
   const respawnRoutes = elevatedRoutes.flatMap((route, index) => (route.oneWay ? [index] : []));
   const elevatedLength = elevatedRoutes.reduce((sum, route) => sum + route.length, 0);
   const elevatedTarget = Math.min(TRAFFIC_ELEVATED_MAX_VEHICLES, Math.round(elevatedLength / TRAFFIC_ELEVATED_METERS_PER_VEHICLE));
-  const capacity = vehicleTotal + elevatedTarget;
   const routeForIndex = (index: number) => {
     if (index < majorVehicleCount && majorRoutes.length > 0) return majorRoutes[index % majorRoutes.length];
     const pool = localRoutes.length > 0 ? localRoutes : majorRoutes;
@@ -241,21 +237,9 @@ export function createTrafficSimulation(
   trafficRoot.name = "Sampled real-time traffic";
   parent.add(trafficRoot);
 
-  const bodyGeometry = new THREE.BoxGeometry();
-  const cabinGeometry = new THREE.BoxGeometry();
-  const bodyMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.42, metalness: 0.18 });
-  const cabinMaterial = new THREE.MeshStandardMaterial({ color: 0x6f898b, roughness: 0.23, metalness: 0.16 });
-  const bodies = new THREE.InstancedMesh(bodyGeometry, bodyMaterial, capacity);
-  const cabins = new THREE.InstancedMesh(cabinGeometry, cabinMaterial, capacity);
-  bodies.name = "Traffic vehicle bodies";
-  cabins.name = "Traffic vehicle cabins";
-  bodies.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  cabins.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  bodies.frustumCulled = false;
-  cabins.frustumCulled = false;
-  trafficRoot.add(bodies, cabins);
+  const pickColor = (spec: VehicleSpec) =>
+    new THREE.Color(spec.palette[Math.floor(modelRandom() * spec.palette.length)]);
 
-  const palette = [0xe0b653, 0xb54f46, 0x4e7380, 0xd8d2ba, 0x45604f, 0xc8c5b7, 0x8d5d72];
   const vehicles: TrafficVehicle[] = [];
   for (let index = 0; index < vehicleTotal; index++) {
     const road = routeForIndex(index);
@@ -269,15 +253,27 @@ export function createTrafficSimulation(
     const segmentLength = Math.max(0.01, Math.hypot(end[0] - start[0], end[1] - start[1]));
     const segmentProgress = random() * segmentLength;
     const laneOffset = -road.width * 0.25 - random() * 0.25;
-    // Pedal traffic favours side streets and stays off trunks, motorways and decks.
-    const share = !road.major ? 0.45 : road.kind === "secondary" ? 0.2 : road.kind === "primary" ? 0.08 : 0;
+    // Pedal rickshaws favour side streets; green CNGs weave across both local and major avenues.
+    const pedalShare = !road.major ? 0.38 : road.kind === "secondary" ? 0.16 : road.kind === "primary" ? 0.06 : 0;
+    const cngShare = !road.major ? 0.2 : road.kind === "secondary" || road.kind === "primary" ? 0.18 : 0.1;
     const sample = modelRandom();
-    const model = sample < share ? rickshaw : vehicleModel((sample - share) / (1 - share), road.major);
-    const sizeScale = model === rickshaw ? 1 : 0.85 + random() * 0.4;
+    const model = sample < pedalShare
+      ? VEHICLE_SPECS.rickshaw
+      : sample < pedalShare + cngShare
+        ? VEHICLE_SPECS.cng
+        : motorModel((sample - pedalShare - cngShare) / (1 - pedalShare - cngShare), road.major);
+    const sizeScale = model.kind === "rickshaw" || model.kind === "cng" ? 1 : 0.88 + random() * 0.32;
     const position = new THREE.Vector3();
-    const baseSpeed = model === rickshaw ? 3.5 + random() * 2 : road.major ? 11 + random() * 8 : 6 + random() * 6;
+    const baseSpeed = model.kind === "rickshaw"
+      ? 3.5 + random() * 2
+      : model.kind === "cng"
+        ? 7.5 + random() * 4.5
+        : road.major
+          ? 11 + random() * 8
+          : 6 + random() * 6;
     vehicles.push({
       model,
+      color: pickColor(model),
       visitor: false,
       route: road.points,
       onLakeBridge: HATIRJHEEL_WAYS.has(road.id),
@@ -324,10 +320,13 @@ export function createTrafficSimulation(
     const segmentLength = Math.hypot(route.points[segmentIndex + 1][0] - route.points[segmentIndex][0],
       route.points[segmentIndex + 1][1] - route.points[segmentIndex][1]);
     if (direction === -1) segmentIndex++;
-    const baseSpeed = 12 + random() * 8;
+    const sample = modelRandom();
+    const model = sample < 0.08 ? VEHICLE_SPECS.cng : motorModel((sample - 0.08) / 0.92, true);
+    const baseSpeed = model.kind === "cng" ? 9 + random() * 4 : 12 + random() * 8;
     const position = new THREE.Vector3();
     const vehicle: TrafficVehicle = {
-      model: vehicleModel(modelRandom(), true),
+      model,
+      color: pickColor(model),
       visitor: false,
       route: route.points,
       onLakeBridge: false,
@@ -337,7 +336,7 @@ export function createTrafficSimulation(
       segmentProgress: direction === 1 ? progress : segmentLength - progress,
       direction,
       laneOffset: route.laneOffsets[Math.floor(random() * route.laneOffsets.length)],
-      sizeScale: Math.min(route.maxScale, 0.85 + random() * 0.4),
+      sizeScale: model.kind === "cng" ? Math.min(route.maxScale, 1) : Math.min(route.maxScale, 0.88 + random() * 0.32),
       blockedSeconds: 0,
       speed: baseSpeed,
       baseSpeed,
@@ -360,7 +359,6 @@ export function createTrafficSimulation(
   const up = new THREE.Vector3(0, 1, 0);
   const lateral = new THREE.Vector3(0, 0, 1);
   const incline = new THREE.Quaternion();
-  const cabinOffset = new THREE.Vector3();
 
   // Put a deck vehicle onto an elevated route at a given point.
   const enterRoute = (vehicle: TrafficVehicle, next: { route: number; index: number; progress: number; direction: 1 | -1 }, visitor: boolean) => {
@@ -438,17 +436,16 @@ export function createTrafficSimulation(
     vehicle.heading = Math.atan2(dz, dx);
     // Heading already reverses with travel. Negative offsets keep traffic on the left.
     const side = vehicle.laneOffset;
+    const surfaceY = vehicle.onLakeBridge
+      ? 0.9 + deckY((2 * ratio - 1) * DECK_HALF) + 0.07
+      : vehicle.routeY
+        ? THREE.MathUtils.lerp(vehicle.routeY[vehicle.segmentIndex], vehicle.routeY[nextIndex], ratio)
+        : TRAFFIC_GROUND_SURFACE_Y;
     vehicle.position.set(
       THREE.MathUtils.lerp(start[0], end[0], ratio) - Math.sin(vehicle.heading) * side,
-      vehicle.routeY ? THREE.MathUtils.lerp(vehicle.routeY[vehicle.segmentIndex], vehicle.routeY[nextIndex], ratio) : TRAFFIC_GROUND_Y,
+      surfaceY + vehicle.model.height * vehicle.sizeScale / 2,
       THREE.MathUtils.lerp(start[1], end[1], ratio) + Math.cos(vehicle.heading) * side,
     );
-    if (vehicle.onLakeBridge) {
-      // The two ends are symmetric. Use axial progress, excluding the
-      // sideways lane offset, so even the first metre follows the ramp.
-      const along = (2 * ratio - 1) * DECK_HALF;
-      vehicle.position.y = 0.9 + deckY(along) + 0.07 + vehicle.model.height * vehicle.sizeScale / 2;
-    }
     // Snap lane reversals and discontinuous route changes instead of sweeping
     // across oncoming lanes or interpolating across the city.
     if (jumped || vehicle.previousPosition.distanceToSquared(vehicle.position) > 8 * 8) resetPose(vehicle);
@@ -464,25 +461,57 @@ export function createTrafficSimulation(
   vehicles.unshift(...deckVehicles);
   let instanceTotal = 0;
   let elevatedTotal = 0;
+  const kindCounts: Record<VehicleKind, number> = { car: 0, van: 0, bus: 0, truck: 0, cng: 0, rickshaw: 0 };
   for (const vehicle of vehicles) {
     stepVehicle(vehicle, 0);
     resetPose(vehicle);
     if (!space.canPlace(vehicle)) continue;
     space.place(vehicle, vehicle.position);
     if (vehicle.routeY) elevatedTotal++;
-    bodies.setColorAt(instanceTotal, new THREE.Color(palette[instanceTotal % palette.length]));
+    kindCounts[vehicle.model.kind]++;
     vehicles[instanceTotal++] = vehicle;
   }
   vehicles.length = instanceTotal;
   const groundTotal = instanceTotal - elevatedTotal;
-  const pedalCount = vehicles.filter((vehicle) => vehicle.model === rickshaw).length;
-  const pedals = pedalCount ? createRickshaws(pedalCount) : null;
-  if (pedals) trafficRoot.add(pedals);
-  const colors = bodies.instanceColor!;
-  colors.setUsage(THREE.DynamicDrawUsage);
-  const originalColors = colors.array.slice();
+
+  // One shared PBR + night-glow material across all six vehicle meshes so
+  // headlights, taillights and bus cabins illuminate automatically after dusk.
+  const vehicleMaterial = createVehicleMaterial();
+  let sceneRoot: THREE.Object3D = parent;
+  while (sceneRoot.parent) sceneRoot = sceneRoot.parent;
+  const nightGlowList = sceneRoot instanceof THREE.Scene
+    ? ((sceneRoot.userData.nightGlowMaterials as THREE.MeshStandardMaterial[] | undefined)
+      ?? (sceneRoot.userData.nightGlowMaterials = []))
+    : null;
+  nightGlowList?.push(vehicleMaterial);
+
+  type FleetBucket = {
+    mesh: THREE.InstancedMesh;
+    colors: THREE.InstancedBufferAttribute;
+    visible: number;
+  };
+  const fleets: Partial<Record<VehicleKind, FleetBucket>> = {};
+  const fleetList: FleetBucket[] = [];
+  const fleetKinds: VehicleKind[] = ["car", "van", "bus", "truck", "cng", "rickshaw"];
+  const white = new THREE.Color(0xffffff);
+  for (const kind of fleetKinds) {
+    const cap = kindCounts[kind];
+    if (!cap) continue;
+    const geometry = kind === "rickshaw" ? createRickshawGeometry() : createVehicleGeometry(kind);
+    const mesh = new THREE.InstancedMesh(geometry, vehicleMaterial, cap);
+    mesh.name = `Traffic ${kind}s`;
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.setColorAt(0, white);
+    const colors = mesh.instanceColor!;
+    colors.setUsage(THREE.DynamicDrawUsage);
+    mesh.frustumCulled = false;
+    mesh.count = 0;
+    trafficRoot.add(mesh);
+    const bucket: FleetBucket = { mesh, colors, visible: 0 };
+    fleets[kind] = bucket;
+    fleetList.push(bucket);
+  }
   const bounds = new THREE.Sphere(new THREE.Vector3(), 0);
-  const uploads = [bodies.instanceMatrix, cabins.instanceMatrix, colors];
   let visibleVehicles = elevatedTotal + Math.min(groundTotal, Math.max(8, Math.floor(groundTotal * 0.18)));
 
   // Trial moves must leave the old route, lane and progress intact when
@@ -529,8 +558,7 @@ export function createTrafficSimulation(
   // for vehicles intersecting the current view, including the whole cabin.
   const renderVehicles = (alpha: number, frustum: THREE.Frustum) => {
     visibleVehicles = Math.min(instanceTotal, Math.max(visibleVehicles, elevatedTotal + Math.floor(12 + simulationTime * 120)));
-    let count = 0;
-    let visiblePedals = 0;
+    for (const fleet of fleetList) fleet.visible = 0;
     for (let index = 0; index < visibleVehicles; index++) {
       const vehicle = vehicles[index];
       renderPosition.lerpVectors(vehicle.previousPosition, vehicle.position, alpha);
@@ -551,37 +579,21 @@ export function createTrafficSimulation(
         const rise = deckY(station + half) - deckY(station - half);
         quaternion.multiply(incline.setFromAxisAngle(lateral, Math.atan2(rise, 2 * half)));
       }
-      if (!("cabinLength" in model)) {
-        matrix.compose(renderPosition, quaternion, scale.setScalar(sizeScale));
-        pedals!.setMatrixAt(visiblePedals++, matrix);
-        continue;
-      }
-      scale.set(model.length, model.height, model.width).multiplyScalar(sizeScale);
-      matrix.compose(renderPosition, quaternion, scale);
-      bodies.setMatrixAt(count, matrix);
-      cabinOffset.set(model.cabinOffset, (model.height + model.cabinHeight) * 0.5, 0);
-      renderPosition.addScaledVector(cabinOffset.applyQuaternion(quaternion), sizeScale);
-      scale.set(model.cabinLength, model.cabinHeight, model.width * 0.85).multiplyScalar(sizeScale);
-      matrix.compose(renderPosition, quaternion, scale);
-      cabins.setMatrixAt(count, matrix);
-      const k = index * 3;
-      colors.setXYZ(count, originalColors[k], originalColors[k + 1], originalColors[k + 2]);
-      count++;
+      const fleet = fleets[model.kind]!;
+      const slot = fleet.visible++;
+      matrix.compose(renderPosition, quaternion, scale.setScalar(sizeScale));
+      fleet.mesh.setMatrixAt(slot, matrix);
+      fleet.colors.setXYZ(slot, vehicle.color.r, vehicle.color.g, vehicle.color.b);
     }
-    if (pedals) {
-      pedals.count = visiblePedals;
-      if (visiblePedals) {
-        pedals.instanceMatrix.clearUpdateRanges();
-        pedals.instanceMatrix.addUpdateRange(0, visiblePedals * 16);
-        pedals.instanceMatrix.needsUpdate = true;
-      }
-    }
-    bodies.count = cabins.count = count;
-    if (!count) return;
-    for (const attribute of uploads) {
-      attribute.clearUpdateRanges();
-      attribute.addUpdateRange(0, count * attribute.itemSize);
-      attribute.needsUpdate = true;
+    for (const fleet of fleetList) {
+      fleet.mesh.count = fleet.visible;
+      if (!fleet.visible) continue;
+      fleet.mesh.instanceMatrix.clearUpdateRanges();
+      fleet.mesh.instanceMatrix.addUpdateRange(0, fleet.visible * 16);
+      fleet.mesh.instanceMatrix.needsUpdate = true;
+      fleet.colors.clearUpdateRanges();
+      fleet.colors.addUpdateRange(0, fleet.visible * 3);
+      fleet.colors.needsUpdate = true;
     }
   };
 
@@ -615,7 +627,7 @@ export function createTrafficSimulation(
     for (let attempt = 0; attempt < 30; attempt++) {
       roamCursor = (roamCursor + 3) % groundTotal;
       const original = vehicles[elevatedTotal + roamCursor];
-      if (original.model === rickshaw) continue;
+      if (original.model.kind === "rickshaw") continue;
       if (Math.hypot(original.position.x - anchorX, original.position.z - anchorZ) < ROAM_RADIUS) continue;
       const road = nearbyRoads[Math.floor(random() * nearbyRoads.length)];
       const direction: 1 | -1 = random() > 0.5 ? 1 : -1;
@@ -674,15 +686,15 @@ export function createTrafficSimulation(
     },
     dispose() {
       parent.remove(trafficRoot);
-      bodies.dispose();
-      cabins.dispose();
-      pedals?.dispose();
-      pedals?.geometry.dispose();
-      pedals?.material.dispose();
-      bodyGeometry.dispose();
-      cabinGeometry.dispose();
-      bodyMaterial.dispose();
-      cabinMaterial.dispose();
+      if (nightGlowList) {
+        const index = nightGlowList.indexOf(vehicleMaterial);
+        if (index >= 0) nightGlowList.splice(index, 1);
+      }
+      for (const fleet of fleetList) {
+        fleet.mesh.dispose();
+        fleet.mesh.geometry.dispose();
+      }
+      vehicleMaterial.dispose();
     },
     get vehicleCount() {
       return visibleVehicles;

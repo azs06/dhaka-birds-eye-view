@@ -3,10 +3,17 @@ import * as THREE from "three";
 import type { BuildingCollider } from "./colliders";
 import type { MapPoint } from "./types";
 
+export const WATER_WAKE_SLOTS = 6;
+
 // One set of weather uniforms for every visible water batch.
 export const waterSky = {
   uWaterBridge: { value: new THREE.Vector4(1e5, 1e5, 1, 0) },
   uWaterSplash: { value: [new THREE.Vector4(0, 0, 10, 0), new THREE.Vector4(0, 0, 10, 0)] },
+  // Trailing wake/skim wave emitters (x, z, age, intensity) forming a curved
+  // Kelvin V-wake via Huygens superposition when skimming or submerged.
+  uWaterWake: {
+    value: Array.from({ length: WATER_WAKE_SLOTS }, () => new THREE.Vector4(0, 0, 10, 0)),
+  },
   uWaterBird: { value: new THREE.Vector4() },
   uWaterSpan: { value: 2.55 },
   uWaterSpread: { value: 1 },
@@ -55,6 +62,7 @@ export function createWaterMaterial(options: THREE.MeshPhysicalMaterialParameter
       uniform sampler2D uWaterBank;
       uniform vec4 uWaterBird, uWaterBridge;
       uniform vec4 uWaterSplash[2];
+      uniform vec4 uWaterWake[${WATER_WAKE_SLOTS}];
       uniform vec2 uWaterHeading;
       uniform vec2 uWaterWind;
       uniform vec4 uWaterSun;
@@ -65,46 +73,97 @@ export function createWaterMaterial(options: THREE.MeshPhysicalMaterialParameter
       vec2 p = vWaterPoint.xz;
       vec3 eye = isOrthographic ? vec3(viewMatrix[0].z, viewMatrix[1].z, viewMatrix[2].z)
                                  : normalize(cameraPosition - vWaterPoint);
+      float windSpeed = length(uWaterWind);
+      float windAmp = clamp(.55 + windSpeed * .08, .55, 1.45);
+      vec2 windDir = windSpeed > .01 ? uWaterWind / windSpeed : vec2(.6, .8);
+      vec2 windCross = vec2(-windDir.y, windDir.x);
       vec2 flow = p - uWaterWind * uWaterTime * .23;
       float eddy = sin(flow.x*.061 + flow.y*.115) + sin(flow.y*.091-flow.x*.079);
       flow += vec2(eddy*2.,sin(eddy*2. + flow.x*.093));
-      float swell = sin(dot(flow, vec2(.37,.27)) + sin(flow.y*.17 + uWaterTime*.6));
-      float wave = sin(dot(flow, vec2(-.63,.89)) + swell * 1.7 + uWaterTime);
+      // Directional wind-aligned gravity swell + cross-swell + capillary chop.
+      float phaseA = dot(flow, windDir*.42 + windCross*.16) + sin(flow.y*.17 + uWaterTime*.6) - uWaterTime*.85;
+      float phaseB = dot(flow, -windDir*.58 + windCross*.78) + sin(phaseA)*1.1 + uWaterTime*1.15;
+      float swell = sin(phaseA);
+      float wave = sin(phaseB);
       float fine = sin(dot(p, vec2(.79,1.62)) + wave * 2. + uWaterTime*1.8);
-      float chop = .28*swell + .34*wave + .38*fine;
+      float chop = (.28*swell + .34*wave + .38*fine) * windAmp;
       // Continuous capillary waves, faded before their wavelength falls
       // below a pixel. A quantised noise grid shows as tiles at low sun.
       float detail = 1.-smoothstep(.12,1.1,length(fwidth(p)));
       float riffle = detail * sin(dot(flow,vec2(2.8,-3.7)) + 2.1*fine + 2.4*uWaterTime)
                             * cos(dot(flow,vec2(1.6,2.1)) + wave - 1.5*uWaterTime);
-      chop += .45*riffle;
+      chop += .45*riffle * windAmp;
+
       float foam = 0.;
+      vec2 waveSlope = vec2(.085*wave + .042*riffle, .095*chop) * windAmp;
+
+      // Dispersive gravity-capillary splash wave packets with cylindrical
+      // spreading attenuation and physical radial normal perturbation.
       for (int i = 0; i < 2; i++) {
         vec4 ring = uWaterSplash[i];
-        if (ring.z < 2.4) {
+        if (ring.z < 3.6 && ring.w > 0.) {
           float age = ring.z;
-          vec2 delta = p-ring.xy;
-          float froth = sin(delta.x*22.+fine*3.+sin(delta.y*18.))
-                      * sin(delta.y*29.-wave*4.+sin(delta.x*12.));
-          float r = length(delta) - age*5.2 + .11*riffle + .055*froth;
-          float pulse = (1.-smoothstep(.05,1.65,age))*ring.w;
-          foam = min(1., foam + pulse * (.46+.24*froth+.17*chop) * (1.-smoothstep(.03,.29,abs(r))));
-          chop += pulse * sin(9.*r) * (1.-smoothstep(.1,1.6,abs(r)));
+          vec2 delta = p - ring.xy;
+          float dist = length(delta);
+          if (dist < 24.) {
+            vec2 dir = dist > .02 ? delta / dist : vec2(1., 0.);
+            float front = age * 4.8;
+            float lag = dist - front;
+            float spread = 1. / sqrt(1. + dist * .32);
+            float decay = exp(-age * .72) * ring.w * spread;
+            // Leading gravity crest + trailing dispersive capillary packet.
+            float packet = exp(-lag*lag / (1.1 + age * 1.4)) * (1. - smoothstep(.35, 1.8, lag));
+            float k = 4.2 + clamp(-lag * .75, 0., 5.5);
+            float phase = k * lag - age * 2.4;
+            float slope = cos(phase) * packet * decay;
+            waveSlope += dir * slope * .52;
+            chop += sin(phase) * packet * decay * 1.15;
+            // Breaking whitecap foam right behind the splash rim & inner cavity boil.
+            float froth = sin(delta.x*22.+fine*3.+sin(delta.y*18.))
+                        * sin(delta.y*29.-wave*4.+sin(delta.x*12.));
+            float rimDist = abs(dist - age * 4.3 + .12*riffle + .06*froth);
+            float rimPulse = (1. - smoothstep(.04, 1.9, age)) * ring.w;
+            float rimFoam = rimPulse * (.48 + .25*froth + .16*chop) * (1. - smoothstep(.04, .36 + age*.12, rimDist));
+            float boil = (1. - smoothstep(.0, 1.35, age)) * ring.w * (1. - smoothstep(.3, 1.6, dist)) * (.45 + .35*froth);
+            foam = min(1., foam + rimFoam + boil * .65);
+          }
         }
       }
+
+      // Trailing wake / skim wave emitters: circular wave packets from the
+      // bird's path superpose into a curved Kelvin V-wake and surface boil.
+      for (int i = 0; i < ${WATER_WAKE_SLOTS}; i++) {
+        vec4 wake = uWaterWake[i];
+        if (wake.z < 2.2 && wake.w > 0.) {
+          float age = wake.z;
+          vec2 delta = p - wake.xy;
+          float dist = length(delta);
+          if (dist < 11.) {
+            vec2 dir = dist > .02 ? delta / dist : vec2(1., 0.);
+            float lag = dist - age * 3.1;
+            float env = exp(-lag*lag / (.45 + age * .7)) * exp(-age * 1.15) * wake.w / sqrt(1. + dist * .45);
+            float phase = 5.4 * lag;
+            waveSlope += dir * cos(phase) * env * .28;
+            chop += sin(phase) * env * .65;
+            float wakeFoam = (1. - smoothstep(.0, 1.1, age)) * wake.w * (1. - smoothstep(.18, .95 + age*.35, dist));
+            foam = min(1., foam + wakeFoam * (.34 + .22*fine));
+          }
+        }
+      }
+
       if (uWaterRain > .0 && length(cameraPosition - vWaterPoint) < 180.) {
         vec2 cell = p * .46;
         float phase = fract(dot(floor(cell), vec2(.317,.749)) + uWaterTime * 1.6);
         float ring = abs(length(fract(cell) - .5) - .46*phase);
         chop += uWaterRain * (1.-phase) * (1.-smoothstep(.0,.055,ring));
       }
-      vec3 tilt = mat3(viewMatrix) * vec3(.085*wave + .042*riffle, 0., .10*chop);
+      vec3 tilt = mat3(viewMatrix) * vec3(waveSlope.x, 0., waveSlope.y);
       normal = normalize(normal + tilt);
       #ifdef USE_CLEARCOAT
         clearcoatNormal = normalize(clearcoatNormal + tilt);
       #endif
     `).replace("#include <opaque_fragment>", `
-      vec3 rippleNormal = normalize(vec3(.085*wave + .042*riffle, 1., .095*chop));
+      vec3 rippleNormal = normalize(vec3(waveSlope.x, 1., waveSlope.y));
       float fresnel = pow(1.-clamp(dot(eye,rippleNormal),0.,1.), 3.);
       vec3 skyTint = mix(uWaterHaze, vec3(.12,.34,.47), .42*uWaterDay);
       vec3 depthTint = vec3(.018,.105,.112) * (.22 + .78*uWaterDay);
@@ -231,17 +290,35 @@ export function createWaterMaterial(options: THREE.MeshPhysicalMaterialParameter
   return Object.assign(material, { mapRoofs });
 }
 
-// Two short bursts can coexist when the bird resurfaces before the entry
-// droplets land. A single points draw is enough for both.
+// Physical droplet pool (one Points draw call): forward-sheared entry splash
+// crowns, Worthington central jets, emergence bursts, skim mist, and wet
+// droplets shedding off the wings after resurfacing.
 export function createDiveSpray(scene: THREE.Scene) {
-  const bursts = [new THREE.Vector4(0, 0, 2, 0), new THREE.Vector4(0, 0, 2, 0)];
-  const drops = 40;
-  const positions = new THREE.BufferAttribute(new Float32Array(drops * bursts.length * 3), 3);
+  const MAX_DROPS = 180;
+  const px = new Float32Array(MAX_DROPS);
+  const py = new Float32Array(MAX_DROPS);
+  const pz = new Float32Array(MAX_DROPS);
+  const vx = new Float32Array(MAX_DROPS);
+  const vy = new Float32Array(MAX_DROPS);
+  const vz = new Float32Array(MAX_DROPS);
+  const age = new Float32Array(MAX_DROPS);
+  const life = new Float32Array(MAX_DROPS);
+  const drag = new Float32Array(MAX_DROPS);
+  age.fill(10);
+
+  let cursor = 0;
+  let rng = 1337;
+  const nextRand = () => {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    return rng / 4294967295;
+  };
+
+  const positions = new THREE.BufferAttribute(new Float32Array(MAX_DROPS * 3), 3);
   positions.setUsage(THREE.DynamicDrawUsage);
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", positions);
   const droplets = new THREE.PointsMaterial({
-    color: 0xd6f5ff, size: 0.085, opacity: 0.72, transparent: true, depthWrite: false,
+    color: 0xe2f7ff, size: 0.11, opacity: 0.78, transparent: true, depthWrite: false,
   });
   droplets.onBeforeCompile = (shader) => {
     shader.fragmentShader = shader.fragmentShader.replace("#include <opaque_fragment>", `
@@ -254,22 +331,110 @@ export function createDiveSpray(scene: THREE.Scene) {
   spray.visible = false;
   spray.frustumCulled = false;
   scene.add(spray);
+
+  function spawnDrop(
+    x: number, y: number, z: number,
+    dvx: number, dvy: number, dvz: number,
+    maxAge: number, airDrag: number,
+  ) {
+    const slot = cursor;
+    cursor = (cursor + 1) % MAX_DROPS;
+    px[slot] = x;
+    py[slot] = y;
+    pz[slot] = z;
+    vx[slot] = dvx;
+    vy[slot] = dvy;
+    vz[slot] = dvz;
+    age[slot] = 0;
+    life[slot] = maxAge;
+    drag[slot] = airDrag;
+  }
+
   return {
-    emit(point: THREE.Vector4) {
-      bursts[point.w === 1 ? 0 : 1].copy(point);
+    // Launch a forward-sheared splash crown + central cavity plume scaled by
+    // impact energy and inheriting forward momentum from the bird.
+    emitSplash(x: number, z: number, birdVx: number, birdVz: number, strength: number, isEntry: boolean) {
+      const crownCount = Math.round(36 + strength * 28);
+      const carry = isEntry ? 0.36 : 0.48;
+      for (let i = 0; i < crownCount; i++) {
+        const angle = (i / crownCount) * Math.PI * 2 + (nextRand() - 0.5) * 0.28;
+        const radial = (1.6 + nextRand() * 3.4) * (0.7 + strength * 0.45);
+        const loft = (isEntry ? 3.2 : 2.6) + nextRand() * (isEntry ? 4.8 : 3.6);
+        spawnDrop(
+          x + Math.cos(angle) * 0.35,
+          0.56 + nextRand() * 0.12,
+          z + Math.sin(angle) * 0.35,
+          birdVx * carry + Math.cos(angle) * radial,
+          loft * (0.65 + strength * 0.45),
+          birdVz * carry + Math.sin(angle) * radial,
+          0.7 + nextRand() * 0.55,
+          1.1 + nextRand() * 0.8,
+        );
+      }
+      // Central Worthington rebound jet on entry (narrower, taller column).
+      if (isEntry) {
+        const jetCount = Math.round(12 + strength * 10);
+        for (let i = 0; i < jetCount; i++) {
+          const angle = nextRand() * Math.PI * 2;
+          const spread = 0.4 + nextRand() * 1.1;
+          spawnDrop(
+            x + Math.cos(angle) * 0.18,
+            0.55,
+            z + Math.sin(angle) * 0.18,
+            birdVx * 0.18 + Math.cos(angle) * spread,
+            (5.4 + nextRand() * 4.2) * (0.65 + strength * 0.45),
+            birdVz * 0.18 + Math.sin(angle) * spread,
+            0.85 + nextRand() * 0.45,
+            0.75 + nextRand() * 0.4,
+          );
+        }
+      }
+    },
+    // Continuous mist kicked up while skimming close to the water or shedding
+    // droplets off wet wings right after resurfacing.
+    emitTrail(
+      x: number, y: number, z: number,
+      birdVx: number, birdVy: number, birdVz: number,
+      sideX: number, sideZ: number,
+      wingspan: number, count: number, fromSurface: boolean,
+    ) {
+      for (let i = 0; i < count; i++) {
+        const span = (nextRand() - 0.5) * wingspan * 0.85;
+        const sideKick = Math.sign(span || 1) * (0.5 + nextRand() * 1.1);
+        spawnDrop(
+          x + sideX * span,
+          fromSurface ? 0.55 + nextRand() * 0.1 : y + (nextRand() - 0.5) * 0.25,
+          z + sideZ * span,
+          birdVx * (fromSurface ? 0.22 : 0.45) + sideX * sideKick,
+          fromSurface ? 1.4 + nextRand() * 2.1 : birdVy * 0.35 + (nextRand() - 0.3) * 1.2,
+          birdVz * (fromSurface ? 0.22 : 0.45) + sideZ * sideKick,
+          0.42 + nextRand() * 0.35,
+          1.4 + nextRand() * 0.9,
+        );
+      }
+    },
+    reset() {
+      age.fill(10);
+      spray.visible = false;
     },
     update(dt: number) {
       let count = 0;
-      for (const burst of bursts) {
-        if (burst.z > 1.1) continue;
-        burst.z += dt;
-        const t = burst.z;
-        for (let i = 0; i < drops; i++) {
-          const angle = i * 2.4 + Math.sin(i * 7.3) * 0.4;
-          const radius = (1.5 + (i * 7 % 11) * 0.35) * t;
-          const height = t * ((3 + (i * 5 % 13) * 0.36) * burst.w - 9.81 * t);
-          if (height > 0) positions.setXYZ(count++, burst.x + Math.sin(angle) * radius, 0.54 + height, burst.y + Math.cos(angle) * radius);
+      for (let i = 0; i < MAX_DROPS; i++) {
+        if (age[i] >= life[i]) continue;
+        age[i] += dt;
+        if (age[i] >= life[i]) continue;
+        const damp = Math.exp(-drag[i] * dt);
+        vx[i] *= damp;
+        vz[i] *= damp;
+        vy[i] = vy[i] * damp - 9.81 * dt;
+        px[i] += vx[i] * dt;
+        py[i] += vy[i] * dt;
+        pz[i] += vz[i] * dt;
+        if (py[i] <= 0.5) {
+          age[i] = life[i];
+          continue;
         }
+        positions.setXYZ(count++, px[i], py[i], pz[i]);
       }
       spray.visible = count > 0;
       if (count) {

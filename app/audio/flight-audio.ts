@@ -13,10 +13,10 @@ export type FlightAudio = {
   flap: () => void;
   wingbeat: (strength: number) => void;
   land: () => void;
-  splash: (strength: number) => void;
+  splash: (strength: number, isEntry?: boolean) => void;
   thunder: (strength: number, delay: number) => void;
   setSoundscape: (place: Soundscape) => void;
-  setFlight: (speed: number, altitude: number, verticalSpeed: number, resting?: boolean, waterNearby?: number, wooded?: boolean) => void;
+  setFlight: (speed: number, altitude: number, verticalSpeed: number, resting?: boolean, waterNearby?: number, wooded?: boolean, submerged?: boolean) => void;
   setWeather: (mode: WeatherMode, precipitation: number) => void;
   setRadioDucking: (active: boolean) => void;
   /** The player's volume for the world's sound: 1 is the designed level. */
@@ -48,6 +48,7 @@ export function createFlightAudio(initiallyMuted = false): FlightAudio {
   let context: AudioContext | null = null;
   let master: GainNode | null = null;
   let mix: GainNode | null = null;
+  let submergeFilter: BiquadFilterNode | null = null;
   let analyser: AnalyserNode | null = null;
   let breeze: GainNode | null = null;
   let windVolume = DEFAULT_WIND_VOLUME;
@@ -445,13 +446,14 @@ export function createFlightAudio(initiallyMuted = false): FlightAudio {
     // Every layer sums here, and one compressor keeps any swell from clipping.
     mix = context.createGain();
     mix.gain.value = 1.65;
+    submergeFilter = filter(context, "lowpass", 18_000, 0.45);
     const compressor = context.createDynamicsCompressor();
     compressor.threshold.value = -16;
     compressor.knee.value = 14;
     compressor.ratio.value = 4;
     compressor.attack.value = 0.012;
     compressor.release.value = 0.35;
-    mix.connect(compressor).connect(master);
+    mix.connect(submergeFilter).connect(compressor).connect(master);
 
     // Wind is two velvety bands of one soft noise source: a warm low breeze
     // and an airy rush that opens up through cruise and into a dive.
@@ -594,22 +596,39 @@ export function createFlightAudio(initiallyMuted = false): FlightAudio {
     wingbeat(strength) {
       wingSound(clamp(strength, 0, 1) * 0.32);
     },
-    splash(strength) {
+    splash(strength, isEntry = true) {
       if (!enabled || paused || !context || !mix || !flapBuffer) return;
       const now = context.currentTime;
+      const power = clamp(strength, 0.25, 1.4);
       const spray = context.createBufferSource();
       spray.buffer = flapBuffer;
-      spray.playbackRate.value = 0.57;
+      spray.playbackRate.value = isEntry ? 0.54 + power * 0.08 : 0.68 + power * 0.08;
       const shape = filter(context, "bandpass", 2400, 0.55);
       shape.frequency.setValueAtTime(2400, now);
-      shape.frequency.exponentialRampToValueAtTime(340, now + 0.6);
+      shape.frequency.exponentialRampToValueAtTime(isEntry ? 300 : 460, now + 0.62);
       const envelope = level(context, 0);
       envelope.gain.setValueAtTime(0, now);
-      envelope.gain.linearRampToValueAtTime(Math.max(0.002, 0.62 * strength), now + 0.028);
-      envelope.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
+      envelope.gain.linearRampToValueAtTime(Math.max(0.002, 0.62 * power), now + 0.028);
+      envelope.gain.exponentialRampToValueAtTime(0.001, now + 0.62);
       spray.connect(shape).connect(envelope).connect(mix);
       spray.onended = () => envelope.disconnect();
       spray.start(now);
+
+      // Low-frequency water-cavity plunge body on entry for physical weight.
+      if (isEntry) {
+        const plunge = context.createOscillator();
+        plunge.type = "sine";
+        plunge.frequency.setValueAtTime(175 + power * 35, now);
+        plunge.frequency.exponentialRampToValueAtTime(52, now + 0.24);
+        const plungeGain = context.createGain();
+        plungeGain.gain.setValueAtTime(0.0008, now);
+        plungeGain.gain.exponentialRampToValueAtTime(0.24 * power, now + 0.018);
+        plungeGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.28);
+        plunge.connect(plungeGain).connect(mix);
+        plunge.onended = () => plungeGain.disconnect();
+        plunge.start(now);
+        plunge.stop(now + 0.3);
+      }
     },
     land() {
       if (!enabled || !context || !mix || !flapBuffer) return;
@@ -668,7 +687,7 @@ export function createFlightAudio(initiallyMuted = false): FlightAudio {
       place = next;
       if (!paused && enabled && context && next !== "city") scheduleStreetSound(3500 + Math.random() * 4000);
     },
-    setFlight(speed, altitude, verticalSpeed, resting = false, waterNearby = 0, wooded = false) {
+    setFlight(speed, altitude, verticalSpeed, resting = false, waterNearby = 0, wooded = false, submerged = false) {
       // Climbing out of the top of the cloud layer leaves the rain behind.
       // Tracked before the mix exists, so a take-off above the clouds starts
       // with the rain bed already silent; the ends of the fade are always
@@ -679,6 +698,7 @@ export function createFlightAudio(initiallyMuted = false): FlightAudio {
       if (rainFadeChanged) rainAltitudeFade = rainFade;
       if (!context || !windLowGain || !windAirGain || !windAirFilter || !waterGain || !cityGain || !washGain || !natureGain || !streetGain) return;
       const now = context.currentTime;
+      submergeFilter?.frequency.setTargetAtTime(submerged ? 420 : 18_000, now, submerged ? 0.055 : 0.09);
       // Standing on a perch there is only a gentle breeze; in open flight the
       // wind stays warm and silky rather than roaring like static.
       const pace = clamp(speed / BOOST_SPEED, 0, 1);
@@ -686,8 +706,8 @@ export function createFlightAudio(initiallyMuted = false): FlightAudio {
       // Most of the lift comes before cruise. A boosted dive adds a little
       // brightness without stacking two full-volume surges.
       const airflow = 1 - (1 - pace) ** 2;
-      windLowGain.gain.setTargetAtTime(0.04 + airflow * 0.19 + diveRush * 0.03, now, 0.45);
-      windAirGain.gain.setTargetAtTime(0.016 + airflow * 0.13 + diveRush * 0.024, now, 0.38);
+      windLowGain.gain.setTargetAtTime(submerged ? 0.02 : 0.04 + airflow * 0.19 + diveRush * 0.03, now, submerged ? 0.08 : 0.45);
+      windAirGain.gain.setTargetAtTime(submerged ? 0.004 : 0.016 + airflow * 0.13 + diveRush * 0.024, now, submerged ? 0.08 : 0.38);
       windAirFilter.frequency.setTargetAtTime(620 + pace * 520 + diveRush * 220, now, 0.45);
       // Streets are still distinct at the default 130 m cruise altitude.
       // Keep the shorter range for water, trees and local landmarks.
@@ -696,7 +716,8 @@ export function createFlightAudio(initiallyMuted = false): FlightAudio {
       skyCalm = resting ? 0.88 : clamp(0.45 + (1 - nearness) * 0.48 - diveRush * 0.2, 0.25, 0.92);
       // Crossfade the beds as the bird leaves the roads for parks or water.
       const traffic = 1 - nearness * Math.max(wooded ? 0.55 : 0, waterNearby * 0.42);
-      waterGain.gain.setTargetAtTime(0.004 + nearness * waterNearby * 0.068, now, 0.8);
+      const skimWaterBoost = !resting && altitude < 6 ? clamp(1 - altitude / 6, 0, 1) * waterNearby * 0.055 : 0;
+      waterGain.gain.setTargetAtTime(0.004 + nearness * waterNearby * 0.068 + skimWaterBoost + (submerged ? 0.14 : 0), now, submerged ? 0.08 : 0.6);
       cityGain.gain.setTargetAtTime((0.014 + streetPresence * 0.06) * traffic, now, 0.9);
       washGain.gain.setTargetAtTime((0.007 + streetPresence * 0.058) * traffic, now, 0.9);
       natureGain.gain.setTargetAtTime(0.68 + (wooded ? 0.2 * nearness : 0) + (resting ? 0.38 : nearness * 0.34), now, 1.1);

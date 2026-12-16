@@ -1213,7 +1213,7 @@ test("diving posture does not compound on constant Glide tracks and dives clear 
   assert.ok(diveFloorAltitude(-0.5, false, 10, 1 / 60) >= 2, "clears ground/roads when crossing a bank");
 
   const audioSource = await readFile(new URL("../app/audio/flight-audio.ts", import.meta.url), "utf8");
-  const splashBody = audioSource.match(/splash\(strength\)\s*\{[\s\S]*?\n    \},/)?.[0] ?? "";
+  const splashBody = audioSource.match(/splash\(strength[^)]*\)\s*\{[\s\S]*?\n    \},/)?.[0] ?? "";
   assert.match(splashBody, /shape\.frequency\.setValueAtTime\(2400,\s*now\)/);
   assert.match(splashBody, /envelope\.gain\.setValueAtTime\(0,\s*now\)/);
 
@@ -1236,4 +1236,79 @@ test("diving posture does not compound on constant Glide tracks and dives clear 
   assert.ok(firstForearm.equals(rig.wingL.forearm.quaternion), "forearm rotation stayed stable");
   assert.ok(Math.abs(rig.wingL.shoulder.scale.x - 0.84) < 1e-5, "shoulder scale stayed stable");
   disposeBirdModel(scene);
+});
+
+test("all Dhaka vehicle meshes fit their traffic footprints with wheels grounded and night lights wired", async () => {
+  const { createVehicleGeometry, createVehicleMaterial, VEHICLE_SPECS } = await import("../app/world/vehicles.ts");
+  const { createRickshawGeometry } = await import("../app/world/rickshaw.ts");
+
+  const material = createVehicleMaterial();
+  assert.ok(material.userData.nightGlowIntensity > 1);
+  material.dispose();
+
+  for (const kind of ["car", "van", "bus", "truck", "cng", "rickshaw"]) {
+    const spec = VEHICLE_SPECS[kind];
+    const geometry = kind === "rickshaw" ? createRickshawGeometry() : createVehicleGeometry(kind);
+    geometry.computeBoundingBox();
+    const { min, max } = geometry.boundingBox;
+    assert.ok(Math.max(-min.x, max.x) <= spec.length / 2 + 1e-6, `${kind} length ${min.x}..${max.x}`);
+    assert.ok(Math.max(-min.z, max.z) <= spec.width / 2 + 1e-6, `${kind} width ${min.z}..${max.z}`);
+    assert.ok(Math.abs(min.y - -spec.height / 2) < 0.02, `${kind} tires grounded at ${min.y} vs ${-spec.height / 2}`);
+    assert.ok(max.y <= spec.height / 2 + spec.cabinHeight + 1e-6, `${kind} height ${max.y}`);
+
+    const paint = geometry.getAttribute("aPaint");
+    const roughness = geometry.getAttribute("aRoughness");
+    const glow = geometry.getAttribute("aGlow");
+    assert.ok(paint && roughness && glow, `${kind} surface attributes`);
+    let hasPaint = false;
+    let hasGlow = false;
+    for (let i = 0; i < paint.count; i++) {
+      if (paint.getX(i) > 0.5) hasPaint = true;
+      if (glow.getX(i) + glow.getY(i) + glow.getZ(i) > 0.5) hasGlow = true;
+    }
+    assert.ok(hasPaint, `${kind} has paintable body panels`);
+    assert.ok(hasGlow, `${kind} has night lights`);
+    const triangles = geometry.getAttribute("position").count / 3;
+    assert.ok(triangles > 40 && triangles < 1500, `${kind} triangle count ${triangles}`);
+    geometry.dispose();
+  }
+});
+
+test("water hydrodynamics scale plunge depth, quadratic drag, buoyancy and splash energy with impact", async () => {
+  const { DIVE_FLOOR, splashEnergy, stepWaterHydrodynamics, WaterDive, WATER_LEVEL } = await import("../app/flight/water-dive.ts");
+
+  function plungeDepth(entrySpeed, entryVy) {
+    let y = WATER_LEVEL - 0.02;
+    let speed = entrySpeed;
+    let vy = entryVy;
+    let maxDepth = 0;
+    for (let i = 0; i < 180 && y <= WATER_LEVEL; i++) {
+      const next = stepWaterHydrodynamics(y, speed, vy, true, 1 / 60);
+      assert.ok(next.speed <= speed + 1e-9, "water drag slows forward speed");
+      speed = next.speed;
+      vy = next.verticalSpeed;
+      y = Math.max(DIVE_FLOOR, y + vy / 60);
+      maxDepth = Math.max(maxDepth, WATER_LEVEL - y);
+    }
+    assert.ok(y > WATER_LEVEL, "buoyancy returns bird to the surface");
+    return { maxDepth, exitSpeed: speed, exitVy: vy };
+  }
+
+  const gentle = plungeDepth(22, -4);
+  const steep = plungeDepth(50, -15);
+  assert.ok(steep.maxDepth > gentle.maxDepth + 0.8, `steep ${steep.maxDepth} deeper than gentle ${gentle.maxDepth}`);
+  assert.ok(splashEnergy(54, -15, "entry") > splashEnergy(22, -4, "entry") + 0.5);
+  assert.ok(splashEnergy(16, 11, "exit") > splashEnergy(15, 3, "exit") + 0.25);
+
+  const skim = stepWaterHydrodynamics(WATER_LEVEL + 1, 28, -2, true, 1 / 60);
+  assert.ok(skim.skim > 0.7 && skim.submersion === 0);
+  assert.ok(skim.verticalSpeed > -2, "ground effect gently cushions shallow water skim");
+
+  const dive = new WaterDive();
+  assert.equal(dive.update(WATER_LEVEL - 0.4, true, true), "entry");
+  assert.equal(dive.update(WATER_LEVEL - 1.1, true, true), undefined);
+  assert.equal(dive.update(WATER_LEVEL + 0.2, true, true), "exit");
+  assert.ok(dive.wetness > 0.8);
+  dive.decayWetness(2.5);
+  assert.equal(dive.wetness, 0);
 });
