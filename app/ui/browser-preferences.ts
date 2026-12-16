@@ -43,7 +43,7 @@ function readLevel(key: string, fallback: number, max: number) {
   }
 }
 
-export const readSavedSoundVolume = () => readLevel(SOUND_VOLUME_KEY, DEFAULT_SOUND_VOLUME, 1.5);
+export const readSavedSoundVolume = () => readLevel(SOUND_VOLUME_KEY, DEFAULT_SOUND_VOLUME, 1);
 export const readSavedWindVolume = () => readLevel(WIND_VOLUME_KEY, DEFAULT_WIND_VOLUME, 1);
 export const readSavedMute = () => readLevel(MUTED_KEY, 0, 1) === 1;
 

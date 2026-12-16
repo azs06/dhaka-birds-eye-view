@@ -1,3 +1,4 @@
+import { clearDivePath, DIVE_FLOOR, WaterDive, WATER_LEVEL, waterNearPlane } from "./water-dive";
 import { createShadowRefresh } from "./shadow-refresh";
 import { createMainThreadYielder } from "../lib/scheduling";
 import { createFrameSamples } from "./frame-samples";
@@ -5,7 +6,7 @@ import { createViewFrustum } from "../world/view-culling";
 import { soundscapeAt } from "../audio/soundscape";
 import { drawPostcard, photoCamera, type Lens } from "./photography";
 import { previewWeather, readConditions } from "../atmosphere/seasons";
-import { waterSky } from "../world/water";
+import { createDiveSpray, waterSky } from "../world/water";
 import { createCinema } from "../atmosphere/cinema";
 import { journeys, journeyIds, type Journey } from "./journeys";
 import { type Dispatch, type RefObject, type SetStateAction, useEffect } from "react";
@@ -228,6 +229,11 @@ export function useFlightScene({
 
     const requestShadowUpdate = () => { renderer.shadowMap.needsUpdate = true; };
     const buildingColliders = await addCity(scene, checkpoint);
+    let openWater = scene.userData.openWater as (x: number, z: number) => boolean;
+    const dive = new WaterDive();
+    const spray = createDiveSpray(scene);
+    const splash = waterSky.uWaterSplash.value;
+    splash.z = 10;
     let cityLife: ReturnType<typeof addCityLife> | undefined;
     relabelRef.current = (nextLocale) => (scene.userData.relabel as ((locale: Locale) => void) | undefined)?.(nextLocale);
     relabelRef.current(localeRef.current);
@@ -309,6 +315,7 @@ export function useFlightScene({
         ].filter((g): g is THREE.Group => Boolean(g));
         osmWorld.mapRoofs(nextColliders);
         osmWorld.reveal(smoothReveal);
+        openWater = osmWorld.openWater;
         cityLife = addCityLife(scene, osmWorld.roofs, data.water, lowPowerDevice);
         proceduralTiles.reveal(crow.position);
         if (smoothReveal) {
@@ -497,7 +504,8 @@ export function useFlightScene({
           rigJoints = emptyRigJoints();
           airflowVfx.setWingtips(null, null);
         }
-        model.scale.setScalar(bird.scale);
+        model.scale.setScalar(bird.wingspan / bird.modelSpan);
+        if (restingRef.current) crow.position.y += bird.perchHeight - birdTraits.perchHeight;
         model.traverse((object) => {
           if (object instanceof THREE.Mesh) {
             object.castShadow = true;
@@ -633,7 +641,6 @@ export function useFlightScene({
     let isoTargetAzimuth = Math.PI / 4;
     let smoothedIsoAzimuth = Math.PI / 4;
     let smoothedOrthoSpan = 380;
-    let smoothedCrowScale = 1;
     let wasFlying = false;
     let takeoffBlend = 1;
     let restLookOffset = 0;
@@ -769,7 +776,7 @@ export function useFlightScene({
       driftManualHold = 0;
       keys.clear();
       crow.position.copy(perch.position);
-      crow.position.y += 1.28;
+      crow.position.y += birdTraits.perchHeight;
       flightAudio.land();
       // Treetops have no meaningful facing; settle in the direction flown.
       yaw = perch.kind === "tree" ? yaw : perch.heading;
@@ -792,7 +799,8 @@ export function useFlightScene({
         restingRef.current = false;
         setResting(false);
         landingCommit = null;
-        crow.position.y += 5;
+        // Clear the 5.5 m rooftop collision margin before moving forward.
+        crow.position.y += 6;
         speed = CRUISE_SPEED * 0.9;
         verticalSpeed = 7.5;
         pitch = 0.16;
@@ -893,6 +901,8 @@ export function useFlightScene({
       spawnAt: (lat, lon, alt) => {
         const world = coordinatesToWorld(lat, lon);
         crow.position.set(world.x, alt, world.y);
+        dive.reset();
+        splash.z = 10;
         // Face the middle of the city so the attract orbit opens on the skyline
         // rather than on the empty edge of the map.
         yaw = Math.atan2(world.x, world.y);
@@ -1172,7 +1182,7 @@ export function useFlightScene({
         // Spread the remaining height gap over however long the ground distance
         // will take at the current speed, so the descent is always on profile.
         const timeToPerch = Math.max(0.5, flatDistance / Math.max(speed, 6));
-        guidedSink = clamp((perchDelta.y + 1.28) / timeToPerch, -16, 11);
+        guidedSink = clamp((perchDelta.y + birdTraits.perchHeight) / timeToPerch, -16, 11);
       }
 
       const inputBlend = 1 - Math.exp(-4.6 * dt);
@@ -1194,7 +1204,13 @@ export function useFlightScene({
         CEILING_EASE_DEPTH,
       );
       const altitudeHeadroom = MAX_FLIGHT_ALTITUDE - crow.position.y;
-      const floorSinkScale = THREE.MathUtils.smoothstep(
+      const lowOverWater = !landingCommit && !restingRef.current &&
+        crow.position.y < MIN_FLIGHT_ALTITUDE + FLOOR_EASE_DEPTH + 2 && openWater(crow.position.x, crow.position.z);
+      const diveHeld = manualClimb < -0.1;
+      const canDive = lowOverWater && diveHeld && !dive.recovering &&
+        clearDivePath(openWater, crow.position.x, crow.position.z, yaw, speed);
+      const pullOut = lowOverWater && !canDive && crow.position.y < MIN_FLIGHT_ALTITUDE;
+      const floorSinkScale = canDive ? 1 : THREE.MathUtils.smoothstep(
         crow.position.y - MIN_FLIGHT_ALTITUDE,
         0,
         FLOOR_EASE_DEPTH,
@@ -1292,7 +1308,12 @@ export function useFlightScene({
                 : smoothedClimb < -0.02
                   ? 1.65
                   : 1.95;
-      verticalSpeed = THREE.MathUtils.lerp(verticalSpeed, targetVerticalSpeed, 1 - Math.exp(-verticalResponse * dt));
+      if (active && pullOut) {
+        const lift = Math.min(14, (MIN_FLIGHT_ALTITUDE + 1 - crow.position.y) * 2);
+        verticalSpeed = THREE.MathUtils.lerp(verticalSpeed, Math.max(lift, targetVerticalSpeed), 1 - Math.exp(-4 * dt));
+      } else {
+        verticalSpeed = THREE.MathUtils.lerp(verticalSpeed, targetVerticalSpeed, 1 - Math.exp(-verticalResponse * dt));
+      }
       const verticalAccel = dt > 1e-4 ? (verticalSpeed - previousVerticalSpeed) / dt : 0;
       previousVerticalSpeed = verticalSpeed;
 
@@ -1332,7 +1353,9 @@ export function useFlightScene({
           ? Math.min(BRAKE_SPEED, assistedTarget)
           : assistedTarget;
       const throttleResponse = braking ? 3.4 : boost ? 1.7 : THREE.MathUtils.lerp(1.2, 2.8, approachBlend);
-      speed = THREE.MathUtils.lerp(speed, targetSpeed, 1 - Math.exp(-throttleResponse * dt));
+      speed = active && dive.submerged
+        ? THREE.MathUtils.lerp(speed, 9, 1 - Math.exp(-6 * dt))
+        : THREE.MathUtils.lerp(speed, targetSpeed, 1 - Math.exp(-throttleResponse * dt));
 
       horizontalForward.set(-Math.sin(yaw), 0, -Math.cos(yaw));
       forward.set(horizontalForward.x, clamp(verticalSpeed / Math.max(speed, 1), -0.52, 0.48), horizontalForward.z).normalize();
@@ -1390,9 +1413,12 @@ export function useFlightScene({
         // every landing or slow glide. Keep the floor at brake speed.
         speed = Math.max(approachPerch ? LANDING_FLARE_SPEED : BRAKE_SPEED, speed * 0.82);
       }
-      const floorAltitude = landingCommit
+      // Recheck after movement and collision sliding. Never lower the land
+      // floor on the far bank, on a road or during a guided landing.
+      const overWater = lowOverWater && openWater(crow.position.x, crow.position.z);
+      const floorAltitude = restingRef.current ? crow.position.y : landingCommit
         ? Math.min(MIN_FLIGHT_ALTITUDE, Math.max(2.5, landingCommit.position.y - 0.5))
-        : MIN_FLIGHT_ALTITUDE;
+        : overWater ? DIVE_FLOOR : MIN_FLIGHT_ALTITUDE;
       crow.position.y = Math.max(crow.position.y, floorAltitude);
       if (crow.position.y >= MAX_FLIGHT_ALTITUDE || (climb > 0 && crow.position.y >= MAX_FLIGHT_ALTITUDE - 1)) {
         crow.position.y = MAX_FLIGHT_ALTITUDE;
@@ -1404,6 +1430,17 @@ export function useFlightScene({
         crow.position.y = floorAltitude;
         verticalSpeed = Math.max(verticalSpeed, 0);
       }
+      if (!pausedRef.current && !lens) splash.z += dt;
+      if (active) {
+        const crossing = dive.update(crow.position.y, diveHeld, overWater);
+        if (crossing) {
+          const strength = crossing === "entry" ? 1 : 0.65;
+          splash.set(crow.position.x, crow.position.z, 0, reducedMotion ? 0 : strength);
+          if (!reducedMotion) spray.emit(splash);
+          flightAudio.splash(strength);
+        }
+      }
+      if (!pausedRef.current && !lens) spray.update(dt);
       if (Math.abs(crow.position.x) > FLIGHT_EXTENT.x || Math.abs(crow.position.z) > FLIGHT_EXTENT.z) {
         const homeYaw = Math.atan2(crow.position.x, crow.position.z);
         const angleDifference = Math.atan2(Math.sin(homeYaw - yaw), Math.cos(homeYaw - yaw));
@@ -1446,13 +1483,6 @@ export function useFlightScene({
         smoothedFlapRate = THREE.MathUtils.lerp(smoothedFlapRate, targetFlapRate, 1 - Math.exp(-6.5 * dt));
         flapAction.timeScale = smoothedFlapRate;
 
-        // Birds differ in leg length, so seat each one's own feet on the perch.
-        // Scaling `crow` around its body origin (1.28 m above the perch) in ISOMETRIC
-        // would sink the feet into the roof unless lifted back in `crow` space.
-        if (birdModel) {
-          const isoPerchLift = 1.28 * (1 - 1 / Math.max(smoothedCrowScale, 0.01));
-          birdModel.position.y = (birdTraits.restLift + isoPerchLift) * restWeight;
-        }
         glideAction.setEffectiveWeight(Math.max(0, 1 - flapWeight - restWeight));
         glideAction.timeScale = 0.62;
         // Sound each wingbeat softly when actively flapping or climbing; steady
@@ -1507,8 +1537,10 @@ export function useFlightScene({
             "YXZ",
           );
           wing.shoulder.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
-          wing.shoulder.scale.x *= 1 - 0.16 * d + 0.04 * f;
-          wing.shoulder.scale.z *= 1 + 0.06 * d;
+          // Constant animation tracks may not be rewritten by the mixer.
+          // Rebuild the folded scale each frame so dive trim cannot compound.
+          wing.shoulder.scale.x = (1 - 0.84 * restWeight) * (1 - 0.16 * d + 0.04 * f);
+          wing.shoulder.scale.z = (1 - 0.1 * restWeight) * (1 + 0.06 * d);
 
           postureEuler.set(0.06 * f, -side * (-0.14 * d), side * (-0.06 * d + 0.06 * f), "YXZ");
           wing.forearm.quaternion.multiply(postureQuat.setFromEuler(postureEuler));
@@ -1747,11 +1779,11 @@ export function useFlightScene({
         takeoffBlend = reducedMotion ? 1 : 0;
         if (!reducedMotion) {
           camera.position.copy(crow.position)
-            .addScaledVector(horizontalForward, -38)
-            .add(new THREE.Vector3(0, 15.5, 0));
+            .addScaledVector(horizontalForward, -15)
+            .add(new THREE.Vector3(0, 5.6, 0));
           cameraTarget.copy(crow.position)
-            .addScaledVector(horizontalForward, 14)
-            .add(new THREE.Vector3(0, 1.4, 0));
+            .addScaledVector(horizontalForward, 4)
+            .add(new THREE.Vector3(0, 0.22, 0));
         }
       }
       wasFlying = flyingRef.current;
@@ -1764,10 +1796,10 @@ export function useFlightScene({
         // Attract mode: a slow, unhurried orbit around the skyline.
         const orbit = sceneTime * 0.055;
         birdPreview = THREE.MathUtils.lerp(birdPreview, elapsedTime < birdPreviewUntil ? 1 : 0, 1 - Math.pow(0.94, dt * 60));
-        const orbitRadius = THREE.MathUtils.lerp(82, 13, birdPreview);
+        const orbitRadius = THREE.MathUtils.lerp(82, 4.5, birdPreview);
         desiredCamera.set(
           crow.position.x + Math.cos(orbit) * orbitRadius,
-          crow.position.y + THREE.MathUtils.lerp(27 + Math.sin(orbit * 0.7) * 7, 4.5, birdPreview),
+          crow.position.y + THREE.MathUtils.lerp(27 + Math.sin(orbit * 0.7) * 7, 1.45, birdPreview),
           crow.position.z + Math.sin(orbit) * orbitRadius,
         );
         desiredTarget.copy(crow.position);
@@ -1781,16 +1813,16 @@ export function useFlightScene({
         const autoSway = reducedMotion ? 0 : Math.sin(sceneTime * 0.085) * 0.52;
         const autoBob = reducedMotion ? 0 : Math.sin(sceneTime * 0.13) * 0.55;
         const scenicArc = yaw + restLookOffset + autoSway;
-        const restDist = 14.5;
+        const restDist = 4.2;
         desiredCamera.set(
           crow.position.x + Math.sin(scenicArc) * restDist,
-          crow.position.y + 5.2 + autoBob,
+          crow.position.y + 1.55 + autoBob * 0.3,
           crow.position.z + Math.cos(scenicArc) * restDist,
         );
         desiredTarget.set(
-          crow.position.x - Math.sin(scenicArc) * 24,
-          crow.position.y + 0.6,
-          crow.position.z - Math.cos(scenicArc) * 24,
+          crow.position.x - Math.sin(scenicArc) * 6,
+          crow.position.y + 0.15,
+          crow.position.z - Math.cos(scenicArc) * 6,
         );
       } else if (cameraModeRef.current === "CHASE") {
         const speedAmount = clamp((speed - BRAKE_SPEED) / (BOOST_SPEED - BRAKE_SPEED), 0, 1);
@@ -1801,27 +1833,43 @@ export function useFlightScene({
         slopeStage1 = THREE.MathUtils.lerp(slopeStage1, targetCameraSlope, slopeAlpha);
         smoothedCameraSlope = THREE.MathUtils.lerp(smoothedCameraSlope, slopeStage1, slopeAlpha);
         cameraForward.set(horizontalForward.x, smoothedCameraSlope, horizontalForward.z).normalize();
-        const divePullback = Math.max(0, -verticalSpeed) * 0.1;
-        const entryExtraDist = (1 - takeoffEase) * 21;
-        const entryExtraLift = (1 - takeoffEase) * 9;
-        const chaseDistance = 15.5 + speedAmount * 5.5 + highAmount * 4.4 + divePullback + entryExtraDist;
+        // Smooth the camera offset, but follow the bird's translation.
+        // Otherwise the old 0.115 s lag adds 3–7 m to a short chase distance.
+        if (active) {
+          cameraOffset.subVectors(crow.position, previousPosition);
+          // Track the surface through a plunge. Following the entire
+          // vertical drop here makes the lens bob down and back up.
+          if (overWater) cameraOffset.y = Math.max(crow.position.y, WATER_LEVEL + 1)
+            - Math.max(previousPosition.y, WATER_LEVEL + 1);
+          camera.position.add(cameraOffset);
+          cameraTarget.add(cameraOffset);
+        }
+        const divePullback = Math.max(0, -verticalSpeed) * 0.035;
+        const entryExtraDist = (1 - takeoffEase) * 10;
+        const entryExtraLift = (1 - takeoffEase) * 4;
+        const chaseDistance = Math.max(4.4, birdTraits.wingspan / camera.aspect * 1.25)
+          + speedAmount * 1.5 + highAmount * 1.1 + divePullback + entryExtraDist;
         desiredCamera.copy(crow.position).addScaledVector(cameraForward, -chaseDistance);
-        const diveFrameLift = Math.max(0, -verticalSpeed) * (0.06 - highAmount * 0.02);
-        desiredCamera.y += 6.2 + highAmount * 4.4 + diveFrameLift + entryExtraLift - cameraKick * 0.4;
-        const lookAhead = 15 + speedAmount * 6.5 - highAmount * 1.1;
+        const diveFrameLift = Math.max(0, -verticalSpeed) * (0.025 - highAmount * 0.008);
+        desiredCamera.y += 1.55 + highAmount * 0.55 + diveFrameLift + entryExtraLift - cameraKick * 0.4;
+        const lookAhead = 3.6 + speedAmount * 1.6 - highAmount * 0.45;
         desiredTarget.copy(crow.position).addScaledVector(cameraForward, lookAhead);
-        desiredTarget.y += 1.35 - highAmount * 0.85;
+        desiredTarget.y += 0.22 - highAmount * 0.18;
+        if (overWater) {
+          desiredCamera.y += Math.max(0, WATER_LEVEL + 1 - crow.position.y);
+          desiredTarget.y += Math.max(0, WATER_LEVEL - crow.position.y);
+        }
         // A slow lateral dolly keeps the bird in frame and opens the view
         // toward the near bank. Steering eases straight back to chase.
         if (cameraBlend > .001 && !reducedMotion) {
           const sweep = Math.sin(sceneTime * .086) * cameraBlend;
-          const lift = cameraBlend * (3 + 2 * Math.sin(sceneTime * .056));
-          desiredCamera.addScaledVector(cameraForward, -cameraBlend * 6);
-          desiredCamera.x += Math.cos(yaw) * sweep * 8;
-          desiredCamera.z -= Math.sin(yaw) * sweep * 8;
+          const lift = cameraBlend * (1 + 0.6 * Math.sin(sceneTime * .056));
+          desiredCamera.addScaledVector(cameraForward, -cameraBlend * 2);
+          desiredCamera.x += Math.cos(yaw) * sweep * 2.4;
+          desiredCamera.z -= Math.sin(yaw) * sweep * 2.4;
           desiredCamera.y += lift;
-          desiredTarget.x -= Math.cos(yaw) * sweep * 2;
-          desiredTarget.z += Math.sin(yaw) * sweep * 2;
+          desiredTarget.x -= Math.cos(yaw) * sweep * 0.6;
+          desiredTarget.z += Math.sin(yaw) * sweep * 0.6;
           desiredTarget.y -= lift * .55;
         }
       } else if (restingRef.current) {
@@ -1855,8 +1903,11 @@ export function useFlightScene({
           );
         }
       }
+      // Keep the lens above the surface through a plunge, including in
+      // first person. The terrain beneath the lake is a single ground plane.
       const camFollowAlpha = 1 - Math.pow(0.875, dt * 60);
       camera.position.lerp(desiredCamera, camFollowAlpha);
+      if (overWater) camera.position.y = Math.max(camera.position.y, WATER_LEVEL + 0.65);
       cameraTarget.lerp(desiredTarget, camFollowAlpha);
       camera.lookAt(cameraTarget);
       if (isIsometric) {
@@ -1891,20 +1942,8 @@ export function useFlightScene({
         );
         orthoCamera.lookAt(cameraTarget);
       }
-      const targetCrowScale = isIsometric && !inspectionTarget
-        ? clamp(smoothedOrthoSpan / 118, 2.2, 4.2)
-        : 1;
-      smoothedCrowScale = reducedMotion || lens
-        ? targetCrowScale
-        : THREE.MathUtils.lerp(smoothedCrowScale, targetCrowScale, 1 - Math.exp(-8 * dt));
-      if (Math.abs(crow.scale.x - smoothedCrowScale) > 0.002) {
-        crow.scale.setScalar(smoothedCrowScale);
-        if (restingRef.current && birdModel) {
-          const restW = restAction ? restAction.getEffectiveWeight() : 0.96;
-          const isoPerchLift = 1.28 * (1 - 1 / Math.max(smoothedCrowScale, 0.01));
-          birdModel.position.y = (birdTraits.restLift + isoPerchLift) * restW;
-        }
-      }
+      // The altitude pin keeps the bird locatable in the wide isometric
+      // view without enlarging the model when cameras change.
       const showIsoPin = !pendingPhoto && isIsometric && !restingRef.current && !inspectionTarget && !hudHiddenRef.current;
       isoPinGroup.visible = showIsoPin;
       if (showIsoPin) {
@@ -1940,7 +1979,9 @@ export function useFlightScene({
       const climbFovTighten = clamp(verticalSpeed / 20, 0, 1) * 0.8;
       const targetFov = reducedMotion ? 58 : 55 + speedAmount * 4.2 + (boost ? 2.4 : 0) + diveFovRush - climbFovTighten;
       const nextFov = THREE.MathUtils.lerp(camera.fov, targetFov, 1 - Math.exp(-1.9 * dt));
-      if (Math.abs(nextFov - camera.fov) > 0.01) {
+      const near = waterNearPlane(camera.position.y);
+      if (Math.abs(nextFov - camera.fov) > 0.01 || camera.near !== near) {
+        camera.near = near;
         camera.fov = nextFov;
         camera.updateProjectionMatrix();
       }
@@ -1988,7 +2029,7 @@ export function useFlightScene({
       // Refresh world matrices on the posed bird so wingtip ribbons start flush
       // on the feather tips rather than one frame behind.
       crow.updateMatrixWorld(true);
-      airflowVfx.update(dt, velocityVec, activeCamera.position, speedAmount, verticalSpeed, boost, active, reducedMotion);
+      airflowVfx.update(dt, velocityVec, activeCamera.position, speedAmount, verticalSpeed, boost, active && !dive.submerged, reducedMotion);
       // While a landmark is inspected the weather follows the view there, so the
       // rain and the star dome sit round the camera, not round the distant bird.
       const weatherAnchor = lens ? activeCamera.position : isIsometric ? cameraTarget : inspectionTarget ? camera.position : crow.position;
@@ -2119,6 +2160,8 @@ export function useFlightScene({
       if (shadows.due(sun.position, moving, !!pendingPhoto)
         || (streamedShadowsDirty && (!moving || pendingPhoto))) requestShadowUpdate();
       waterSky.uWaterBird.value.set(crow.position.x, crow.position.y, crow.position.z, strokeLiftSignal);
+      waterSky.uWaterSpan.value = birdTraits.wingspan;
+      waterSky.uWaterSpread.value = 1 - divePose;
       waterSky.uWaterHeading.value.set(horizontalForward.x, horizontalForward.z);
       const frustum = viewFrustum(activeCamera);
       cullHorizon(frustum);

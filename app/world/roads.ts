@@ -1,3 +1,4 @@
+import { HATIRJHEEL_WAYS } from "./hatirjheel-deck";
 import * as THREE from "three";
 import { seededRandom } from "../lib/math";
 import { clipSegmentOutsideAirport } from "./airfields";
@@ -130,6 +131,7 @@ export async function addRoadNetworkMeshes(
     if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
     // Flyover and viaduct ways are drawn as decks by buildElevatedRoads.
     // A way that runs on beyond a bridge keeps the part that is on the ground.
+    if (HATIRJHEEL_WAYS.has(road.id)) continue;
     const groundRuns = groundRunsOfRoad(road);
     if (groundRuns.length === 0) continue;
     const bucket = majorRoads.has(road.kind) ? 0 : localRoads.has(road.kind) ? 1 : 2;

@@ -1,3 +1,6 @@
+import { DECK_HALF, deckY, HATIRJHEEL_WAYS } from "./hatirjheel-deck";
+import { createRickshaws, rickshaw } from "./rickshaw";
+import { TrafficSpace, type TrafficPose } from "./traffic-space";
 import * as THREE from "three";
 import { ELEVATED_ROAD_GROUND } from "./elevated-roads";
 import { clamp, seededRandom } from "../lib/math";
@@ -13,26 +16,35 @@ export type TrafficSimulation = {
   readonly vehicleCount: number;
   readonly tickHz: number;
 };
-type TrafficVehicle = {
+// Dimensions in metres. The local +X end is the front of the vehicle.
+const car = { length: 6.2, width: 3, height: 1.55, cabinLength: 3.15, cabinHeight: 1.15, cabinOffset: 0 };
+const van = { length: 7, width: 3, height: 1.6, cabinLength: 5.8, cabinHeight: 1.8, cabinOffset: -0.35 };
+const bus = { length: 11.5, width: 3, height: 1.8, cabinLength: 11, cabinHeight: 2, cabinOffset: 0 };
+const truck = { length: 9, width: 3, height: 1.65, cabinLength: 2.8, cabinHeight: 1.95, cabinOffset: 3 };
+function vehicleModel(sample: number, major: boolean) {
+  if (sample < 0.6) return car;
+  if (sample < 0.8 || !major) return van;
+  return sample < 0.92 ? bus : truck;
+}
+
+type TrafficVehicle = TrafficPose & {
+  model: typeof car | typeof rickshaw;
   route: MapPoint[];
+  onLakeBridge: boolean;
   /** Height of the vehicle's centre at each route point (elevated decks), or null on the ground. */
   routeY: number[] | null;
   /** Index into the elevated routes (one-way decks run on into the next chain), or -1. */
   elevatedRoute: number;
   /** Joined a two-way bridge from a ramp: leaves at the bridge's next end. */
-  visitor?: boolean;
+  visitor: boolean;
   segmentIndex: number;
   segmentProgress: number;
   direction: 1 | -1;
   laneOffset: number;
-  sizeScale: number;
+  blockedSeconds: number;
   speed: number;
   baseSpeed: number;
   phase: number;
-  position: THREE.Vector3;
-  previousPosition: THREE.Vector3;
-  heading: number;
-  previousHeading: number;
 };
 const TRAFFIC_ROUTE_SAMPLE_RATIO = 0.5;
 const TRAFFIC_ROUTE_BUDGET = 480;
@@ -181,10 +193,22 @@ export function createTrafficSimulation(
   roads: OsmMapData["roads"],
   maxVehicles = TRAFFIC_MAX_VEHICLES,
 ): TrafficSimulation | null {
+  // Both mapped carriageways use the same two-way deck. Simulate one
+  // centreline so opposite lanes stay clear of the median and arch ribs.
+  const lakeRoad = roads.find((road) => HATIRJHEEL_WAYS.has(road.id));
+  if (lakeRoad) {
+    const offset = lakeRoad.id === 444229773 ? 3.5 : -3.5;
+    const points = lakeRoad.points.map(([x, z]): MapPoint =>
+      [x + offset * Math.cos(0.733), z - offset * Math.sin(0.733)]);
+    roads = roads.filter((road) => !HATIRJHEEL_WAYS.has(road.id));
+    roads.push({ ...lakeRoad, points });
+  }
   const routes = selectTrafficRoads(roads);
   if (routes.length === 0) return null;
 
   const random = seededRandom(9_047);
+  const modelRandom = seededRandom(4_721);
+  const space = new TrafficSpace();
   const majorRoutes = routes.filter((route) => route.major);
   const localRoutes = routes.filter((route) => !route.major);
   const majorLength = majorRoutes.reduce((sum, route) => sum + route.length, 0);
@@ -205,9 +229,8 @@ export function createTrafficSimulation(
   // one-way deck (never on a two-way bridge, which would collect them).
   const respawnRoutes = elevatedRoutes.flatMap((route, index) => (route.oneWay ? [index] : []));
   const elevatedLength = elevatedRoutes.reduce((sum, route) => sum + route.length, 0);
-  const elevatedTotal = Math.min(TRAFFIC_ELEVATED_MAX_VEHICLES, Math.round(elevatedLength / TRAFFIC_ELEVATED_METERS_PER_VEHICLE));
-  const groundTotal = vehicleTotal;
-  const instanceTotal = groundTotal + elevatedTotal;
+  const elevatedTarget = Math.min(TRAFFIC_ELEVATED_MAX_VEHICLES, Math.round(elevatedLength / TRAFFIC_ELEVATED_METERS_PER_VEHICLE));
+  const capacity = vehicleTotal + elevatedTarget;
   const routeForIndex = (index: number) => {
     if (index < majorVehicleCount && majorRoutes.length > 0) return majorRoutes[index % majorRoutes.length];
     const pool = localRoutes.length > 0 ? localRoutes : majorRoutes;
@@ -217,12 +240,12 @@ export function createTrafficSimulation(
   trafficRoot.name = "Sampled real-time traffic";
   parent.add(trafficRoot);
 
-  const bodyGeometry = new THREE.BoxGeometry(6.2, 1.55, 3);
-  const cabinGeometry = new THREE.BoxGeometry(3.15, 1.15, 2.55);
+  const bodyGeometry = new THREE.BoxGeometry();
+  const cabinGeometry = new THREE.BoxGeometry();
   const bodyMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.42, metalness: 0.18 });
   const cabinMaterial = new THREE.MeshStandardMaterial({ color: 0x6f898b, roughness: 0.23, metalness: 0.16 });
-  const bodies = new THREE.InstancedMesh(bodyGeometry, bodyMaterial, instanceTotal);
-  const cabins = new THREE.InstancedMesh(cabinGeometry, cabinMaterial, instanceTotal);
+  const bodies = new THREE.InstancedMesh(bodyGeometry, bodyMaterial, capacity);
+  const cabins = new THREE.InstancedMesh(cabinGeometry, cabinMaterial, capacity);
   bodies.name = "Traffic vehicle bodies";
   cabins.name = "Traffic vehicle cabins";
   bodies.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -242,24 +265,21 @@ export function createTrafficSimulation(
     const nextIndex = segmentIndex + direction;
     const start = road.points[segmentIndex];
     const end = road.points[nextIndex];
-    const segmentLength = Math.max(1, Math.hypot(end[0] - start[0], end[1] - start[1]));
+    const segmentLength = Math.max(0.01, Math.hypot(end[0] - start[0], end[1] - start[1]));
     const segmentProgress = random() * segmentLength;
-    const ratio = segmentProgress / segmentLength;
-    const dx = end[0] - start[0];
-    const dz = end[1] - start[1];
-    const heading = Math.atan2(dz, dx);
-    // Sit opposing lanes to each side of the centerline, spaced by the rendered road width.
-    const laneOffset = road.width * 0.24 + random() * 0.6;
-    const sizeScale = 0.85 + random() * 0.4;
-    const position = new THREE.Vector3(
-      THREE.MathUtils.lerp(start[0], end[0], ratio) - Math.sin(heading) * laneOffset * direction,
-      TRAFFIC_GROUND_Y,
-      THREE.MathUtils.lerp(start[1], end[1], ratio) + Math.cos(heading) * laneOffset * direction,
-    );
-    const major = ["motorway", "trunk", "primary", "secondary"].includes(road.kind);
-    const baseSpeed = major ? 11 + random() * 8 : 6 + random() * 6;
+    const laneOffset = -road.width * 0.25 - random() * 0.25;
+    // Pedal traffic favours side streets and stays off trunks, motorways and decks.
+    const share = !road.major ? 0.45 : road.kind === "secondary" ? 0.2 : road.kind === "primary" ? 0.08 : 0;
+    const sample = modelRandom();
+    const model = sample < share ? rickshaw : vehicleModel((sample - share) / (1 - share), road.major);
+    const sizeScale = model === rickshaw ? 1 : 0.85 + random() * 0.4;
+    const position = new THREE.Vector3();
+    const baseSpeed = model === rickshaw ? 3.5 + random() * 2 : road.major ? 11 + random() * 8 : 6 + random() * 6;
     vehicles.push({
+      model,
+      visitor: false,
       route: road.points,
+      onLakeBridge: HATIRJHEEL_WAYS.has(road.id),
       routeY: null,
       elevatedRoute: -1,
       segmentIndex,
@@ -267,15 +287,15 @@ export function createTrafficSimulation(
       direction,
       laneOffset,
       sizeScale,
+      blockedSeconds: 0,
       speed: baseSpeed,
       baseSpeed,
       phase: random() * Math.PI * 2,
       position,
       previousPosition: position.clone(),
-      heading,
-      previousHeading: heading,
+      heading: 0,
+      previousHeading: 0,
     });
-    bodies.setColorAt(elevatedTotal + index, new THREE.Color(palette[index % palette.length]));
   }
   // Deck traffic, spread along the chains by length. It goes at the front of
   // the instance list so it is drawn from the first frame (the street traffic
@@ -288,8 +308,8 @@ export function createTrafficSimulation(
     }
     return { index: 0, route: elevatedRoutes[0], along: 0 };
   };
-  for (let index = 0; index < elevatedTotal; index++) {
-    const { index: routeIndex, route, along } = routeAtDistance(((index + random() * 0.8) / elevatedTotal) * elevatedLength);
+  for (let index = 0; index < elevatedTarget; index++) {
+    const { index: routeIndex, route, along } = routeAtDistance(((index + random() * 0.8) / elevatedTarget) * elevatedLength);
     let segmentIndex = 0;
     let travelled = 0;
     while (segmentIndex < route.points.length - 2) {
@@ -299,18 +319,25 @@ export function createTrafficSimulation(
       segmentIndex++;
     }
     const direction: 1 | -1 = route.oneWay || random() > 0.5 ? 1 : -1;
+    const progress = along - travelled;
+    const segmentLength = Math.hypot(route.points[segmentIndex + 1][0] - route.points[segmentIndex][0],
+      route.points[segmentIndex + 1][1] - route.points[segmentIndex][1]);
     if (direction === -1) segmentIndex++;
     const baseSpeed = 12 + random() * 8;
     const position = new THREE.Vector3();
     const vehicle: TrafficVehicle = {
+      model: vehicleModel(modelRandom(), true),
+      visitor: false,
       route: route.points,
+      onLakeBridge: false,
       routeY: route.ys,
       elevatedRoute: routeIndex,
       segmentIndex,
-      segmentProgress: 0,
+      segmentProgress: direction === 1 ? progress : segmentLength - progress,
       direction,
       laneOffset: route.laneOffsets[Math.floor(random() * route.laneOffsets.length)],
       sizeScale: Math.min(route.maxScale, 0.85 + random() * 0.4),
+      blockedSeconds: 0,
       speed: baseSpeed,
       baseSpeed,
       phase: random() * Math.PI * 2,
@@ -320,25 +347,19 @@ export function createTrafficSimulation(
       previousHeading: 0,
     };
     deckVehicles.push(vehicle);
-    bodies.setColorAt(index, new THREE.Color(palette[(index * 3 + 1) % palette.length]));
   }
-  vehicles.unshift(...deckVehicles);
-  const colors = bodies.instanceColor!;
-  colors.setUsage(THREE.DynamicDrawUsage);
-  const originalColors = colors.array.slice();
-  const bounds = new THREE.Sphere(new THREE.Vector3(), 0);
-  const uploads = [bodies.instanceMatrix, cabins.instanceMatrix, colors];
-
   let simulationTime = 0;
   let accumulator = 0;
   let overloadCooldown = 0;
   let currentTickHz = TRAFFIC_BASE_TICK_HZ;
-  let visibleVehicles = elevatedTotal + Math.min(vehicleTotal, Math.max(8, Math.floor(vehicleTotal * 0.18)));
   const matrix = new THREE.Matrix4();
   const quaternion = new THREE.Quaternion();
   const scale = new THREE.Vector3(1, 1, 1);
   const renderPosition = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
+  const lateral = new THREE.Vector3(0, 0, 1);
+  const incline = new THREE.Quaternion();
+  const cabinOffset = new THREE.Vector3();
 
   // Put a deck vehicle onto an elevated route at a given point.
   const enterRoute = (vehicle: TrafficVehicle, next: { route: number; index: number; progress: number; direction: 1 | -1 }, visitor: boolean) => {
@@ -360,8 +381,6 @@ export function createTrafficSimulation(
     enterRoute(vehicle, { route: respawnRoutes[Math.floor(random() * respawnRoutes.length)], index: 0, progress: 0, direction: 1 }, false);
   };
   const stepVehicle = (vehicle: TrafficVehicle, step: number) => {
-    vehicle.previousPosition.copy(vehicle.position);
-    vehicle.previousHeading = vehicle.heading;
     const flow = 0.82 + Math.sin(simulationTime * 0.42 + vehicle.phase) * 0.18;
     vehicle.speed = THREE.MathUtils.lerp(vehicle.speed, vehicle.baseSpeed * flow, 1 - Math.exp(-1.2 * step));
     let remaining = vehicle.speed * step;
@@ -384,6 +403,7 @@ export function createTrafficSimulation(
       }
       nextIndex = vehicle.segmentIndex + vehicle.direction;
       if (nextIndex < 0 || nextIndex >= vehicle.route.length) {
+        jumped = true;
         vehicle.direction = vehicle.direction === 1 ? -1 : 1;
         nextIndex = vehicle.segmentIndex + vehicle.direction;
         vehicle.segmentProgress = 0;
@@ -415,44 +435,145 @@ export function createTrafficSimulation(
     const segmentLength = Math.max(0.01, Math.hypot(dx, dz));
     const ratio = clamp(vehicle.segmentProgress / segmentLength, 0, 1);
     vehicle.heading = Math.atan2(dz, dx);
-    // The heading already turns with the direction of travel, so deck lanes
-    // (measured from it) are not flipped again; street lanes keep their sign.
-    const side = vehicle.routeY ? vehicle.laneOffset : vehicle.laneOffset * vehicle.direction;
+    // Heading already reverses with travel. Negative offsets keep traffic on the left.
+    const side = vehicle.laneOffset;
     vehicle.position.set(
       THREE.MathUtils.lerp(start[0], end[0], ratio) - Math.sin(vehicle.heading) * side,
       vehicle.routeY ? THREE.MathUtils.lerp(vehicle.routeY[vehicle.segmentIndex], vehicle.routeY[nextIndex], ratio) : TRAFFIC_GROUND_Y,
       THREE.MathUtils.lerp(start[1], end[1], ratio) + Math.cos(vehicle.heading) * side,
     );
-    // No streak across the city when a vehicle is sent back to a deck start.
-    if (jumped) {
-      vehicle.previousPosition.copy(vehicle.position);
-      vehicle.previousHeading = vehicle.heading;
+    if (vehicle.onLakeBridge) {
+      // The two ends are symmetric. Use axial progress, excluding the
+      // sideways lane offset, so even the first metre follows the ramp.
+      const along = (2 * ratio - 1) * DECK_HALF;
+      vehicle.position.y = 0.9 + deckY(along) + 0.07 + vehicle.model.height * vehicle.sizeScale / 2;
     }
+    // Snap lane reversals and discontinuous route changes instead of sweeping
+    // across oncoming lanes or interpolating across the city.
+    if (jumped || vehicle.previousPosition.distanceToSquared(vehicle.position) > 8 * 8) resetPose(vehicle);
   };
+
+  function resetPose(vehicle: TrafficVehicle) {
+    vehicle.previousPosition.copy(vehicle.position);
+    vehicle.previousHeading = vehicle.heading;
+  }
+
+  // Reserve starting footprints before the first draw. A crowded road may
+  // have fewer usable slots than requested, especially on small maps.
+  vehicles.unshift(...deckVehicles);
+  let instanceTotal = 0;
+  let elevatedTotal = 0;
+  for (const vehicle of vehicles) {
+    stepVehicle(vehicle, 0);
+    resetPose(vehicle);
+    if (!space.canPlace(vehicle)) continue;
+    space.place(vehicle, vehicle.position);
+    if (vehicle.routeY) elevatedTotal++;
+    bodies.setColorAt(instanceTotal, new THREE.Color(palette[instanceTotal % palette.length]));
+    vehicles[instanceTotal++] = vehicle;
+  }
+  vehicles.length = instanceTotal;
+  const groundTotal = instanceTotal - elevatedTotal;
+  const pedalCount = vehicles.filter((vehicle) => vehicle.model === rickshaw).length;
+  const pedals = pedalCount ? createRickshaws(pedalCount) : null;
+  if (pedals) trafficRoot.add(pedals);
+  const colors = bodies.instanceColor!;
+  colors.setUsage(THREE.DynamicDrawUsage);
+  const originalColors = colors.array.slice();
+  const bounds = new THREE.Sphere(new THREE.Vector3(), 0);
+  const uploads = [bodies.instanceMatrix, cabins.instanceMatrix, colors];
+  let visibleVehicles = elevatedTotal + Math.min(groundTotal, Math.max(8, Math.floor(groundTotal * 0.18)));
+
+  // Trial moves must leave the old route, lane and progress intact when
+  // blocked, including at a merge. Reuse one pair of scratch vectors.
+  const trialPosition = new THREE.Vector3();
+  const trialPrevious = new THREE.Vector3();
+  const trial = {} as TrafficVehicle;
+  function propose(vehicle: TrafficVehicle) {
+    Object.assign(trial, vehicle);
+    trial.position = trialPosition.copy(vehicle.position);
+    trial.previousPosition = trialPrevious.copy(vehicle.previousPosition);
+    return trial;
+  }
+  function commit(vehicle: TrafficVehicle) {
+    if (!space.canPlace(trial, vehicle)) return false;
+    space.place(vehicle, trial.position);
+    trial.position = vehicle.position;
+    trial.previousPosition = vehicle.previousPosition.copy(trial.previousPosition);
+    Object.assign(vehicle, trial);
+    vehicle.blockedSeconds = 0;
+    return true;
+  }
+
+  // A tight bend or a blocked junction can leave cars waiting on each
+  // other indefinitely. Use the same reversal as a road end if the opposite
+  // lane is free. One-way decks can only recycle at a legal deck entrance.
+  function rerouteBlocked(vehicle: TrafficVehicle) {
+    const next = propose(vehicle);
+    if (next.routeY && (elevatedRoutes[next.elevatedRoute].oneWay || next.visitor)) {
+      respawnOnDeck(next);
+    } else {
+      const [x, z] = next.route[next.segmentIndex];
+      next.segmentIndex += next.direction;
+      const [endX, endZ] = next.route[next.segmentIndex];
+      next.segmentProgress = Math.max(0.01, Math.hypot(endX - x, endZ - z)) - next.segmentProgress;
+      next.direction = next.direction === 1 ? -1 : 1;
+    }
+    stepVehicle(next, 0);
+    resetPose(next);
+    commit(vehicle);
+  }
 
   // Keep simulating all routes, but only interpolate heading and upload poses
   // for vehicles intersecting the current view, including the whole cabin.
   const renderVehicles = (alpha: number, frustum: THREE.Frustum) => {
     visibleVehicles = Math.min(instanceTotal, Math.max(visibleVehicles, elevatedTotal + Math.floor(12 + simulationTime * 120)));
     let count = 0;
+    let visiblePedals = 0;
     for (let index = 0; index < visibleVehicles; index++) {
       const vehicle = vehicles[index];
       renderPosition.lerpVectors(vehicle.previousPosition, vehicle.position, alpha);
       bounds.center.copy(renderPosition);
-      bounds.radius = 4 * vehicle.sizeScale;
+      const { model, sizeScale } = vehicle;
+      bounds.radius = (model.length / 2 + 1.5) * sizeScale;
       if (!frustum.intersectsSphere(bounds)) continue;
       let delta = vehicle.heading - vehicle.previousHeading;
       if (delta > Math.PI) delta -= 2 * Math.PI;
       if (delta < -Math.PI) delta += 2 * Math.PI;
-      quaternion.setFromAxisAngle(up, -(vehicle.previousHeading + delta * alpha));
-      scale.setScalar(vehicle.sizeScale);
+      const heading = vehicle.previousHeading + delta * alpha;
+      quaternion.setFromAxisAngle(up, -heading);
+      if (vehicle.onLakeBridge) {
+        const start = vehicle.route[vehicle.segmentIndex];
+        const station = (renderPosition.x - start[0]) * Math.cos(heading)
+          + (renderPosition.z - start[1]) * Math.sin(heading) - DECK_HALF;
+        const half = model.length * sizeScale / 2;
+        const rise = deckY(station + half) - deckY(station - half);
+        quaternion.multiply(incline.setFromAxisAngle(lateral, Math.atan2(rise, 2 * half)));
+      }
+      if (!("cabinLength" in model)) {
+        matrix.compose(renderPosition, quaternion, scale.setScalar(sizeScale));
+        pedals!.setMatrixAt(visiblePedals++, matrix);
+        continue;
+      }
+      scale.set(model.length, model.height, model.width).multiplyScalar(sizeScale);
       matrix.compose(renderPosition, quaternion, scale);
       bodies.setMatrixAt(count, matrix);
-      matrix.elements[13] += 1.12 * vehicle.sizeScale;
+      cabinOffset.set(model.cabinOffset, (model.height + model.cabinHeight) * 0.5, 0);
+      renderPosition.addScaledVector(cabinOffset.applyQuaternion(quaternion), sizeScale);
+      scale.set(model.cabinLength, model.cabinHeight, model.width * 0.85).multiplyScalar(sizeScale);
+      matrix.compose(renderPosition, quaternion, scale);
       cabins.setMatrixAt(count, matrix);
       const k = index * 3;
       colors.setXYZ(count, originalColors[k], originalColors[k + 1], originalColors[k + 2]);
       count++;
+    }
+    if (pedals) {
+      pedals.count = visiblePedals;
+      if (visiblePedals) {
+        pedals.instanceMatrix.clearUpdateRanges();
+        pedals.instanceMatrix.addUpdateRange(0, visiblePedals * 16);
+        pedals.instanceMatrix.needsUpdate = true;
+      }
     }
     bodies.count = cabins.count = count;
     if (!count) return;
@@ -472,7 +593,7 @@ export function createTrafficSimulation(
     const points = (longestGroundRun(road) ?? []).filter(([x, z]) => Number.isFinite(x) && Number.isFinite(z));
     if (!majorKindSet.has(road.kind) || points.length < 2) return [];
     const middle = points[Math.floor(points.length / 2)];
-    return [{ points, x: middle[0], z: middle[1], width: road.kind === "motorway" || road.kind === "trunk" ? 17 : 14 }];
+    return [{ points, onLakeBridge: HATIRJHEEL_WAYS.has(road.id), x: middle[0], z: middle[1], width: road.kind === "motorway" || road.kind === "trunk" ? 17 : 14 }];
   });
   const ROAM_RADIUS = 1_700;
   const ROAM_MIN_SPAWN = 520;
@@ -483,7 +604,7 @@ export function createTrafficSimulation(
   let nearbyRoads: typeof localRoads = [];
   let roamCursor = 0;
   const recallRoamingVehicles = () => {
-    if (!Number.isFinite(anchorX) || localRoads.length === 0) return;
+    if (!groundTotal || !Number.isFinite(anchorX) || localRoads.length === 0) return;
     if (Math.hypot(anchorX - nearbyX, anchorZ - nearbyZ) > 350) {
       nearbyX = anchorX;
       nearbyZ = anchorZ;
@@ -492,8 +613,9 @@ export function createTrafficSimulation(
     if (nearbyRoads.length === 0) return;
     for (let attempt = 0; attempt < 30; attempt++) {
       roamCursor = (roamCursor + 3) % groundTotal;
-      const vehicle = vehicles[elevatedTotal + roamCursor];
-      if (Math.hypot(vehicle.position.x - anchorX, vehicle.position.z - anchorZ) < ROAM_RADIUS) continue;
+      const original = vehicles[elevatedTotal + roamCursor];
+      if (original.model === rickshaw) continue;
+      if (Math.hypot(original.position.x - anchorX, original.position.z - anchorZ) < ROAM_RADIUS) continue;
       const road = nearbyRoads[Math.floor(random() * nearbyRoads.length)];
       const direction: 1 | -1 = random() > 0.5 ? 1 : -1;
       const segmentIndex = direction === 1
@@ -502,29 +624,19 @@ export function createTrafficSimulation(
       const start = road.points[segmentIndex];
       const distance = Math.hypot(start[0] - anchorX, start[1] - anchorZ);
       if (distance < ROAM_MIN_SPAWN || distance > ROAM_RADIUS - 100) continue;
+      const vehicle = propose(original);
       vehicle.route = road.points;
+      vehicle.onLakeBridge = road.onLakeBridge;
       vehicle.direction = direction;
       vehicle.segmentIndex = segmentIndex;
       vehicle.segmentProgress = 0;
-      vehicle.laneOffset = road.width * 0.24 + random() * 0.6;
-      const end = road.points[segmentIndex + direction];
-      vehicle.heading = Math.atan2(end[1] - start[1], end[0] - start[0]);
-      vehicle.previousHeading = vehicle.heading;
-      vehicle.position.set(
-        start[0] - Math.sin(vehicle.heading) * vehicle.laneOffset * direction,
-        TRAFFIC_GROUND_Y,
-        start[1] + Math.cos(vehicle.heading) * vehicle.laneOffset * direction,
-      );
-      vehicle.previousPosition.copy(vehicle.position);
+      vehicle.laneOffset = -road.width * 0.25 - random() * 0.25;
+      stepVehicle(vehicle, 0);
+      resetPose(vehicle);
+      commit(original);
     }
   };
 
-  // Put the deck vehicles on their decks before the first frame.
-  for (const vehicle of deckVehicles) {
-    stepVehicle(vehicle, 0);
-    vehicle.previousPosition.copy(vehicle.position);
-    vehicle.previousHeading = vehicle.heading;
-  }
   let interpolation = 1;
   return {
     follow(anchor) {
@@ -539,8 +651,18 @@ export function createTrafficSimulation(
       let steps = 0;
       while (accumulator >= step && steps < TRAFFIC_MAX_CATCH_UP_STEPS) {
         simulationTime += step;
+        // Unprocessed cars still occupy their current positions. Earlier
+        // moves reserve their interpolated paths for the rest of this tick.
+        for (const vehicle of vehicles) resetPose(vehicle);
         recallRoamingVehicles();
-        for (const vehicle of vehicles) stepVehicle(vehicle, step);
+        for (const vehicle of vehicles) {
+          stepVehicle(propose(vehicle), step);
+          if (!commit(vehicle)) {
+            vehicle.speed = 0;
+            vehicle.blockedSeconds += step;
+            if (vehicle.blockedSeconds > 6 + vehicle.phase) rerouteBlocked(vehicle);
+          }
+        }
         accumulator -= step;
         steps++;
       }
@@ -553,6 +675,9 @@ export function createTrafficSimulation(
       parent.remove(trafficRoot);
       bodies.dispose();
       cabins.dispose();
+      pedals?.dispose();
+      pedals?.geometry.dispose();
+      pedals?.material.dispose();
       bodyGeometry.dispose();
       cabinGeometry.dispose();
       bodyMaterial.dispose();

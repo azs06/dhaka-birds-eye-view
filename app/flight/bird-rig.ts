@@ -23,9 +23,10 @@ const emptyRigJoints = (): BirdRigJoints => ({
   wingR: null,
 });
 const buildWingChain = (model: THREE.Object3D, suffix: "L" | "R", side: -1 | 1): WingChain | null => {
-  const shoulder = model.getObjectByName(`WingJoint.${suffix}`);
-  const forearm = model.getObjectByName(`ForearmJoint.${suffix}`);
-  const hand = model.getObjectByName(`HandJoint.${suffix}`);
+  // GLTFLoader sanitises the dots in the exported joint names.
+  const shoulder = model.getObjectByName(`WingJoint${suffix}`);
+  const forearm = model.getObjectByName(`ForearmJoint${suffix}`);
+  const hand = model.getObjectByName(`HandJoint${suffix}`);
   if (!shoulder || !forearm || !hand) return null;
   // Find the outermost primary feather tip in HandJoint space so wingtip
   // trails sit right on each species' actual wingtip regardless of span.
