@@ -404,6 +404,52 @@ function rooftopClearance(grid: ColliderGrid, x: number, z: number): number {
   return highest;
 }
 
+/**
+ * The free-flight floor at a point: rooftopClearance, except that a box whose top is above the bird
+ * (`y`) is left out unless `over` and the point is on its footprint. Those are walls beside or ahead,
+ * flown round (or climbed early) by the obstacle avoidance, not reasons to haul the bird up 100 m.
+ */
+function flightClearance(grid: ColliderGrid, x: number, y: number, z: number, over: boolean): number {
+  let highest = 14;
+  for (const collider of collisionCandidates(grid, x, z)) {
+    const dx = Math.abs(collider.x - x);
+    const dz = Math.abs(collider.z - z);
+    if (dx > collider.halfWidth + 12 || dz > collider.halfDepth + 12) continue;
+    if (collider.top > y && !(over && dx <= collider.halfWidth && dz <= collider.halfDepth)) continue;
+    highest = Math.max(highest, collider.top + 10);
+  }
+  return highest;
+}
+
+/** Metres along the unit (ux, uz) from (x, z), within `look`, at which the box padded `pad` is entered (0 if already in); Infinity: missed. */
+function rayBoxEntry(
+  x: number, z: number, ux: number, uz: number, look: number, c: BuildingCollider, pad: number,
+): number {
+  let t0 = 0;
+  let t1 = look;
+  const minX = c.x - c.halfWidth - pad;
+  const maxX = c.x + c.halfWidth + pad;
+  if (Math.abs(ux) > 1e-6) {
+    const a = (minX - x) / ux;
+    const b = (maxX - x) / ux;
+    t0 = Math.max(t0, Math.min(a, b));
+    t1 = Math.min(t1, Math.max(a, b));
+  } else if (x < minX || x > maxX) {
+    return Infinity;
+  }
+  const minZ = c.z - c.halfDepth - pad;
+  const maxZ = c.z + c.halfDepth + pad;
+  if (Math.abs(uz) > 1e-6) {
+    const a = (minZ - z) / uz;
+    const b = (maxZ - z) / uz;
+    t0 = Math.max(t0, Math.min(a, b));
+    t1 = Math.min(t1, Math.max(a, b));
+  } else if (z < minZ || z > maxZ) {
+    return Infinity;
+  }
+  return t0 <= t1 ? t0 : Infinity;
+}
+
 /** The approach floor: tops of colliders right under (or 3 m round) a point, plus a small margin; 0 over open ground. */
 function approachClearance(grid: ColliderGrid, x: number, z: number): number {
   let highest = 0;
@@ -563,6 +609,39 @@ const TAKEOFF_LOOK = 6;
 const TAKEOFF_PAD = 0.6;
 const TAKEOFF_CLEAR = 1;
 const TAKEOFF_CLIMB_MAX = 3;
+/** Take-off also looks this many seconds of its current speed further ahead (a faster lift-off sees further). */
+const TAKEOFF_LOOK_SECONDS = 0.6;
+/**
+ * Free flight (and approaches): boxes the bird is below the top of, within AVOID_LOOK_SECONDS of travel
+ * (clamped to AVOID_LOOK_MIN..MAX metres), padded AVOID_PAD. One it can climb to top + AVOID_OVER by the
+ * time it gets there lifts the floor (top + 10 as before); a taller one is flown round: the bird takes the
+ * clear heading nearest the one it wants (AVOID_STEP_COUNT steps of AVOID_STEP radians each way), and keeps
+ * the side it picked for AVOID_SIDE_HOLD seconds so it doesn't dither into the wall.
+ */
+const AVOID_LOOK_SECONDS = 2.5;
+const AVOID_LOOK_MIN = 30;
+const AVOID_LOOK_MAX = 110;
+const AVOID_PAD = 5;
+const AVOID_OVER = 4;
+const AVOID_STEP = 0.35;
+const AVOID_STEP_COUNT = 6;
+const AVOID_SIDE_HOLD = 1;
+/** Climb assumed for "can it clear it in time": this share of its max climb rate, after this lag (s). */
+const AVOID_CLIMB_SHARE = 0.8;
+const AVOID_CLIMB_LAG = 0.35;
+/** Hero-layered flight (formations, reactions, races) only swerves for a hit this close in time (s), padded less. */
+const AVOID_LAYERED_SECONDS = 0.8;
+const AVOID_LAYERED_MIN = 12;
+const AVOID_LAYERED_PAD = 2.5;
+/** A hit on the current heading within this many seconds is imminent: turn rate up to AVOID_TURN_RATE, speed eased. */
+const AVOID_URGENT_SECONDS = 1.6;
+const AVOID_TURN_RATE = 2.8;
+/** Eased speed never drops below this share of the species' slowest cruise (no hovering). */
+const AVOID_MIN_SPEED_SHARE = 0.6;
+/** Beside a wall (inside its padding), headings within this cosine of straight at it count as blocked. */
+const AVOID_SLIDE_DOT = 0.17;
+/** A slot (or nest) this close to a taller box's wall, horizontally, counts as inside it (metres). */
+const SLOT_WALL_CLEAR = 0.35;
 /** Communal nests: ring and cup geometry is ~9.2 m across at scale 1, so it is scaled to ~4.2 m (Lv1). */
 const NEST_SCALE = 0.45;
 const NEST_LEVEL_GROWTH = 0.12;
@@ -1722,8 +1801,10 @@ export function createNpcFlock(
   const jTmpN = new Float64Array(J_NSP);
   const jTmpC = new Float64Array(J_NSP);
   // Event ring: J_EVENTS_PER_KIND recent samples per kind, each kind at most once a second.
+  // Inside-collider events also carry the phase, the box's top, how deep in from its nearest wall, and the site kind.
   const jEvents = Array.from({ length: J_EVENT_KINDS.length * J_EVENTS_PER_KIND }, () => ({
     used: false, t: 0, slot: -1, nest: -1, x: 0, y: 0, z: 0, detail: "", value: 0,
+    phase: "", top: 0, depth: 0, site: "",
   }));
   const jEventCursor = new Uint8Array(J_EVENT_KINDS.length);
   const jEventNextT = new Float64Array(J_EVENT_KINDS.length);
@@ -1744,6 +1825,8 @@ export function createNpcFlock(
   /** JV_* of the bird's current trip to a site (cleared when it lets a slot go, read at touchdown). */
   const jVia = new Uint8Array(maxBirds);
   const jApproachT0 = new Float64Array(maxBirds);
+  /** Kind of the site the bird last claimed a slot on (a take-off has already let its slot go). */
+  const jLastSite = new Uint8Array(maxBirds);
   /** When the bird's live intention first differed from the one its visit holds (-1: nothing queued). */
   const jQueuedSince = new Float64Array(maxBirds).fill(-1);
   /** 1: a recycle is being refused (committed visit); 2: deferred (in view): counted once per episode. */
@@ -1776,8 +1859,9 @@ export function createNpcFlock(
   let jNestRoofAny = 0;
   let jNestRoofMask = 0;
 
+  /** Records an event (at most one per kind a second) and returns it for extra fields, or null when throttled. */
   const jEvent = (kind: number, bird: WildBird | null, nest: number, x: number, y: number, z: number, detail: string, value: number) => {
-    if (flockTime < jEventNextT[kind]) return;
+    if (flockTime < jEventNextT[kind]) return null;
     jEventNextT[kind] = flockTime + 1;
     const e = jEvents[kind * J_EVENTS_PER_KIND + jEventCursor[kind]];
     jEventCursor[kind] = (jEventCursor[kind] + 1) % J_EVENTS_PER_KIND;
@@ -1790,6 +1874,11 @@ export function createNpcFlock(
     e.z = z;
     e.detail = detail;
     e.value = value;
+    e.phase = "";
+    e.top = 0;
+    e.depth = 0;
+    e.site = "";
+    return e;
   };
 
   const jStateOf = (bird: WildBird): number => {
@@ -2041,8 +2130,11 @@ export function createNpcFlock(
     return false;
   };
 
+  /** journalGeometry scratch: per inside kind, the deepest box's top and the bird's depth in from its nearest wall. */
+  const jHitTop = new Float64Array(4);
+  const jHitDepth = new Float64Array(4);
   /** journal:C — throttled per-bird geometry check: inside a collider, under a deck, below ground, or standing on air. */
-  const journalGeometry = (bird: WildBird, i: number, sp: number, st: number, el: number) => {
+  const journalGeometry =(bird: WildBird, i: number, sp: number, st: number, el: number) => {
     const p = bird.position;
     let flags = 0;
     let gap = 0;
@@ -2055,10 +2147,20 @@ export function createNpcFlock(
       }
     } else {
       if (lastGrid) {
+        jHitDepth.fill(-1);
         for (const c of collisionCandidates(lastGrid, p.x, p.z)) {
           if (p.y > c.top || Math.abs(p.x - c.x) > c.halfWidth || Math.abs(p.z - c.z) > c.halfDepth) continue;
-          if (deckSet.has(c)) flags |= p.y >= c.top - J_DECK_DEPTH ? 4 : 8;
-          else if (c.top > 0.3) flags |= c.gap !== undefined ? 2 : 1;
+          let k = -1;
+          if (deckSet.has(c)) k = p.y >= c.top - J_DECK_DEPTH ? 2 : 3;
+          else if (c.top > 0.3) k = c.gap !== undefined ? 1 : 0;
+          if (k < 0) continue;
+          flags |= 1 << k;
+          // The deepest box of each kind: its top, and how far in from its nearest wall the bird is.
+          const depth = Math.min(c.halfWidth - Math.abs(p.x - c.x), c.halfDepth - Math.abs(p.z - c.z));
+          if (depth > jHitDepth[k]) {
+            jHitDepth[k] = depth;
+            jHitTop[k] = c.top;
+          }
         }
       }
       if (p.y - bird.footOffset < -0.05 || (p.y < WATER_LEVEL + 0.3 && lastOpenWater(p.x, p.z))) flags |= 64;
@@ -2079,7 +2181,13 @@ export function createNpcFlock(
       jGeoSec[idx] += el;
       if (!(prev & bit)) {
         jGeoInc[idx]++;
-        jEvent(JE_INSIDE + k, bird, -1, p.x, p.y, p.z, BIRD_BEHAVIORS[jIntent[i]] ?? "unknown", bird.speed);
+        const e = jEvent(JE_INSIDE + k, bird, -1, p.x, p.y, p.z, BIRD_BEHAVIORS[jIntent[i]] ?? "unknown", bird.speed);
+        if (e) {
+          e.phase = J_GEO_CLASSES[cls];
+          e.top = jHitTop[k];
+          e.depth = jHitDepth[k];
+          e.site = cls === 0 ? "" : J_SITE_KINDS[bird.site ? bird.site.kind : jLastSite[i]];
+        }
       }
     }
     if (flags & 16) {
@@ -2482,6 +2590,9 @@ export function createNpcFlock(
           z: r2(e.z),
           detail: e.detail,
           value: r2(e.value),
+          ...(e.phase !== ""
+            ? { phase: e.phase, colliderTop: r2(e.top), depthInside: r2(e.depth), ...(e.site !== "" ? { siteKind: e.site } : {}) }
+            : {}),
         });
       }
     }
@@ -2509,7 +2620,7 @@ export function createNpcFlock(
         nests: "Per nest: seconds anchored, seconds unanchored while some twig carrier's nearest nest was it, anchor searches (every ~3.2 s while not settled), outcomes and failure reasons; heldOnMissingSurface: its roof vanished but the camera was within 450 m or a builder was on it, so it was left in place; cameraGuardSkips: a place was found but within 160 m of the camera.",
         approaches: "started/completed by species and site kind; aborted by cause (approach and final metres). finalHandover: height above the slot when steering hands over to the kinematic final metres (fromBelow: below the slot by >0.5 m, so it climbs toward the roof edge). plansChangedPairs: from→to purpose when a plan change aborted a landing or sent a sitter away. forage→nest is a success (a twig picked up on the ground; it now flies it to a nest). A held visit never changes purpose under itself, so loaf→forage no longer occurs; pairs now only come from visits that were not held (hero-locked birds). final_timeout_12s keeps its key but the budget is now distance-aware: max(12, 6 + 0.3 × metres out + 0.5 × metres of height) at handover. Approaches give up after 70 s (key approach_timeout_45s kept).",
         settling: "dwellBySiteKind: completed sits by surface kind (nest_rim = twig deliveries, kept apart from rests), with how many reached the visit's minimum dwell (the first number of the species' REST_HABIT range; 45 s for a roost). endedBeforeMinimumDwellByCause: sits ended early, by cause — only disturbances (hero flush/startle/close pass/low over lawn, hero call, grid swap, recycling, density) should appear. surfaceShare: fraction of day/night bird-seconds standing. restsDue: whole flying bouts (fresh after a completed rest, or drawn when the bird was placed) that ran out in flight, by the rest kind rolled — the short re-arms after a cut-short sit or a given-up search, and seated placements, are not counted; seatedPlacements: birds seated straight onto a site (after a reseed while the world comes in, or a re-placement ahead), by species and forage/loaf/roost; seatedAtStart: how many of those came from a reseed, or the real map arriving within 45 s of one (the rest are churn.seededSettledAhead); forageFellBackToLoaf: a forage search found no ground and the bird looked for a sit instead; groundArrivals: birds that came onto a ground site, by how — ownRest (its own forage search), recruitedAtLanding (called along when a forager made the site), drawnInFromFlight / drawnInFromPerch (an occupied lawn drew one more every 4–7 s, up to a party of 5–8: a ground feeder late in its flying bout within 400 m, or a loafer past its minimum within 300 m that lifted off to join — its departure is churn cause drawn_to_feeders), seated (placed straight onto the lawn, with its party at a start); restSearchesGivenUp: a sit search failed 3 times (it flies a short bout then tries again). queuedIntentions: a held visit whose live intention differed (count), and how it ended: applied when the visit ended naturally, lapsed when the live intention came back first; waits in seconds. staggered: per-bird delays adopting a species' new director behaviour, and before answering a group plan or a call; repeatedPlansIgnored: a plan identical to the last one within 150 s changed nothing; planParticipantsSkippedBusyVisiting: sitters and approaching birds a non-roost plan left alone. spiralDescentSeconds: approach seconds spent circling down because the bird was too high for the glide path. Night: every bird turns in 3–43 s after dusk (sleepTurns counts both turning in and waking), roosts until dawn and is only lifted by a pass within 22 m (15 m startle, 8 m for a perched hero) or a hero call; sleepersWoken counts sleepers that lifted off; a woken one resettles after ~6 s. Target surfaceShare.night ≥ 0.9.",
-        geometry: "Sampled every 0.25 s per bird (seconds are sample-weighted). inside*: bird origin inside a collider's AABB and below its top. Classes: flying (free flight), approaching (steering to a claimed slot), final_metres (flown in from FINAL_RANGE; floor-aware: it climbs before crossing any building between it and the slot), taking_off (climbs clear of boxes just ahead before turning away). Decks: inside_road_deck within 2 m under the deck top, under_road_deck lower. insideBuildingFlyingSecondsByIntention / insideBuildingFlyingMeanSpeed: free-flight building hits by what the bird intended, and its speed there. Free flight has no horizontal obstacle avoidance at all, only the rooftop altitude floor, so these measure how often that floor is outrun. rooftopFloor: altitude target raised by the rooftop clearance (collider top + 10 m, +6 for hero-layered flight, within 12 m of the bird or 28 m ahead); floorAboveBandTopSeconds: the floor itself was above the species' preferred band. altitudeBand: seconds in free flight above/below SPECIES_ECOLOGY.preferredAlt.",
+        geometry: "Sampled every 0.25 s per bird (seconds are sample-weighted). inside*: bird origin inside a collider's AABB and below its top. Classes: flying (free flight), approaching (steering to a claimed slot), final_metres (flown in from FINAL_RANGE; floor-aware: it climbs before crossing any building between it and the slot), taking_off (climbs clear of boxes just ahead before turning away). Decks: inside_road_deck within 2 m under the deck top, under_road_deck lower. insideBuildingFlyingSecondsByIntention / insideBuildingFlyingMeanSpeed: free-flight building hits by what the bird intended, and its speed there. Steered flight (free and approaching) looks 2.5 s ahead (30–110 m; hero-layered flight 0.8 s): a box it can climb over in time lifts the floor early, a taller one is flown round, and a step into a box it was not already in stops at the wall; so these should be ~0. Inside-collider events carry phase, colliderTop, depthInside (metres in from the box's nearest wall) and, in landing phases, siteKind. rooftopFloor: altitude target raised by the rooftop clearance (collider top + 10 m, +6 for hero-layered flight, under the bird (12 m pad) or 28 m ahead, leaving out walls above the bird it is not over, or climbable boxes on its heading within the look-ahead); floorAboveBandTopSeconds: the floor itself was above the species' preferred band. altitudeBand: seconds in free flight above/below SPECIES_ECOLOGY.preferredAlt.",
         perchGap: "Standing birds whose feet are more than 0.6 m above the highest surface under them (same test as getSurfaceDebug). perchOrphaned: standing on a site whose surface left the world (roof collider not in the grid, crown not in the tree grid, landmark perch gone, nest unanchored).",
         churn: "departuresByCause: standing birds leaving, by what set them off; shortSitsByCause: of those, sits under 5 s. recycles: placeBirdAhead re-placements of flying birds left >820 m away or >360 m behind; popInWithin200mInView / vanishedWithin200mInView: the new/old spot was within 200 m of the camera and inside the approximate chase-camera frustum (both should now be 0: nothing is placed or removed in frame within 600 m). A bird on a surface, landing or lifting off is never recycled for distance: refusedCommitted counts those episodes; it is retired only beyond 1,250 m of the camera and out of frame (retiredWhileSettledOutOfView; droppedWhilePerched/droppedWhileLanding now only count these). deferredInView: a flying bird due for recycling but in frame within 600 m (waits). seededSettledAhead: a re-placed bird seated straight onto a real site 640–840 m ahead (by day 45% of re-placements, at night all, asleep on a roost); it counts in total like any recycle.",
         intentionChanges: "Each time a bird's intention changed: who changed it → what it was doing at the end of the previous frame (standing on ground/elsewhere, landing, carrying, nothing). Read from the previous frame because a hero call or director line lifts the bird off before the change is seen.",
@@ -2517,7 +2628,7 @@ export function createNpcFlock(
         wellbeing: "energyMean is time-weighted. slow/fast: steered flight below 0.9× / above 1.1× the species speed range. speedClampSeconds: a hero-layered target speed was clamped to its min/max. turnSaturatedSeconds: wanted to turn faster than its max turn rate. stuckOnGoal: same goal (landing slot, twig nest, race target) and no 1 m of progress for 8 s.",
         social: "Sampled every 0.5 s. nearestNeighbourMeanMetres: 3D, flying birds only. overlappingFlightSeconds: nearest flier under 1.5 m. aloneSeconds: flying with no bird of its own species within 150 m (social species only: flockSize ≥ 4). perchedOverlapPairSeconds: pairs of standing birds within 0.6 m (and 0.6 m in height); perchedTightPairSeconds: within 1 m (a folded bird is ~0.7 m wide, 1.4 m long). Approaching birds count as fliers for spacing.",
         approximations: "Geometry, perch gap/orphan, crowding and hero-context seconds are sample-weighted (0.25–0.5 s), not exact. slow/fast use the raw species speed range, ignoring the director's speedScale. Roof tallies count only makeRoofSite's first pass; previously_rejected_cache hides the original reason a roof was rejected on an earlier search. rooftopFloor seconds include birds approaching a slot. overDenseBuildings looks only at the hero's own 180 m collider cell. Water distance is a 12-direction ring probe (can miss narrow water between rays). Inside-collider tests use AABBs (a landmark's box is bigger than its dome or tower) and the bird's origin point.",
-        notMeasurable: "No code path exists for: a ground spot rejected for being too close to the hero; an approach aborted because its slot was taken (slots are exclusive) or by an obstacle (approaches never test obstacles); a free-flying bird below 7 m (its height is clamped). These keys are absent rather than zero.",
+        notMeasurable: "No code path exists for: a ground spot rejected for being too close to the hero; an approach aborted because its slot was taken (slots are exclusive) or by an obstacle (approaches steer round obstacles but never give up for one); a free-flying bird below 7 m (its height is clamped). These keys are absent rather than zero.",
       },
       thresholds: {
         geometrySampleSeconds: J_GEO_SAMPLE,
@@ -3060,6 +3171,8 @@ export function createNpcFlock(
           const wx = c.x + lx * probe.cos + lz * probe.sin;
           const wz = c.z - lx * probe.sin + lz * probe.cos;
           if (slotCrowded(site, n, wx, wz, ROOF_SLOT_SPACING * 0.92)) continue;
+          // A taller neighbour's box over this stretch of parapet (abutting or rotated footprints).
+          if (slotBlocked(wx, probe.top, wz, true)) continue;
           setSlot(site, n++, wx, probe.top, wz, faceYaw + (seededUnit(c.x * 0.37 + n * 5.1) - 0.5) * 0.4);
         }
       }
@@ -3075,7 +3188,10 @@ export function createNpcFlock(
         const r = step * Math.sqrt(k);
         if (r > radius) break;
         const a = k * 2.39996;
-        setSlot(site, n++, c.x + Math.cos(a) * r, c.top, c.z + Math.sin(a) * r, yaw + (seededUnit(k * 3.7 + c.z) - 0.5) * 0.35);
+        const sx = c.x + Math.cos(a) * r;
+        const sz = c.z + Math.sin(a) * r;
+        if (slotBlocked(sx, c.top, sz, true)) continue;
+        setSlot(site, n++, sx, c.top, sz, yaw + (seededUnit(k * 3.7 + c.z) - 0.5) * 0.35);
       }
     }
     site.capacity = n;
@@ -3205,19 +3321,25 @@ export function createNpcFlock(
     lastOpenWater(x + 14, z) || lastOpenWater(x - 14, z) || lastOpenWater(x, z + 14) || lastOpenWater(x, z - 14)
   );
 
-  /** A point inside a building collider's box, below its top (road decks and landmark colliders aside). */
-  const insideBuildingBox = (x: number, y: number, z: number): boolean => {
+  /**
+   * A slot (feet at `y`) inside, or within SLOT_WALL_CLEAR of the wall of, a box whose top is above it:
+   * a taller neighbour's AABB reaching over a roof edge, a tree drawn through a building. The slot's own
+   * roof never counts (its top is at or under the slot), nor road decks; landmark colliders only with
+   * `landmarks` (a landmark's own perch may sit below its box's top).
+   */
+  const slotBlocked = (x: number, y: number, z: number, landmarks: boolean): boolean => {
     if (!lastGrid) return false;
     for (const c of collisionCandidates(lastGrid, x, z)) {
-      if (y >= c.top || c.top <= 0.3 || c.gap !== undefined || deckSet.has(c)) continue;
-      if (Math.abs(x - c.x) <= c.halfWidth && Math.abs(z - c.z) <= c.halfDepth) return true;
+      if (y >= c.top - 0.05 || c.top <= 0.3 || deckSet.has(c) || (!landmarks && c.gap !== undefined)) continue;
+      if (Math.abs(x - c.x) <= c.halfWidth + SLOT_WALL_CLEAR && Math.abs(z - c.z) <= c.halfDepth + SLOT_WALL_CLEAR) return true;
     }
     return false;
   };
 
   /**
    * A stand of tree crowns, one bird per crown (real crown tops from the tile builder). A crown
-   * whose top lies inside a building's box (a tree drawn through a building) is never a slot.
+   * whose top lies inside (or against the wall of) a taller building's box (a tree drawn through a
+   * building) is never a slot. (A landmark's boxes may cover its own grounds' trees: those stay.)
    */
   const buildTreeSite = (site: LandingSite, cx: number, cz: number, range: number, wantWater: boolean): boolean => {
     const trees = treePerchGrid();
@@ -3240,7 +3362,7 @@ export function createNpcFlock(
           if (d > range) continue;
           jInRange++; // journal:B
           const score = d + (wantWater && !nearWater(p.position.x, p.position.z) ? 400 : 0);
-          if (score >= bestScore || treePerchTaken(p) || insideBuildingBox(p.position.x, p.position.y, p.position.z)) continue;
+          if (score >= bestScore || treePerchTaken(p) || slotBlocked(p.position.x, p.position.y, p.position.z, false)) continue;
           bestScore = score;
           first = p;
         }
@@ -3272,7 +3394,7 @@ export function createNpcFlock(
           if (p === first || p.position.y < 4) continue;
           if (Math.hypot(p.position.x - first.position.x, p.position.z - first.position.z) > 26) continue;
           if (slotCrowded(site, n, p.position.x, p.position.z, 1.4) || treePerchTaken(p)) continue;
-          if (insideBuildingBox(p.position.x, p.position.y, p.position.z)) continue;
+          if (slotBlocked(p.position.x, p.position.y, p.position.z, false)) continue;
           setSlot(site, n++, p.position.x, p.position.y, p.position.z, seededUnit(p.position.z) * Math.PI * 2);
         }
       }
@@ -3305,7 +3427,12 @@ export function createNpcFlock(
       const rx = Math.cos(perch.heading);
       const rz = -Math.sin(perch.heading);
       for (let j = 1; j <= 2; j++) {
-        for (const s of [1, -1]) setSlot(site, n++, p.x + rx * s * j * ROOF_SLOT_SPACING, p.y, p.z + rz * s * j * ROOF_SLOT_SPACING, perch.heading);
+        for (const s of [1, -1]) {
+          const sx = p.x + rx * s * j * ROOF_SLOT_SPACING;
+          const sz = p.z + rz * s * j * ROOF_SLOT_SPACING;
+          if (slotBlocked(sx, p.y, sz, false)) continue;
+          setSlot(site, n++, sx, p.y, sz, perch.heading);
+        }
       }
     }
     site.capacity = n;
@@ -3372,6 +3499,7 @@ export function createNpcFlock(
     bird.site = site;
     bird.siteSlot = k;
     bird.sitePurpose = purpose;
+    jLastSite[bird.slot] = site.kind; // journal:C
     if (seatingBird) {
       // A re-placement is seated straight onto the slot (touchDown follows): no approach.
       bird.visitBehavior = bird.intent;
@@ -3516,6 +3644,8 @@ export function createNpcFlock(
         else if (landmarkSiteFor(perch)) jLandTally[js.sp * J_LANDMARK_TALLY.length + 2]++;
       }
       if (d >= bestD || perch.position.y < 6 || landmarkSiteFor(perch)) continue;
+      // A perch inside (or against) a building's box: its own landmark boxes aside.
+      if (slotBlocked(perch.position.x, perch.position.y, perch.position.z, false)) continue;
       // A landmark whose only spot is under the (perched) hero has no room.
       if (avoidR > 0 && Math.hypot(perch.position.x - avoidX, perch.position.z - avoidZ) < avoidR) {
         const flat = lastGrid !== null && collisionCandidates(lastGrid, perch.position.x, perch.position.z)
@@ -3820,6 +3950,22 @@ export function createNpcFlock(
   const nestScale = (nest: NestSite) => NEST_SCALE * (1 + (nest.level - 1) * NEST_LEVEL_GROWTH);
   /** Cup radius at the top level, plus a margin: the part that must stand on the roof. */
   const NEST_FOOTPRINT = 2.9 * NEST_SCALE * (1 + 4 * NEST_LEVEL_GROWTH) + 0.3;
+  /** Outer ring radius at the top level, plus SLOT_WALL_CLEAR: what must stay clear of taller boxes round a nest. */
+  const NEST_REACH = NEST_OUTER_RADIUS * NEST_SCALE * (1 + 4 * NEST_LEVEL_GROWTH) + SLOT_WALL_CLEAR;
+
+  /**
+   * No box but `own` (the roof it sits on) rises above a nest's surface `y` within NEST_REACH of (x, z), so
+   * the nest and all six rim slots stay clear at every level (they are fixed per anchor; owners hold slot
+   * indices). A crown nest, like a crown slot, ignores landmark boxes (a landmark's grounds keep their trees).
+   */
+  const nestSpotClear = (x: number, y: number, z: number, own: BuildingCollider | null, landmarks: boolean): boolean => {
+    if (!lastGrid) return true;
+    for (const c of collisionCandidates(lastGrid, x, z)) {
+      if (c === own || y >= c.top - 0.05 || c.top <= 0.3 || deckSet.has(c) || (!landmarks && c.gap !== undefined)) continue;
+      if (Math.abs(x - c.x) <= c.halfWidth + NEST_REACH && Math.abs(z - c.z) <= c.halfDepth + NEST_REACH) return false;
+    }
+    return true;
+  };
 
   /** Seat the nest on its surface at its current level, and lay its rim slots out round it. */
   const layoutNest = (nest: NestSite) => {
@@ -3866,12 +4012,17 @@ export function createNpcFlock(
           const lx = t === 0 ? 0 : (t % 2 === 0 ? 1 : -1) * probe.hw * 0.25;
           const lz = t === 0 ? 0 : (t < 3 ? 1 : -1) * probe.hd * 0.25;
           if (!probeClear(lx, lz, NEST_FOOTPRINT)) continue;
-          spot.x = best.x + lx * probe.cos + lz * probe.sin;
-          spot.z = best.z - lx * probe.sin + lz * probe.cos;
+          const sx = best.x + lx * probe.cos + lz * probe.sin;
+          const sz = best.z - lx * probe.sin + lz * probe.cos;
+          if (!nestSpotClear(sx, probe.top, sz, best, true)) continue;
+          spot.x = sx;
+          spot.z = sz;
           spot.y = probe.top;
           return best;
         }
         jNestRoofMask |= 1; // journal:B
+      } else if (!nestSpotClear(best.x, best.top, best.z, best, true)) {
+        jNestRoofMask |= 1; // journal:B — a taller neighbour's box over the centre
       } else if (Math.min(best.halfWidth, best.halfDepth) * 0.3 >= NEST_FOOTPRINT) {
         spot.x = best.x;
         spot.z = best.z;
@@ -3897,6 +4048,8 @@ export function createNpcFlock(
           if (p.position.y < 6) continue;
           const d = Math.hypot(p.position.x - nest.homeX, p.position.z - nest.homeZ);
           if (d >= bestD || lastOpenWater(p.position.x, p.position.z)) continue;
+          // A crown inside or against a taller box would put the nest (and its rim) in the wall.
+          if (!nestSpotClear(p.position.x, p.position.y - 0.05, p.position.z, null, false)) continue;
           bestD = d;
           best = p;
         }
@@ -3917,7 +4070,9 @@ export function createNpcFlock(
    * camera is close or a builder is on it, so a better surface streaming in never makes it jump.
    */
   const anchorNest = (nest: NestSite, cameraPos: THREE.Vector3) => {
-    const valid = nest.anchored && (nest.anchorKind === SITE_TREE || anchorColliderPresent(nest));
+    // A box streamed in over the nest since it was seated (a taller neighbour) makes it re-anchor too.
+    const valid = nest.anchored && (nest.anchorKind === SITE_TREE || anchorColliderPresent(nest))
+      && nestSpotClear(nest.position.x, nest.surfaceY, nest.position.z, nest.anchorCollider, nest.anchorKind === SITE_ROOF);
     const camD = Math.hypot(cameraPos.x - nest.position.x, cameraPos.z - nest.position.z);
     if (nest.anchored && (camD < 450 || siteOccupancy(nest.site) > 0)) {
       if (!valid) journalNest(nest, JN_HELD_INVALID); // journal:B
@@ -4102,10 +4257,12 @@ export function createNpcFlock(
    * path from (x, z) along the unit (ux, uz), the bird's own spot included. `need`: the height it must
    * be above to cross them (top + `clear`); `hold`: the height to fly at over them; `entry`: how far
    * along the path the first box it is below begins (0 when already in its padding; Infinity: none).
-   * With a slot (`slotY` not NaN, the feet-on height): a box holding the slot itself (a roof-edge slot,
-   * a landmark perch below its collider's top) only needs the bird no lower than the slot, and a box
-   * whose padding alone reaches the slot is not padded. Without one (a take-off), a box the bird is
-   * already inside below its top is ignored (a landmark perch): climbing out of it is not the point.
+   * With a slot (`slotY` not NaN, the bird's height on it): the slot's own surface (a box holding the
+   * slot whose top is at or under it) or a landmark collider holding it (a perch below its top) only
+   * needs the bird no lower than the slot; any other box holding it is crossed above its top like the
+   * rest (slots are never laid inside taller boxes, see slotBlocked); a box whose padding alone reaches
+   * the slot is not padded. Without one (a take-off), a landmark collider the bird is already inside
+   * below its top is ignored (its perch): climbing out of it is not the point. Any other box counts.
    */
   const scanPath = (
     x: number, y: number, z: number, ux: number, uz: number, look: number, pad: number, clear: number,
@@ -4130,13 +4287,14 @@ export function createNpcFlock(
         if (withSlot) {
           const sdx = Math.abs(slotX - c.x);
           const sdz = Math.abs(slotZ - c.z);
-          if (sdx <= c.halfWidth && sdz <= c.halfDepth) {
+          const holds = sdx <= c.halfWidth && sdz <= c.halfDepth;
+          if (holds && (c.gap !== undefined || slotY >= c.top - 0.3)) {
             need = Math.min(need, slotY - 0.25);
             hold = need;
-          } else if (sdx <= c.halfWidth + pad && sdz <= c.halfDepth + pad) {
+          } else if (!holds && sdx <= c.halfWidth + pad && sdz <= c.halfDepth + pad) {
             p = 0;
           }
-        } else if (y < c.top && Math.abs(x - c.x) <= c.halfWidth && Math.abs(z - c.z) <= c.halfDepth) {
+        } else if (c.gap !== undefined && y < c.top && Math.abs(x - c.x) <= c.halfWidth && Math.abs(z - c.z) <= c.halfDepth) {
           continue;
         }
         // Slab test of the segment [0, look] against the padded footprint.
@@ -4269,7 +4427,7 @@ export function createNpcFlock(
     const fz = -Math.cos(bird.yaw);
     scanPath(
       bird.position.x, bird.position.y, bird.position.z, fx, fz,
-      TAKEOFF_LOOK, TAKEOFF_PAD, TAKEOFF_CLEAR, 0, 0, Number.NaN,
+      TAKEOFF_LOOK + bird.speed * TAKEOFF_LOOK_SECONDS, TAKEOFF_PAD, TAKEOFF_CLEAR, 0, 0, Number.NaN,
     );
     const climbing = pathScan.entry < Infinity && bird.phaseTime < TAKEOFF_CLIMB_MAX;
     bird.speed = THREE.MathUtils.lerp(bird.speed, climbing ? 1 : ecology.speedRange[0] * 0.85, 1 - Math.exp(-2.2 * dt));
@@ -4281,15 +4439,254 @@ export function createNpcFlock(
     const vx = fx * bird.speed;
     const vz = fz * bird.speed;
     bird.velocity.set(vx, bird.verticalSpeed, vz);
-    bird.position.x += vx * dt;
-    bird.position.z += vz * dt;
-    bird.position.y += bird.verticalSpeed * dt;
+    clipTo.x = bird.position.x + vx * dt;
+    clipTo.y = bird.position.y + bird.verticalSpeed * dt;
+    clipTo.z = bird.position.z + vz * dt;
+    // A wall the short scan did not hold it back from is slid along, not entered (see clipStep).
+    if (lastGrid) clipStep(lastGrid, bird, bird.position.x, bird.position.y, bird.position.z);
+    bird.position.set(clipTo.x, clipTo.y, clipTo.z);
     bird.pitch = THREE.MathUtils.lerp(bird.pitch, 0.38, 1 - Math.exp(-8 * dt));
     bird.roll = THREE.MathUtils.lerp(bird.roll, 0, 1 - Math.exp(-6 * dt));
     euler.set(bird.pitch, bird.yaw, bird.roll);
     bird.group.quaternion.setFromEuler(euler);
     animateBird(bird, 1, 0, spec.flapRate * 1.35, dt, cameraPos);
     if (!climbing && bird.phaseTime >= TAKEOFF_SECONDS) bird.landPhase = LAND_NONE;
+  };
+
+  // ---- Obstacle avoidance in steered flight (free flight and approaches) -----------------------
+  /** Boxes round the bird it is below the top of, this frame: flown round, with each one's wall normal and gap. */
+  const avoidRound: BuildingCollider[] = [];
+  const avoidBeside: number[] = [];
+  const avoidNx: number[] = [];
+  const avoidNz: number[] = [];
+  const avoidGap: number[] = [];
+  /** ... and the ones it can climb over in time. */
+  const avoidOver: BuildingCollider[] = [];
+  /** Side (+1 / -1 radians of offset) each bird last went round on, and seconds it keeps to it. */
+  const avoidSide = new Int8Array(maxBirds);
+  const avoidHold = new Float32Array(maxBirds);
+  /** avoidObstacles() result: the yaw to steer for, 0–1 urgency, a speed cap and a floor (top + clearance). */
+  const avoid = { yaw: 0, urgency: 0, speedCap: Infinity, floor: -Infinity };
+  /** Tallest top in a grid cell's list, re-read when the list grows or shrinks (tiles stream boxes in). */
+  const cellTops = new WeakMap<BuildingCollider[], { n: number; top: number }>();
+  const cellTop = (list: BuildingCollider[]): number => {
+    if (list.length === 0) return -Infinity;
+    let e = cellTops.get(list);
+    if (!e) {
+      e = { n: -1, top: 0 };
+      cellTops.set(list, e);
+    }
+    if (e.n !== list.length) {
+      e.n = list.length;
+      e.top = -Infinity;
+      for (const c of list) if (c.top > e.top) e.top = c.top;
+    }
+    return e.top;
+  };
+
+  /**
+   * Gather the boxes round (x, z) within `look` (padded `pad`) whose top is above `y`, sorted into
+   * flown round / climbed over: one it can climb to top + `over` (at `climbRate`) by the time it reaches
+   * its padding is climbed. With a slot (`slotX` not NaN), boxes whose padding holds the slot (its roof,
+   * a wall beside it: the final metres' business) and boxes further than the slot are left out.
+   * Each box is taken once, from the first gathered cell its footprint reaches.
+   */
+  const avoidGather = (
+    x: number, y: number, z: number, speed: number, look: number, pad: number, climbRate: number, over: number,
+    slotX: number, slotZ: number,
+  ) => {
+    avoidRound.length = 0;
+    avoidBeside.length = 0;
+    avoidNx.length = 0;
+    avoidNz.length = 0;
+    avoidGap.length = 0;
+    avoidOver.length = 0;
+    const grid = lastGrid;
+    if (!grid) return;
+    const withSlot = !Number.isNaN(slotX);
+    const slotDist = withSlot ? Math.hypot(slotX - x, slotZ - z) : Infinity;
+    const cell = COLLISION_CELL_SIZE;
+    const cx0 = Math.floor((x - look) / cell);
+    const cx1 = Math.floor((x + look) / cell);
+    const cz0 = Math.floor((z - look) / cell);
+    const cz1 = Math.floor((z + look) / cell);
+    for (let gx = cx0; gx <= cx1; gx++) {
+      for (let gz = cz0; gz <= cz1; gz++) {
+        const list = collisionCandidates(grid, (gx + 0.5) * cell, (gz + 0.5) * cell);
+        if (y >= cellTop(list)) continue;
+        for (const c of list) {
+          if (y >= c.top || c.top <= 0.3 || deckSet.has(c)) continue;
+          if (gx !== Math.max(cx0, Math.floor((c.x - c.halfWidth) / cell))) continue;
+          if (gz !== Math.max(cz0, Math.floor((c.z - c.halfDepth) / cell))) continue;
+          const ex = Math.abs(x - c.x) - c.halfWidth;
+          const ez = Math.abs(z - c.z) - c.halfDepth;
+          // Already inside it: the floor under the bird climbs it out.
+          if (ex <= 0 && ez <= 0) continue;
+          const gap = Math.hypot(Math.max(ex, 0), Math.max(ez, 0));
+          if (gap - pad > look) continue;
+          if (withSlot) {
+            if (gap > slotDist) continue;
+            if (Math.abs(slotX - c.x) <= c.halfWidth + pad && Math.abs(slotZ - c.z) <= c.halfDepth + pad) continue;
+          }
+          const arrive = Math.max(0, gap - pad) / speed;
+          if (y + climbRate * Math.max(0, arrive - AVOID_CLIMB_LAG) >= c.top + over) {
+            avoidOver.push(c);
+            continue;
+          }
+          avoidRound.push(c);
+          avoidBeside.push(gap <= pad ? 1 : 0);
+          // Unit vector to the nearest point of its wall.
+          avoidNx.push((clamp(x, c.x - c.halfWidth, c.x + c.halfWidth) - x) / gap);
+          avoidNz.push((clamp(z, c.z - c.halfDepth, c.z + c.halfDepth) - z) / gap);
+          avoidGap.push(gap);
+        }
+      }
+    }
+  };
+
+  /**
+   * Metres along heading `yaw` to the first flown-round box: the edge of its padding, or for one the bird
+   * is already beside (inside its padding), its wall when the heading goes into it. Infinity: clear.
+   */
+  const avoidHit = (n: number, x: number, z: number, ux: number, uz: number, look: number, pad: number): number => {
+    if (avoidBeside[n] === 1) {
+      const dot = ux * avoidNx[n] + uz * avoidNz[n];
+      return dot > AVOID_SLIDE_DOT ? avoidGap[n] / dot : Infinity;
+    }
+    return rayBoxEntry(x, z, ux, uz, look, avoidRound[n], pad);
+  };
+  const avoidScan = (x: number, z: number, yaw: number, look: number, pad: number): number => {
+    const ux = -Math.sin(yaw);
+    const uz = -Math.cos(yaw);
+    let first = Infinity;
+    for (let n = 0; n < avoidRound.length; n++) first = Math.min(first, avoidHit(n, x, z, ux, uz, look, pad));
+    return first;
+  };
+
+  /**
+   * Buildings ahead, for steered flight. A box the bird can climb over in time and that lies on its
+   * heading lifts the floor (top + `floorClear`) now; a taller one is flown round: `avoid.yaw` is the
+   * clear heading nearest `desiredYaw`. Hero-layered flight looks only AVOID_LAYERED_SECONDS ahead, so
+   * formations and reactions are left alone until a hit is imminent. With no clear heading at all, the
+   * bird slows right down and climbs over the lot.
+   */
+  const avoidObstacles = (
+    bird: WildBird, desiredYaw: number, layered: boolean, vertMax: number, floorClear: number, minSpeed: number,
+    dt: number, slotX: number, slotZ: number,
+  ) => {
+    avoid.yaw = desiredYaw;
+    avoid.urgency = 0;
+    avoid.speedCap = Infinity;
+    avoid.floor = -Infinity;
+    const i = bird.slot;
+    avoidHold[i] = Math.max(0, avoidHold[i] - dt);
+    const x = bird.position.x;
+    const z = bird.position.z;
+    const speed = Math.max(bird.speed, 8);
+    const look = layered
+      ? Math.max(AVOID_LAYERED_MIN, speed * AVOID_LAYERED_SECONDS)
+      : clamp(speed * AVOID_LOOK_SECONDS, AVOID_LOOK_MIN, AVOID_LOOK_MAX);
+    const pad = layered ? AVOID_LAYERED_PAD : AVOID_PAD;
+    const over = Number.isNaN(slotX) ? AVOID_OVER : Math.min(AVOID_OVER, floorClear);
+    avoidGather(x, bird.position.y, z, speed, look, pad, Math.max(1, vertMax) * AVOID_CLIMB_SHARE, over, slotX, slotZ);
+    if (avoidOver.length > 0) {
+      const ux = -Math.sin(bird.yaw);
+      const uz = -Math.cos(bird.yaw);
+      for (const c of avoidOver) {
+        if (c.top + floorClear > avoid.floor && rayBoxEntry(x, z, ux, uz, look, c, pad) < Infinity) avoid.floor = c.top + floorClear;
+      }
+    }
+    if (avoidRound.length === 0) return;
+    const hitNow = avoidScan(x, z, bird.yaw, look, pad);
+    let best = desiredYaw;
+    let boxed = false;
+    const wantHit = avoidScan(x, z, desiredYaw, look, pad);
+    if (wantHit < Infinity) {
+      // The clear heading nearest the wanted one, AVOID_STEP at a time: the held side first (all the
+      // way round), else whichever side comes clear at the smaller offset (a tie: nearer the current heading).
+      let farYaw = desiredYaw;
+      let farHit = wantHit;
+      let side = 0;
+      const held = avoidHold[i] > 0 ? avoidSide[i] : 0;
+      for (let pass = 0; pass < 2 && side === 0; pass++) {
+        if (held === 0 && pass === 1) break;
+        const only = held === 0 ? 0 : pass === 0 ? held : -held;
+        for (let k = 1; k <= AVOID_STEP_COUNT && side === 0; k++) {
+          for (let s = -1; s <= 1; s += 2) {
+            if (only !== 0 && s !== only) continue;
+            const yaw = desiredYaw + s * k * AVOID_STEP;
+            const hit = avoidScan(x, z, yaw, look, pad);
+            if (hit > farHit) {
+              farHit = hit;
+              farYaw = yaw;
+            }
+            if (hit < Infinity) continue;
+            if (side === 0 || Math.abs(wrapAngle(yaw - bird.yaw)) < Math.abs(wrapAngle(best - bird.yaw))) {
+              side = s;
+              best = yaw;
+            }
+          }
+        }
+      }
+      if (side !== 0) {
+        avoidSide[i] = side;
+        avoidHold[i] = AVOID_SIDE_HOLD;
+      } else {
+        boxed = true;
+        best = farYaw;
+      }
+    }
+    avoid.yaw = wrapAngle(best);
+    if (boxed) {
+      // Walled in (a courtyard, a canyon of towers): crawl the least blocked way and climb over what is on it.
+      const ux = -Math.sin(best);
+      const uz = -Math.cos(best);
+      for (let n = 0; n < avoidRound.length; n++) {
+        if (avoidHit(n, x, z, ux, uz, look, pad) < Infinity) avoid.floor = Math.max(avoid.floor, avoidRound[n].top + over);
+      }
+      avoid.urgency = 1;
+      avoid.speedCap = minSpeed;
+      return;
+    }
+    const tHit = hitNow / speed;
+    if (tHit >= AVOID_URGENT_SECONDS) return;
+    // Imminent on the current heading: turn harder, and slow enough that the turn fits in the room left.
+    avoid.urgency = clamp(1 - tHit / AVOID_URGENT_SECONDS, 0, 1);
+    const turn = Math.abs(wrapAngle(avoid.yaw - bird.yaw));
+    avoid.speedCap = Math.max(minSpeed, (hitNow * AVOID_TURN_RATE * 0.6) / Math.max(turn, 0.25));
+  };
+
+  /**
+   * Last resort, after the move: a step that would take the bird into a box it was not already in
+   * stops at the face it came through (it slides along the wall, or skims the roof), so nothing is
+   * ever flown through. A bird already inside one is left to the floor, which climbs it out (no snap).
+   */
+  const clipTo = { x: 0, y: 0, z: 0 };
+  const clipStep = (grid: ColliderGrid, bird: WildBird, px: number, py: number, pz: number) => {
+    for (let pass = 0; pass < 2; pass++) {
+      for (const c of collisionCandidates(grid, clipTo.x, clipTo.z)) {
+        if (clipTo.y >= c.top || c.top <= 0.3 || deckSet.has(c)) continue;
+        const minX = c.x - c.halfWidth;
+        const maxX = c.x + c.halfWidth;
+        const minZ = c.z - c.halfDepth;
+        const maxZ = c.z + c.halfDepth;
+        if (clipTo.x < minX || clipTo.x > maxX || clipTo.z < minZ || clipTo.z > maxZ) continue;
+        const wasOver = px >= minX && px <= maxX && pz >= minZ && pz <= maxZ;
+        if (wasOver && py < c.top) continue;
+        if (wasOver) {
+          clipTo.y = c.top + 0.05;
+          bird.verticalSpeed = Math.max(0, bird.verticalSpeed);
+        } else if (px < minX) {
+          clipTo.x = minX - 0.02;
+        } else if (px > maxX) {
+          clipTo.x = maxX + 0.02;
+        } else if (pz < minZ) {
+          clipTo.z = minZ - 0.02;
+        } else {
+          clipTo.z = maxZ + 0.02;
+        }
+      }
+    }
   };
 
   /** Standing: rest pose on the slot; on the ground, little hops, turns and pecks. */
@@ -4411,7 +4808,8 @@ export function createNpcFlock(
       }
     }
 
-    bird.position.set(px, targetAlt, pz);
+    // Never inside (or just under the roof of) a building: at least the rooftop clearance there.
+    bird.position.set(px, lastGrid ? Math.max(targetAlt, rooftopClearance(lastGrid, px, pz)) : targetAlt, pz);
     bird.thermalCenterX = px + (r2 - 0.5) * 140;
     bird.thermalCenterZ = pz + (r1 - 0.5) * 140;
     bird.orbitAngle = r3 * Math.PI * 2;
@@ -7321,9 +7719,24 @@ export function createNpcFlock(
       steer.z += wind.y * wind.z * 2.2 * windScale;
 
       desiredVel.set(steer.x, 0, steer.z);
-      const desiredYaw = desiredVel.lengthSq() > 0.25
+      let desiredYaw = desiredVel.lengthSq() > 0.25
         ? Math.atan2(-desiredVel.x, -desiredVel.z)
         : bird.yaw;
+      // Buildings ahead: climb what it can clear in time, fly round the rest (see avoidObstacles).
+      // An approach leaves its slot's own roof and walls to the final metres.
+      const avoidSlot = approachFloor && bird.site ? bird.siteSlot : -1;
+      avoidObstacles(
+        bird, desiredYaw, layered, vertMax, approachFloor ? APPROACH_ROOF_CLEARANCE : 10,
+        ecology.speedRange[0] * AVOID_MIN_SPEED_SHARE, dt,
+        avoidSlot >= 0 && bird.site ? bird.site.slotX[avoidSlot] : Number.NaN,
+        avoidSlot >= 0 && bird.site ? bird.site.slotZ[avoidSlot] : Number.NaN,
+      );
+      desiredYaw = avoid.yaw;
+      if (avoid.urgency > 0) {
+        maxTurnRate = Math.max(maxTurnRate, THREE.MathUtils.lerp(maxTurnRate, AVOID_TURN_RATE, avoid.urgency));
+        yawGain = Math.max(yawGain, 4);
+        speedResponse = Math.max(speedResponse, 2.6 + 3 * avoid.urgency);
+      }
       const yawErr = wrapAngle(desiredYaw - bird.yaw);
       const yawDelta = clamp(yawErr * yawGain, -maxTurnRate, maxTurnRate) * dt;
       bird.yaw = wrapAngle(bird.yaw + yawDelta);
@@ -7333,19 +7746,28 @@ export function createNpcFlock(
       jSpeedClamp[i] = custom && (targetSpeed < minSpeed || targetSpeed > maxSpeed) ? 1 : 0;
       jTurnSat[i] = Math.abs(yawErr * yawGain) > maxTurnRate ? 1 : 0;
       if (custom) targetSpeed = clamp(targetSpeed, minSpeed, maxSpeed);
+      // A hit close ahead: slow enough for the turn away to fit (never below AVOID_MIN_SPEED_SHARE of cruise).
+      targetSpeed = Math.min(targetSpeed, avoid.speedCap);
       bird.speed = THREE.MathUtils.lerp(bird.speed, targetSpeed, 1 - Math.exp(-speedResponse * dt));
 
       const lookX = bird.position.x - Math.sin(bird.yaw) * 28;
       const lookZ = bird.position.z - Math.cos(bird.yaw) * 28;
       // An approach glides in low: only what is actually under it, just ahead or on the way to the
       // slot keeps it up, by APPROACH_ROOF_CLEARANCE, so it arrives a few metres over the roof plane, not 10–14 m.
+      // (avoid.floor stays out of approachFloorY, which also decides the hand-over to the final metres.)
+      // Free flight keeps top + 10 over roofs under it and 28 m ahead, but walls above it beside or
+      // ahead are the avoidance's: climbed early when it can clear them in time (avoid.floor), else flown round.
       const minRoofY = approachFloor
-        ? approachFloorY
-        : Math.max(rooftopClearance(grid, bird.position.x, bird.position.z), rooftopClearance(grid, lookX, lookZ));
+        ? Math.max(approachFloorY, avoid.floor)
+        : Math.max(
+          flightClearance(grid, bird.position.x, bird.position.y, bird.position.z, true),
+          flightClearance(grid, lookX, bird.position.y, lookZ, false),
+          avoid.floor,
+        );
       // Layered flight follows the hero low over roofs: clearance top+6 instead of top+10.
       const roofFloor = relaxRoof ? minRoofY - 4 : minRoofY;
       const safeAlt = effectiveBehavior === "skim_water" && openWater(bird.position.x, bird.position.z)
-        ? Math.max(targetAlt, 8)
+        ? Math.max(targetAlt, 8, avoid.floor)
         : Math.max(targetAlt, roofFloor);
       // journal:C — how far the rooftop floor lifted the altitude target (the skim-over-water 8 m floor is not counted).
       jRoofFloor[i] = roofFloor;
@@ -7357,11 +7779,13 @@ export function createNpcFlock(
       const vx = -Math.sin(bird.yaw) * bird.speed;
       const vz = -Math.cos(bird.yaw) * bird.speed;
       bird.velocity.set(vx, bird.verticalSpeed, vz);
-      bird.position.x += vx * dt;
-      bird.position.z += vz * dt;
       const nextY = bird.position.y + bird.verticalSpeed * dt;
       jYClamp[i] = nextY < 7 ? 1 : nextY > 1_140 ? 2 : 0; // journal:C
-      bird.position.y = clamp(nextY, 7, 1_140);
+      clipTo.x = bird.position.x + vx * dt;
+      clipTo.y = clamp(nextY, 7, 1_140);
+      clipTo.z = bird.position.z + vz * dt;
+      clipStep(grid, bird, bird.position.x, bird.position.y, bird.position.z);
+      bird.position.set(clipTo.x, clipTo.y, clipTo.z);
 
       const targetPitch = clamp((bird.verticalSpeed / Math.max(bird.speed, 10)) * 0.72, -0.4, 0.38);
       const targetRoll = clamp((yawDelta / Math.max(dt, 0.001)) * 0.44, -0.68, 0.68);

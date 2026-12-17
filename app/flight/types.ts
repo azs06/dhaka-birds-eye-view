@@ -126,6 +126,14 @@ export type NpcJournalEvent = {
   detail: string;
   /** A number whose meaning depends on `kind` (see the journal's glossary). */
   value: number;
+  /** Inside-collider kinds only: flying / approaching / final_metres / taking_off. */
+  phase?: string;
+  /** Inside-collider kinds only: top of the (deepest) box the bird is in, metres. */
+  colliderTop?: number;
+  /** Inside-collider kinds only: metres in from that box's nearest side wall. */
+  depthInside?: number;
+  /** Inside-collider kinds in a landing phase: the kind of site the slot is on (the last one claimed, for a take-off). */
+  siteKind?: string;
 };
 
 type JournalBySpecies<T> = Record<BirdId, T>;
