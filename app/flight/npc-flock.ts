@@ -1,10 +1,15 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { BIRDS, type BirdId, birdById } from "./birds";
-import { BOOST_SPEED, CRUISE_SPEED } from "./constants";
+import { BOOST_SPEED, CRUISE_SPEED, TREE_PERCH_CELL_SIZE } from "./constants";
 import { generateLocalWildlifeDirective, landmarkByKind } from "./npc-brain";
 import {
+  BIRD_BEHAVIORS,
   FLOCK_DENSITY_COUNTS,
+  MAX_BIRD_LINES,
+  MAX_BIRD_LINE_LENGTH,
+  MAX_SCENE_BIRDS,
+  MAX_SCENE_EVENTS,
   SPECIES_ECOLOGY,
   type BirdBehavior,
   type BirdCallType,
@@ -13,12 +18,20 @@ import {
   type FlockFeedEvent,
   type NpcBirdSnapshot,
   type NpcDebugState,
+  type NpcScene,
+  type NpcSceneActivity,
+  type NpcSceneBird,
+  type NpcSceneEvent,
+  type NpcSceneEventKind,
   type NpcSpeaker,
   type ResourceBag,
   type ResourceKind,
   type TradeTransfer,
   type WildlifeDirective,
+  NPC_CHAT_ENABLED,
 } from "./npc-types";
+import type { NpcDirectorDebugState, NpcJournal, NpcSurfaceDebug } from "./types";
+import { WATER_LEVEL } from "./water-dive";
 import {
   BIRD_NICKNAMES,
   BIRD_PERSONALITIES,
@@ -29,9 +42,11 @@ import {
 } from "./npc-voices";
 import { STRINGS, type Locale, placeName } from "../i18n";
 import { clamp } from "../lib/math";
-import { type BuildingCollider, type Perch, collisionCandidates } from "../world/colliders";
+import { type BuildingCollider, COLLISION_CELL_SIZE, type Perch, collisionCandidates } from "../world/colliders";
 import { FOLIAGE_WIND_TARGET } from "../world/foliage";
-import { coordinatesToWorld } from "../world/geo";
+import { coordinatesToWorld, worldToCoordinates } from "../world/geo";
+import { DHAKA_OPEN_GROUNDS, DHAKA_PARKS, inDhakaOpenGround, inDhakaPark } from "../world/green-space";
+import type { ProceduralDistrictTile } from "../world/procedural-districts/tile-detail";
 import { DHAKA_LANDMARKS } from "../world/landmark-data";
 
 type ColliderGrid = Map<string, BuildingCollider[]>;
@@ -48,16 +63,64 @@ type SpeciesTemplate = {
 type NestSite = {
   nestId: string;
   areaName: string;
+  /** Nest origin (centre of the rim ring); its cup bottom sits NEST_BASE_DROP × scale below. */
   position: THREE.Vector3;
+  /** Configured lat/lon in world metres: where the nest looks for a surface. */
+  homeX: number;
+  homeZ: number;
+  /** Parks and lakes nest in trees first; the city on roofs first. */
+  prefersTree: boolean;
+  /** Hidden and inert until it sits on a real roof or tree crown. */
+  anchored: boolean;
+  anchorKind: number;
+  anchorCollider: BuildingCollider | null;
+  anchorTree: Perch | null;
+  /** Height of the roof or crown it rests on. */
+  surfaceY: number;
+  /** Rim slots builders land on to deliver. */
+  site: LandingSite;
   twigs: number;
   level: number;
   mesh: THREE.Group;
+  /** The scaled nest itself (ring, cup, glow); beacon and label stay unscaled on `mesh`. */
+  body: THREE.Group;
   glowRing: THREE.Mesh;
   beacon: THREE.Mesh;
   sprite: THREE.Sprite;
   spriteCanvas: HTMLCanvasElement;
   spriteTexture: THREE.CanvasTexture;
   lastPaintKey: string;
+};
+
+/**
+ * A place birds stand together: a patch of park lawn, one roof, a landmark perch, a stand of
+ * trees or a nest rim. Slots are absolute world spots with a facing; `owners` is the only record
+ * of who holds which (occupancy is always counted from it, never kept in a counter).
+ */
+type LandingSite = {
+  id: number;
+  active: boolean;
+  kind: number;
+  x: number;
+  y: number;
+  z: number;
+  collider: BuildingCollider | null;
+  /** Grid the roof was found in: a different grid means the map was swapped under it. */
+  grid: ColliderGrid | null;
+  perch: Perch | null;
+  nest: NestSite | null;
+  capacity: number;
+  slotX: Float32Array;
+  slotY: Float32Array;
+  slotZ: Float32Array;
+  slotYaw: Float32Array;
+  owners: Array<WildBird | null>;
+  /** Seconds with nobody holding a slot; the site is recycled after a few. */
+  idle: number;
+  inPark: boolean;
+  inOpenGround: boolean;
+  /** Roof slots came from the real (procedural) footprint and its parapet, not the AABB. */
+  parapet: boolean;
 };
 
 type AcousticRing = {
@@ -94,9 +157,80 @@ type WildBird = {
   thermalCenterZ: number;
   thermalRadius: number;
   orbitAngle: number;
+  /** True only while standing on a surface (LAND_LANDED). */
   perched: boolean;
-  perchPoint: THREE.Vector3 | null;
   perchCooldown: number;
+  /** Model origin above the feet at this bird's scale (perchHeight × 1.28 × size variance). */
+  footOffset: number;
+  /** LAND_* phase: flying, approaching a slot, flying the final metres in, standing, lifting off. */
+  landPhase: number;
+  site: LandingSite | null;
+  siteSlot: number;
+  /** PURPOSE_* the slot was taken for. */
+  sitePurpose: number;
+  /** Seconds in the current landing phase. */
+  phaseTime: number;
+  /** Seconds left on the surface (forage, loaf, nest delivery); roosts have none. */
+  landTimer: number;
+  landedFor: number;
+  /** Seconds before this bird looks for ground to forage on again. */
+  landCooldown: number;
+  /**
+   * The flying bout: seconds of flight (stretched by FLIGHT_FACTOR) before it wants a rest; at or
+   * below 0 the bird is looking for somewhere to sit, for `restKind`.
+   */
+  loafTimer: number;
+  /**
+   * The bout in `loafTimer` is a whole one (after a completed rest, or drawn at a placement), not a
+   * short re-arm after a cut-short sit or a given-up search: only a whole one counts as a rest due.
+   */
+  fullBout: boolean;
+  /** PURPOSE_FORAGE or PURPOSE_LOAF: what the rest that came due is for (rolled once per bout). */
+  restKind: number;
+  /** Failed rest searches in a row (widens the next search; gives up after a few). */
+  restMisses: number;
+  /** Seconds on the surface this visit must last before anything but a disturbance ends it. */
+  dwellMin: number;
+  /** The intention the visit was made with: held while approaching and standing (a visit is a commitment). */
+  visitBehavior: BirdBehavior;
+  /** The intention this frame before any visit hold (for the queue, and to see when a held change lapses). */
+  intent: BirdBehavior;
+  /** The species' director behaviour as this bird has adopted it (each bird after its own delay). */
+  followBehavior: BirdBehavior;
+  /** >= 0: seconds until it adopts the director's new behaviour; -1: nothing pending. */
+  followDelay: number;
+  /** A group-plan / call override waiting for this bird's own reaction delay. */
+  planBehavior: BirdBehavior | null;
+  planDelay: number;
+  planSeconds: number;
+  /** Turned in for the night (flips after a per-bird delay at dusk and dawn). */
+  sleeping: boolean;
+  sleepDelay: number;
+  /** One or two per flock ignore a director's (daytime) mass roost; at night they sleep like the rest. */
+  wakeful: boolean;
+  /** Seconds left in the final metres before the landing is given up (set from distance and height). */
+  finalBudget: number;
+  /** Seconds the final metres' budget has been extended for climbing over boxes in the way. */
+  finalClimb: number;
+  /** Kingfishers: the last perch by water, which short sorties circle back to. */
+  homeX: number;
+  homeZ: number;
+  homeSet: boolean;
+  /** >0 on a standing bird: it lifts off when this runs out (staggered group departures). */
+  takeoffDelay: number;
+  /** Seconds before this bird may run another surface search. */
+  searchCooldown: number;
+  /** Ground pottering: current offset from the slot, the hop in flight and the pecks. */
+  walkX: number;
+  walkZ: number;
+  hopFromX: number;
+  hopFromZ: number;
+  hopToX: number;
+  hopToZ: number;
+  hopT: number;
+  hopTimer: number;
+  peckT: number;
+  peckTimer: number;
   /** Seconds left soaring a thermal instead of roosting, after a perch search found nothing. */
   thermalRest: number;
   startleTimer: number;
@@ -109,7 +243,7 @@ type WildBird = {
   /** Stable [en, bn] nickname and character, seeded from the slot. */
   name: VoiceLine;
   personality: BirdPersonality;
-  /** Only this seeded subset obeys a directive's mass "roost_perch", so night skies stay alive. */
+  /** Obeys a directive's mass "roost_perch" (everyone but the `wakeful` few). */
   roostEligible: boolean;
   /** Hero-call priority layer (HERO_* modes): while heroTimer > 0 nothing else may override it. */
   heroMode: number;
@@ -150,6 +284,8 @@ type SpeechBubble = {
   /** Replies and "…" thinking bubbles are larger, longer-lived and visible from further. */
   reply: boolean;
   thinking: boolean;
+  /** A director-written line (bark-sized, but up to three rows and a longer read). */
+  directed: boolean;
   /** Seconds a reply may wait (faded in, not ageing) for a far speaker to fly into view. */
   hold: number;
   /** Damped offset from the camera, so the label glides instead of copying every twitch of its bird. */
@@ -218,6 +354,15 @@ export type NpcFlockController = {
   showThinking: (target: BirdId | "all", playerPos: THREE.Vector3) => void;
   setAmbience: (night: boolean, wet: boolean) => void;
   getDebugState: (playerPos: THREE.Vector3) => NpcDebugState;
+  /** Who stands where, with each bird's and nest's measured gap above the real surface (allocates). */
+  getSurfaceDebug: () => NpcSurfaceDebug;
+  /** The real birds near the hero and what just happened, for the director (allocates; call rarely). */
+  readScene: (playerPos: THREE.Vector3, cameraPos: THREE.Vector3, playerYaw: number) => NpcScene;
+  /** Where the last directive came from and how its lines fared (allocates; diagnostics only). */
+  getDirectorDebug: () => NpcDirectorDebugState;
+  /** What each bird tried to do and what the world refused, since the last reset (allocates; call rarely). */
+  getJournal: () => NpcJournal;
+  resetJournal: () => void;
   applyTrade: (trade: TradeTransfer) => void;
   setEnabled: (enabled: boolean) => void;
   setDensity: (density: FlockDensity) => void;
@@ -254,6 +399,20 @@ function rooftopClearance(grid: ColliderGrid, x: number, z: number): number {
       && Math.abs(collider.z - z) <= collider.halfDepth + 12
     ) {
       highest = Math.max(highest, collider.top + 10);
+    }
+  }
+  return highest;
+}
+
+/** The approach floor: tops of colliders right under (or 3 m round) a point, plus a small margin; 0 over open ground. */
+function approachClearance(grid: ColliderGrid, x: number, z: number): number {
+  let highest = 0;
+  for (const collider of collisionCandidates(grid, x, z)) {
+    if (
+      Math.abs(collider.x - x) <= collider.halfWidth + 3
+      && Math.abs(collider.z - z) <= collider.halfDepth + 3
+    ) {
+      highest = Math.max(highest, collider.top + APPROACH_ROOF_CLEARANCE);
     }
   }
   return highest;
@@ -330,10 +489,205 @@ const PERSONALITY_TAG_CHANCE: Record<BirdPersonality, number> = {
   cheeky: 0.45, grumpy: 0.12, shy: 0.1, showoff: 0.7, sleepy: 0.18, gossip: 0.5,
 };
 
-/** Two perching birds closer than this (metres) would visibly sit inside each other. */
-const PERCH_SPACING = 1.5;
+// ---- Surfaces: where wild birds stand ----------------------------------------------------
+const LAND_NONE = 0;
+const LAND_APPROACH = 1;
+const LAND_FINAL = 2;
+const LAND_LANDED = 3;
+const LAND_TAKEOFF = 4;
+
+const SITE_GROUND = 1;
+const SITE_ROOF = 2;
+const SITE_LANDMARK = 3;
+const SITE_TREE = 4;
+const SITE_NEST = 5;
+
+const PURPOSE_NONE = 0;
+const PURPOSE_ROOST = 1;
+const PURPOSE_LOAF = 2;
+const PURPOSE_FORAGE = 3;
+const PURPOSE_NEST = 4;
+
+/** Park lawns are drawn at 0.22 m (world/city/parks.ts), open grounds at 0.19 m, the city plane at 0. */
+const PARK_GROUND_Y = 0.22;
+const OPEN_GROUND_Y = 0.19;
+/** Shared landing sites: settled birds hold sites for minutes now, and night roosts spread over many roofs. */
+const MAX_SITES = 32;
+const MAX_SITE_SLOTS = 24;
+const MAX_GROUND_SLOTS = 16;
+const MAX_TREE_SLOTS = 10;
+/**
+ * Side-by-side spacing on a roof. The models are 1.28 × a 2–3 m wingspan (folded about 0.7 m wide
+ * and 1.4 m long), so the brief's 0.6–1.2 m would put birds inside each other; roosters all face
+ * the same way, so ~1.3 m reads as a tight row without overlap.
+ */
+const ROOF_SLOT_SPACING = 1.3;
+/** Ground birds face every which way and potter about ~1 m, so they stand further apart. */
+const GROUND_SLOT_SPACING = 2.6;
+/** Within this many metres of its slot, a bird stops steering and flies itself in. */
+const FINAL_RANGE = 28;
+/** Approach glide path: metres of height above the slot per metre out (~11°), never below GLIDE_MIN. */
+const GLIDE_SLOPE = 0.2;
+const GLIDE_MIN = 2.5;
+/** Higher than the glide path by this much near the slot: circle down round it first. */
+const SPIRAL_EXCESS = 10;
+const SPIRAL_RADIUS = 38;
+/** Hand over to the final metres only once within this of the glide path. */
+const FINAL_EXCESS = 8;
+/** Clearance kept over rooftops while approaching a slot (free flight keeps top + 10 m). */
+const APPROACH_ROOF_CLEARANCE = 2.5;
+/** Approaches give up after this long (spiralling kites from 250 m need ~30 s). */
+const APPROACH_LIMIT = 70;
+/**
+ * The approach floor also samples approachClearance this far along the line to the slot (metres),
+ * stopping APPROACH_LINE_SLOT_GAP short of it (the final metres keep their own floor round the slot).
+ */
+const APPROACH_LINE_SAMPLES = [8, 16, 28];
+const APPROACH_LINE_SLOT_GAP = 6;
+/**
+ * Final metres: a box padded by this much across the path just ahead holds the bird above its top +
+ * FINAL_BLOCK_CLEAR (it slows to a crawl and climbs while below), so it goes over, then down.
+ */
+const FINAL_BLOCK_PAD = 0.6;
+const FINAL_BLOCK_CLEAR = 0.5;
+/** How far ahead the final metres look for a box in the way: this, plus half a second of flight (metres). */
+const FINAL_BLOCK_LOOK = 4;
+/** Most extra seconds a final's budget is stretched for time spent climbing over (or held above) boxes (~75 m of climb). */
+const FINAL_CLIMB_EXTRA = 20;
+const TAKEOFF_SECONDS = 0.8;
+/**
+ * Take-off: below the tallest box within TAKEOFF_LOOK ahead (padded TAKEOFF_PAD) + TAKEOFF_CLEAR, the
+ * bird climbs near-vertically first, for at most TAKEOFF_CLIMB_MAX seconds.
+ */
+const TAKEOFF_LOOK = 6;
+const TAKEOFF_PAD = 0.6;
+const TAKEOFF_CLEAR = 1;
+const TAKEOFF_CLIMB_MAX = 3;
+/** Communal nests: ring and cup geometry is ~9.2 m across at scale 1, so it is scaled to ~4.2 m (Lv1). */
+const NEST_SCALE = 0.45;
+const NEST_LEVEL_GROWTH = 0.12;
+/** Cup bottom below the nest origin, and rim top above it, at scale 1 (torus tube 0.82, cup 1.2 tall at -0.35). */
+const NEST_BASE_DROP = 0.95;
+const NEST_RIM_TOP = 0.82;
+const NEST_RIM_RADIUS = 3.8;
+const NEST_OUTER_RADIUS = 4.62;
+const NEST_SEARCH_RADIUS = 150;
+/** How readily each species drops onto open ground to forage (kites never; kingfishers perch by water). */
+const GROUND_FORAGE_CHANCE: Record<BirdId, number> = {
+  crow: 0.85, shalik: 0.95, doel: 0.8, tiya: 0.35, machhranga: 0, chil: 0,
+};
+/** Tiles are 460 m (world/procedural-districts/context.ts); a collider's tile centre is within half that. */
+const TILE_REACH = 240;
+
 /** Seconds a tired bird soars on a thermal after failing to find a roost before searching again. */
 const THERMAL_REST_SECONDS = 20;
+
+// ---- Settling: each bird's own rest/flight rhythm ------------------------------------------
+/**
+ * Per species, in seconds: `active` is a flying bout between rests (the director's behaviour sets
+ * what the bird does in it and stretches it, see FLIGHT_FACTOR); `loaf` a sit on a roof edge,
+ * landmark or crown; `forage` a feeding visit (ground; parakeets also feed in crowns; kingfishers
+ * "forage" from a hunting perch by water). `ground` is the share of rests spent foraging.
+ * The first number of each dwell range is that visit's minimum: nothing but a disturbance ends it sooner.
+ */
+const REST_HABIT: Record<BirdId, { active: [number, number]; loaf: [number, number]; forage: [number, number]; ground: number }> = {
+  crow: { active: [45, 110], loaf: [60, 150], forage: [40, 110], ground: 0.5 },
+  tiya: { active: [70, 150], loaf: [50, 130], forage: [35, 90], ground: 0.35 },
+  chil: { active: [140, 260], loaf: [60, 150], forage: [60, 150], ground: 0 },
+  shalik: { active: [35, 85], loaf: [50, 120], forage: [45, 120], ground: 0.65 },
+  machhranga: { active: [30, 70], loaf: [50, 120], forage: [40, 100], ground: 0.6 },
+  doel: { active: [40, 95], loaf: [60, 140], forage: [35, 90], ground: 0.5 },
+};
+/**
+ * THE tuning knob for how busy the sky is: scales every rest dwell (1 = the habits above;
+ * 0.6 ≈ a third more birds aloft, 1.4 ≈ a quieter sky). Active bouts are not scaled.
+ */
+const SETTLE_REST_SCALE = 1;
+/** How much a director behaviour stretches the flying bout (its species' own default counts as 1). */
+const FLIGHT_FACTOR: Partial<Record<BirdBehavior, number>> = {
+  forage_food: 0.8,
+  collect_shinies: 0.9,
+  gather_twigs: 1,
+  skim_water: 1.1,
+  soar_thermal: 1.5,
+  migrate_stream: 1.6,
+  aerial_play: 1.8,
+  share_trade: 1.6,
+  flock_player: 2.2,
+  scatter_evade: 1.2,
+};
+/** Per-species caps on FLIGHT_FACTOR (crows: following the hero, trading and play keep them aloft only a little longer). */
+const FLIGHT_FACTOR_CAP: Partial<Record<BirdId, Partial<Record<BirdBehavior, number>>>> = {
+  crow: { flock_player: 1.2, share_trade: 1.2, aerial_play: 1.2 },
+};
+/** A night roost (and a daytime roost) is held at least this long before the bird may leave it. */
+const ROOST_MIN_DWELL = 45;
+/** Spread of per-bird delays when a species' director behaviour changes (seconds). */
+const FOLLOW_DELAY_MIN = 1.5;
+const FOLLOW_DELAY_SPREAD = 10;
+/** Spread of per-bird delays before turning in at dusk / waking at dawn (seconds). */
+const SLEEP_DELAY_MIN = 3;
+const SLEEP_DELAY_SPREAD = 40;
+/** A group plan identical to the last one applied within this window changes nothing. */
+const PLAN_REPEAT_WINDOW = 150;
+/** Spread of per-bird delays before a participant answers a group plan (seconds). */
+const PLAN_DELAY_SPREAD = 6;
+/** Join ranges (metres) when looking for an existing site to share. */
+const JOIN_RANGE_FORAGE = 500;
+const JOIN_RANGE_LOAF = 320;
+const JOIN_RANGE_ROOST = 450;
+/** Empty sites linger this long so a group that just left can be re-joined. */
+const SITE_IDLE_SECONDS = 15;
+/** Where a forage search makes a new ground site (metres; joining reaches JOIN_RANGE_FORAGE). */
+const CREATE_RANGE_FORAGE = 420;
+/** A ground feeder that picks up a twig or a shiny stays on for this share of what was left of its visit. */
+const FIND_STAY_SHARE = 0.65;
+/** A feeder goes along when its party moves on only once this share of its own visit is behind it. */
+const PARTY_LEAVE_SHARE = 0.6;
+/** Size a feeding party on a lawn grows to (seeded per site): seated companions and birds drawn in stop there. */
+const GROUND_GROUP_SIZE: [number, number] = [5, 8];
+/** Seconds between draws of one more bird to an occupied lawn (one bird per draw, across all lawns). */
+const DRAW_IN_INTERVAL: [number, number] = [4, 7];
+/** A ground feeder in flight this close to an occupied lawn, with this share of an average bout or less left, may be drawn down. */
+const DRAW_IN_FLIER_RANGE = 400;
+const DRAW_IN_BOUT_LEFT = 0.5;
+/** A bird loafing on a roof or crown this close, past its minimum dwell, may drop down to join the feeders. */
+const DRAW_IN_PERCH_RANGE = 300;
+/** A flier is only drawn down if at least this share of the flock is still flying free after it (12 of 26; perched birds always may be). */
+const DRAW_IN_AIRBORNE_SHARE = 0.44;
+/** Lowest roof a kite sits on (was 28 m, which rejected most of the city: `too_low_for_species`). */
+const CHIL_MIN_ROOF = 12;
+
+// ---- Recycling without pop-in --------------------------------------------------------------
+/** No bird is placed or removed inside the camera's view closer than this (metres). */
+const POP_GUARD_DIST = 600;
+/**
+ * A bird on a surface, landing or lifting off is never recycled because the hero flew on; it is
+ * only retired once this far from the camera (beyond the ~1,100 m draw distance) and out of frame.
+ */
+const SETTLED_RETIRE_DIST = 1250;
+/** Share of daytime re-placements that seat the bird on a real site ahead instead of in the air (night: all). */
+const SEED_SETTLED_DAY = 0.45;
+/** Where a seated re-placement looks for its site: this far ahead of the hero (metres), ± the lateral spread. */
+const SEED_AHEAD_MIN = 640;
+const SEED_AHEAD_SPREAD = 200;
+const SEED_LATERAL = 300;
+/**
+ * After a reseed (first population, teleport) the world may not be in yet: for this long, birds not
+ * yet seated are seated on real sites round where they were placed (SEED_SETTLED_DAY of them by day, all at night).
+ */
+const START_SEAT_WINDOW = 8;
+/** A grid swap (the real map revealed) this soon after a reseed seats the start's share again, for another window. */
+const START_SEAT_REARM = 45;
+
+// ---- Night ---------------------------------------------------------------------------------
+/** A sleeping bird is only flushed by a pass this close (daytime: 70 m, and 20 m for a perched hero). */
+const SLEEP_FLUSH_DIST = 22;
+const SLEEP_FLUSH_ABOVE = 14;
+const SLEEP_CLOSE_DIST = 8;
+const SLEEP_STARTLE_DIST = 15;
+/** Robins and kingfishers roost alone or in pairs, close to where they are. */
+const SOLITARY_ROOST_JOIN_RANGE = 150;
 
 const SPECIES_SLOTS: BirdId[] = [
   "crow", "crow", "crow", "crow", "crow",
@@ -521,18 +875,47 @@ export function createNpcFlock(
     depthWrite: false,
   });
 
-  const nests: NestSite[] = NEST_CONFIGS.map((cfg) => {
+  const makeSite = (id: number): LandingSite => ({
+    id,
+    active: false,
+    kind: 0,
+    x: 0,
+    y: 0,
+    z: 0,
+    collider: null,
+    grid: null,
+    perch: null,
+    nest: null,
+    capacity: 0,
+    slotX: new Float32Array(MAX_SITE_SLOTS),
+    slotY: new Float32Array(MAX_SITE_SLOTS),
+    slotZ: new Float32Array(MAX_SITE_SLOTS),
+    slotYaw: new Float32Array(MAX_SITE_SLOTS),
+    owners: new Array<WildBird | null>(MAX_SITE_SLOTS).fill(null),
+    idle: 0,
+    inPark: false,
+    inOpenGround: false,
+    parapet: false,
+  });
+  const sites: LandingSite[] = Array.from({ length: MAX_SITES }, (_, i) => makeSite(i));
+
+  const nests: NestSite[] = NEST_CONFIGS.map((cfg, nestIndex) => {
     const world = coordinatesToWorld(cfg.lat, cfg.lon);
     const mesh = new THREE.Group();
     mesh.name = `DhakaNest:${cfg.nestId}`;
     mesh.position.set(world.x, cfg.alt, world.y);
-    mesh.add(new THREE.Mesh(nestRingGeom, nestMat));
+    // Hidden until it is anchored on a real roof or tree crown.
+    mesh.visible = false;
+    const body = new THREE.Group();
+    body.scale.setScalar(NEST_SCALE);
+    mesh.add(body);
+    body.add(new THREE.Mesh(nestRingGeom, nestMat));
     const cup = new THREE.Mesh(nestCupGeom, nestMat);
     cup.position.y = -0.35;
-    mesh.add(cup);
+    body.add(cup);
     const glowRing = new THREE.Mesh(nestGlowGeom, nestGlowMat);
     glowRing.position.y = 0.28;
-    mesh.add(glowRing);
+    body.add(glowRing);
     const beacon = new THREE.Mesh(nestBeaconGeom, nestBeaconMat);
     beacon.position.y = 17;
     mesh.add(beacon);
@@ -556,13 +939,25 @@ export function createNpcFlock(
     mesh.add(sprite);
 
     root.add(mesh);
+    const rim = makeSite(MAX_SITES + nestIndex);
+    rim.kind = SITE_NEST;
     const site: NestSite = {
       nestId: cfg.nestId,
       areaName: cfg.areaName,
       position: mesh.position,
+      homeX: world.x,
+      homeZ: world.y,
+      prefersTree: inDhakaPark(world.x, world.y, 60),
+      anchored: false,
+      anchorKind: 0,
+      anchorCollider: null,
+      anchorTree: null,
+      surfaceY: 0,
+      site: rim,
       twigs: 2,
       level: 1,
       mesh,
+      body,
       glowRing,
       beacon,
       sprite,
@@ -570,6 +965,7 @@ export function createNpcFlock(
       spriteTexture,
       lastPaintKey: "",
     };
+    rim.nest = site;
     drawNestPill(site, currentLocale);
     return site;
   });
@@ -628,7 +1024,7 @@ export function createNpcFlock(
     sprite.visible = false;
     sprite.renderOrder = 12;
     root.add(sprite);
-    return { sprite, material, canvas, texture, bird: null, active: false, age: 0, duration: 3, reply: false, thinking: false, hold: 0, offset: new THREE.Vector3(), drift: new THREE.Vector3() };
+    return { sprite, material, canvas, texture, bird: null, active: false, age: 0, duration: 3, reply: false, thinking: false, directed: false, hold: 0, offset: new THREE.Vector3(), drift: new THREE.Vector3() };
   });
 
   const bubbleFont = (locale: Locale, weight: number, size: number) => {
@@ -639,33 +1035,65 @@ export function createNpcFlock(
     return `${weight} ${size}px ${family}`;
   };
 
-  // Word-wraps into at most maxLines rows, ending with an ellipsis if the text is cut short.
+  // Grapheme clusters, so a Bangla vowel sign or conjunct is never split from its consonant.
+  const segmenter = typeof Intl !== "undefined" && "Segmenter" in Intl
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+  const graphemes = (text: string): string[] => (
+    segmenter ? Array.from(segmenter.segment(text), (part) => part.segment) : Array.from(text)
+  );
+  /** Longest grapheme prefix of `word` that still fits `maxWidth` (at least one grapheme). */
+  const fittingPrefix = (ctx: CanvasRenderingContext2D, word: string, maxWidth: number, suffix = ""): string => {
+    const parts = graphemes(word);
+    let n = parts.length;
+    while (n > 1 && ctx.measureText(`${parts.slice(0, n).join("")}${suffix}`).width > maxWidth) n--;
+    return parts.slice(0, n).join("");
+  };
+
+  // Word-wraps into at most maxLines rows (hard-breaking a word wider than a row), ending with
+  // an ellipsis if the text is cut short. `wrapCut` reports whether it was.
+  let wrapCut = false;
   const wrapText = (ctx: CanvasRenderingContext2D, text: string, maxWidth: number, maxLines: number): string[] => {
     const words = text.split(/\s+/).filter(Boolean);
     const lines: string[] = [];
     let current = "";
     let cut = false;
-    for (let w = 0; w < words.length; w++) {
-      const next = current ? `${current} ${words[w]}` : words[w];
-      if (ctx.measureText(next).width <= maxWidth || !current) {
+    for (let w = 0; w < words.length && !cut; w++) {
+      let word = words[w];
+      const next = current ? `${current} ${word}` : word;
+      if (ctx.measureText(next).width <= maxWidth) {
         current = next;
         continue;
       }
-      lines.push(current);
-      current = words[w];
-      if (lines.length === maxLines) {
-        cut = true;
+      if (current) {
+        lines.push(current);
         current = "";
-        break;
+        if (lines.length === maxLines) {
+          cut = true;
+          break;
+        }
       }
+      // A single word wider than a whole row: break it across rows.
+      while (ctx.measureText(word).width > maxWidth) {
+        if (lines.length === maxLines - 1) break;
+        const head = fittingPrefix(ctx, word, maxWidth);
+        lines.push(head);
+        word = word.slice(head.length);
+      }
+      current = word;
     }
-    if (current && lines.length < maxLines) lines.push(current);
-    if (lines.length === 0) return [""];
+    if (current && !cut) lines.push(current);
+    if (lines.length === 0) {
+      wrapCut = false;
+      return [""];
+    }
     let last = lines[lines.length - 1];
     if (cut || ctx.measureText(last).width > maxWidth) {
-      while (last.length > 1 && ctx.measureText(`${last}…`).width > maxWidth) last = last.slice(0, -1);
+      last = fittingPrefix(ctx, last, maxWidth, "…");
       lines[lines.length - 1] = `${last.trimEnd()}…`;
+      cut = true;
     }
+    wrapCut = cut;
     return lines;
   };
 
@@ -675,11 +1103,20 @@ export function createNpcFlock(
     ctx.clearRect(0, 0, BUBBLE_W, BUBBLE_H);
     const pad = 22;
     const titleSize = locale === "bn" ? 21 : 19;
-    const textSize = bubble.reply ? (locale === "bn" ? 27 : 25) : (locale === "bn" ? 30 : 28);
-    const lineH = textSize * 1.28;
+    let textSize = bubble.reply ? (locale === "bn" ? 27 : 25) : (locale === "bn" ? 30 : 28);
     const tail = 16;
+    const maxWidth = BUBBLE_W - pad * 2 - 8;
     ctx.font = bubbleFont(locale, 500, textSize);
-    const lines = bubble.thinking ? ["…"] : wrapText(ctx, text, BUBBLE_W - pad * 2 - 8, bubble.reply ? 3 : 2);
+    let lines = bubble.thinking ? ["…"] : wrapText(ctx, text, maxWidth, bubble.reply || bubble.directed ? 3 : 2);
+    // A director's line that doesn't fit three rows steps its type down a little before it
+    // falls back to an ellipsis (painted once per bubble, so the retries are cheap).
+    const minSize = locale === "bn" ? 22 : 20;
+    while (bubble.directed && wrapCut && textSize - 2 >= minSize) {
+      textSize -= 2;
+      ctx.font = bubbleFont(locale, 500, textSize);
+      lines = wrapText(ctx, text, maxWidth, 3);
+    }
+    const lineH = textSize * 1.28;
     let widest = 0;
     for (const line of lines) widest = Math.max(widest, ctx.measureText(line).width);
     ctx.font = bubbleFont(locale, 700, titleSize);
@@ -834,8 +1271,49 @@ export function createNpcFlock(
       thermalRadius: 75 + (i % 5) * 28,
       orbitAngle: i * 1.17,
       perched: false,
-      perchPoint: null,
       perchCooldown: 0,
+      footOffset: birdById(birdId).perchHeight * 1.28 * (0.94 + seededUnit((i + 1) * 1.6180339 * 3.1) * 0.14),
+      landPhase: LAND_NONE,
+      site: null,
+      siteSlot: -1,
+      sitePurpose: PURPOSE_NONE,
+      phaseTime: 0,
+      landTimer: 0,
+      landedFor: 0,
+      landCooldown: 4 + seededUnit((i + 1) * 3.77) * 20,
+      // Overwritten when the bird is first placed: placeBirdAhead() draws it over the whole bout.
+      loafTimer: REST_HABIT[birdId].active[1],
+      fullBout: true,
+      restKind: PURPOSE_LOAF,
+      restMisses: 0,
+      dwellMin: 0,
+      visitBehavior: ecology.defaultBehavior,
+      intent: ecology.defaultBehavior,
+      followBehavior: activeDirective.directives[birdId]?.behavior ?? ecology.defaultBehavior,
+      followDelay: -1,
+      planBehavior: null,
+      planDelay: 0,
+      planSeconds: 0,
+      sleeping: false,
+      sleepDelay: -1,
+      wakeful: (birdId === "crow" && speciesIndex === 2) || (birdId === "tiya" && speciesIndex === 3),
+      finalBudget: 12,
+      finalClimb: 0,
+      homeX: 0,
+      homeZ: 0,
+      homeSet: false,
+      takeoffDelay: 0,
+      searchCooldown: seededUnit((i + 1) * 2.41) * 2,
+      walkX: 0,
+      walkZ: 0,
+      hopFromX: 0,
+      hopFromZ: 0,
+      hopToX: 0,
+      hopToZ: 0,
+      hopT: -1,
+      hopTimer: 1,
+      peckT: -1,
+      peckTimer: 1,
       thermalRest: 0,
       startleTimer: 0,
       energy: 65 + (i % 7) * 5,
@@ -852,7 +1330,7 @@ export function createNpcFlock(
             `${nicknames[speciesIndex % nicknames.length][1]} ${["১", "২", "৩", "৪", "৫", "৬"][Math.floor(speciesIndex / nicknames.length)] ?? ""}`.trimEnd(),
           ],
       personality,
-      roostEligible: speciesIndex % 3 === 0,
+      roostEligible: !((birdId === "crow" && speciesIndex === 2) || (birdId === "tiya" && speciesIndex === 3)),
       heroMode: HERO_NONE,
       heroTimer: 0,
       heroSlot: -1,
@@ -876,10 +1354,1424 @@ export function createNpcFlock(
     });
   }
 
+  // ---- Journal (measurement only) ----------------------------------------------------------
+  // What each wild bird was trying to do and what the world would not let it do. Always on: per
+  // frame it only writes typed arrays and plain counters, and the event ring is pre-allocated.
+  // Nothing here feeds back into behaviour. Hooks into the simulation are tagged
+  // `journal:<family>` (families A–G as in NpcJournal); getJournal() builds the JSON on demand.
+  const J_SPECIES = Object.keys(SPECIES_ECOLOGY) as BirdId[];
+  const J_NSP = J_SPECIES.length;
+  const J_SP_INDEX = {} as Record<BirdId, number>;
+  for (let k = 0; k < J_NSP; k++) J_SP_INDEX[J_SPECIES[k]] = k;
+  /** Species whose flocks are meant to stay together (flockSize ≥ 4): crows, parakeets, mynas. */
+  const J_SOCIAL = J_SPECIES.map((id) => SPECIES_ECOLOGY[id].flockSize >= 4);
+  const J_NBEH = BIRD_BEHAVIORS.length;
+  const J_BEH_INDEX = {} as Record<BirdBehavior, number>;
+  for (let k = 0; k < J_NBEH; k++) J_BEH_INDEX[BIRD_BEHAVIORS[k]] = k;
+  const JB_ROOST = J_BEH_INDEX.roost_perch;
+  const JB_TWIGS = J_BEH_INDEX.gather_twigs;
+  const JB_SKIM = J_BEH_INDEX.skim_water;
+  const J_STATES = ["flying", "approaching", "final_metres", "on_ground", "on_roof", "on_landmark", "in_tree", "on_nest_rim", "taking_off"];
+  const J_NST = J_STATES.length;
+  const J_SOURCES = ["hero_call", "reaction_to_hero", "low_energy", "override", "director", "director_roost_ineligible_default", "species_default", "night_roost"];
+  const J_NSRC = J_SOURCES.length;
+  const JS_NIGHT = 7;
+  const JS_HERO = 0;
+  const JS_REACTION = 1;
+  const JS_LOW_ENERGY = 2;
+  const JS_OVERRIDE = 3;
+  const JS_DIRECTOR = 4;
+  const JS_ROOST_INELIGIBLE = 5;
+  const JS_DEFAULT = 6;
+  /** Indexed by PURPOSE_* − 1. */
+  const J_PURPOSES = ["roost", "loaf", "forage", "nest"];
+  const J_PURPOSE_NAMES = ["none", ...J_PURPOSES];
+  const J_REASONS = [
+    "none",
+    "no_search_token",
+    "site_pool_full",
+    "no_park_or_open_ground_in_range",
+    "ground_spots_rejected",
+    "ground_site_no_slots",
+    "no_tree_crown_in_range",
+    "no_tree_crown_near_water",
+    "tree_crowns_all_taken",
+    "no_roof_landmark_or_tree_in_range",
+    "all_roost_candidates_rejected",
+    "no_anchored_nest_within_650m",
+    "nest_rim_full",
+    "species_roll_declined",
+    "slot_blocked_by_perched_hero",
+    "gate_busy_hero_reaction_or_startle",
+    "gate_night_no_ground_forage",
+    "gate_land_cooldown_after_visit",
+    "gate_perch_cooldown",
+    "searching",
+  ];
+  const J_NR = J_REASONS.length;
+  const JR_TOKEN = 1;
+  const JR_POOL = 2;
+  const JR_NO_GROUND = 3;
+  const JR_GROUND_REJECTED = 4;
+  const JR_GROUND_NO_SLOTS = 5;
+  const JR_NO_TREE = 6;
+  const JR_NO_TREE_WATER = 7;
+  const JR_TREES_TAKEN = 8;
+  const JR_NO_SURFACE = 9;
+  const JR_ROOST_REJECTED = 10;
+  const JR_NO_NEST = 11;
+  const JR_RIM_FULL = 12;
+  const JR_HERO_SLOT = 14;
+  const JR_GATE_BUSY = 15;
+  const JR_GATE_NIGHT = 16;
+  const JR_GATE_PERCH_COOLDOWN = 18;
+  const JR_SEARCHING = 19;
+  const J_CAUSES = [
+    "unattributed",
+    "plans_changed",
+    "approach_timeout_45s",
+    "approach_slot_over_900m",
+    "final_timeout_12s",
+    "final_lost_site",
+    "map_grid_swap",
+    "hero_flush",
+    "hero_fast_pass_startle",
+    "hero_within_20m",
+    "hero_low_over_lawn",
+    "hero_call",
+    "recycled_ahead_of_hero",
+    "nest_re_anchored",
+    "density_reduced",
+    "director_line",
+    "director_group_plan",
+    "visit_done",
+    "party_moves_on",
+    "landed_without_site",
+    "drawn_to_feeders",
+  ];
+  const J_NCAUSE = J_CAUSES.length;
+  const JC_NONE = 0;
+  const JC_PLANS = 1;
+  const JC_APPROACH_TIMEOUT = 2;
+  const JC_APPROACH_FAR = 3;
+  const JC_FINAL_TIMEOUT = 4;
+  const JC_FINAL_LOST = 5;
+  const JC_GRID_SWAP = 6;
+  const JC_FLUSH = 7;
+  const JC_STARTLE = 8;
+  const JC_HERO_CLOSE = 9;
+  const JC_HERO_LAWN = 10;
+  const JC_HERO_CALL = 11;
+  const JC_RECYCLED = 12;
+  const JC_NEST_MOVED = 13;
+  const JC_DENSITY = 14;
+  const JC_GROUP_PLAN = 16;
+  const JC_VISIT_DONE = 17;
+  const JC_PARTY = 18;
+  const JC_NO_SITE = 19;
+  const JC_DRAWN = 20;
+  /** journal:S — how a bird came to a ground site (its own rest, recruited at a landing, drawn in from flight / a perch, seated). */
+  const J_GROUND_VIA = ["ownRest", "recruitedAtLanding", "drawnInFromFlight", "drawnInFromPerch", "seated"];
+  const JV_OWN = 0;
+  const JV_RECRUITED = 1;
+  const JV_DRAWN_FLIGHT = 2;
+  const JV_DRAWN_PERCH = 3;
+  const JV_SEATED = 4;
+  const J_INTERRUPTED = ["nothing", "standing_on_ground", "standing_elsewhere", "landing", "carrying"];
+  const J_NINT = J_INTERRUPTED.length;
+  const J_GROUND_REJECT = ["outside_park_or_ground_inset", "open_water", "building", "tree_trunk"];
+  const JG_OUTSIDE = 0;
+  const JG_WATER = 1;
+  const JG_BUILDING = 2;
+  const JG_TREE = 3;
+  const J_ROOF_TALLY = [
+    "landmark_column_collider",
+    "elevated_road_deck",
+    "flat_clearing_no_height",
+    "too_low_for_species",
+    "too_high_for_species",
+    "previously_rejected_cache",
+    "footprint_half_under_3.5m",
+    "already_a_site",
+    "passed_filters_in_range",
+    "no_slots_parapet_furniture_or_small",
+    "no_slots_fallback_disc",
+  ];
+  const JRF_TAKEN = 7;
+  const JRF_PASSED = 8;
+  const JRF_PARAPET_EMPTY = 9;
+  const JRF_DISC_EMPTY = 10;
+  const J_LANDMARK_TALLY = ["perches_in_range", "too_low_under_6m", "already_a_site", "only_spot_under_perched_hero"];
+  const J_TREE_TALLY = ["no_tree_grid_yet", "crowns_in_range", "result_none_in_range", "result_all_taken", "result_none_near_water", "result_ok"];
+  const J_SITE_KINDS = ["none", "ground", "roof", "landmark", "tree", "nest_rim"];
+  const J_CAP_BUCKETS = ["1", "2-3", "4-7", "8-15", "16+"];
+  const J_WATER_BUCKETS = ["over_water", "lt_50m", "lt_150m", "lt_300m", "lt_600m", "lt_1000m", "none_within_1000m"];
+  const J_WATER_RINGS = [25, 50, 100, 150, 225, 300, 450, 600, 800, 1000];
+  const J_WATER_RING_BUCKET = [1, 1, 2, 2, 3, 3, 4, 4, 5, 5];
+  const J_WATER_DIRS = 12;
+  const jWaterCos = new Float64Array(J_WATER_DIRS);
+  const jWaterSin = new Float64Array(J_WATER_DIRS);
+  for (let a = 0; a < J_WATER_DIRS; a++) {
+    jWaterCos[a] = Math.cos((a / J_WATER_DIRS) * Math.PI * 2);
+    jWaterSin[a] = Math.sin((a / J_WATER_DIRS) * Math.PI * 2);
+  }
+  const J_GEO_CLASSES = ["flying", "approaching", "final_metres", "taking_off"];
+  const J_NGEO = J_GEO_CLASSES.length;
+  const J_GEO_KINDS = ["building", "landmark_collider", "inside_road_deck", "under_road_deck"];
+  const J_GOALS = ["none", "slot_ground", "slot_roof", "slot_landmark", "slot_tree", "slot_nest_rim", "twig_nest_anchored", "twig_nest_unanchored", "race_target"];
+  const J_NEST_FIELDS = [
+    "secondsAnchored",
+    "secondsUnanchoredWhileCarriersWantIt",
+    "anchorSearches",
+    "anchored",
+    "reAnchored",
+    "unanchoredSurfaceLost",
+    "heldOnMissingSurface",
+    "cameraGuardSkips",
+    "failNoRoofCandidate",
+    "failRoofNoClearSpot",
+    "failRoofDiscTooSmall",
+    "failNoTree",
+    "rimDeliveries",
+    "remoteDeliveries",
+    "rimFull",
+  ];
+  const J_NNF = J_NEST_FIELDS.length;
+  const JN_ANCHORED_SEC = 0;
+  const JN_UNANCHORED_WANTED_SEC = 1;
+  const JN_SEARCHES = 2;
+  const JN_ANCHORED = 3;
+  const JN_REANCHORED = 4;
+  const JN_UNANCHORED = 5;
+  const JN_HELD_INVALID = 6;
+  const JN_CAMERA_GUARD = 7;
+  const JN_FAIL_NO_ROOF = 8;
+  const JN_FAIL_NO_CLEAR = 9;
+  const JN_FAIL_DISC = 10;
+  const JN_FAIL_NO_TREE = 11;
+  const JN_RIM = 12;
+  const JN_REMOTE = 13;
+  const JN_RIM_FULL = 14;
+  const J_EVENT_KINDS = [
+    "inside_building",
+    "inside_landmark_collider",
+    "inside_road_deck",
+    "under_road_deck",
+    "perch_gap",
+    "perch_orphaned",
+    "below_ground_or_water",
+    "stuck_on_goal",
+    "approach_aborted",
+    "search_failed",
+    "recycle_pop_in",
+    "recycle_vanished_in_view",
+    "nest_anchor_failed",
+  ];
+  const JE_INSIDE = 0;
+  const JE_GAP = 4;
+  const JE_ORPHAN = 5;
+  const JE_BELOW = 6;
+  const JE_STUCK = 7;
+  const JE_ABORT = 8;
+  const JE_SEARCH = 9;
+  const JE_POP_IN = 10;
+  const JE_VANISH = 11;
+  const JE_NEST = 12;
+  const J_EVENTS_PER_KIND = 3;
+  // Thresholds (also reported in getJournal().thresholds).
+  const J_GEO_SAMPLE = 0.25;
+  const J_SOCIAL_SAMPLE = 0.5;
+  const J_HERO_SAMPLE = 0.25;
+  const J_WATER_SAMPLE = 2;
+  const J_GAP = 0.6;
+  const J_DECK_DEPTH = 2;
+  const J_LOW_ENERGY = 24;
+  const J_SHORT_SIT = 5;
+  const J_STUCK_SECONDS = 8;
+  const J_STUCK_PROGRESS = 1;
+  const J_OVERLAP = 1.5;
+  const J_PERCH_OVERLAP = 0.6;
+  /** Folded birds are ~0.7 m wide and 1.4 m long (ROOF_SLOT_SPACING is 1.3 m for that reason). */
+  const J_PERCH_TIGHT = 1;
+  const J_ALONE_RADIUS = 150;
+  const J_POP_RADIUS = 200;
+  const J_DENSE_RADIUS = 90;
+  const J_DENSE_MIN = 12;
+  const J_FLOOR_PUSH_MIN = 0.5;
+  const J_TELEPORT = 150;
+
+  const jCounters: Float64Array[] = [];
+  const jf = (n: number) => {
+    const a = new Float64Array(n);
+    jCounters.push(a);
+    return a;
+  };
+  // A
+  const jBudget = jf(J_NSP * J_NBEH * J_NST);
+  const jSrcSec = jf(J_NSP * J_NSRC);
+  const jThermalRestSec = jf(J_NSP);
+  const jStartleSec = jf(J_NSP);
+  const jBirdSec = jf(J_NSP);
+  // B
+  const jWantSec = jf(J_NSP * 4);
+  const jBlockSec = jf(J_NSP * 4 * J_NR);
+  const jFail = jf(J_NSP * 4 * J_NR);
+  // Candidate tallies are per species (the species of the bird whose createSite() call is running).
+  const jGroundSpotRej = jf(J_NSP * J_GROUND_REJECT.length);
+  const jGroundSlotRej = jf(J_NSP * J_GROUND_REJECT.length);
+  const jRoofTally = jf(J_NSP * J_ROOF_TALLY.length);
+  const jLandTally = jf(J_NSP * J_LANDMARK_TALLY.length);
+  const jTreeTally = jf(J_NSP * J_TREE_TALLY.length);
+  const jSitesKind = jf(J_SITE_KINDS.length);
+  const jSitesCap = jf(J_SITE_KINDS.length * J_CAP_BUCKETS.length);
+  const jSkimWant = jf(J_NSP);
+  const jSkimBucketSec = jf(J_NSP * J_WATER_BUCKETS.length);
+  const jCarrySec = jf(J_NSP * 3);
+  const jNest = jf(nests.length * J_NNF);
+  const jStarted = jf(J_NSP * J_SITE_KINDS.length);
+  const jCompleted = jf(J_NSP * J_SITE_KINDS.length);
+  const jAbort = jf(J_NCAUSE);
+  const jAbortSp = jf(J_NSP);
+  const jPlans = jf(5 * 5);
+  // C
+  const jGeoSec = jf(J_NSP * J_NGEO * 4);
+  const jGeoInc = jf(J_NSP * J_NGEO * 4);
+  const jInsideBeh = jf(J_NBEH);
+  const jFloorSec = jf(J_NSP);
+  const jFloorSum = jf(J_NSP);
+  const jFloorMax = jf(J_NSP);
+  const jFloorAboveBand = jf(J_NSP);
+  const jBandFly = jf(J_NSP);
+  const jBandAbove = jf(J_NSP);
+  const jBandBelow = jf(J_NSP);
+  const jClampLow = jf(J_NSP);
+  const jClampHigh = jf(J_NSP);
+  const jGapSec = jf(J_NSP);
+  const jGapInc = jf(J_NSP);
+  const jOrphanSec = jf(J_NSP);
+  const jOrphanInc = jf(J_NSP);
+  const jOrphanKind = jf(J_SITE_KINDS.length);
+  // D
+  const jDep = jf(J_NCAUSE);
+  const jDepSit = jf(J_NCAUSE);
+  const jDepShort = jf(J_NCAUSE);
+  const jSitN = jf(J_NSP);
+  const jSitSum = jf(J_NSP);
+  const jSitShort = jf(J_NSP);
+  const jRecycleSp = jf(J_NSP);
+  const jYank = jf(J_NSRC * J_NINT);
+  const jSyncSum = jf(J_NSP);
+  const jSyncN = jf(J_NSP);
+  // E
+  const jEnergySum = jf(J_NSP);
+  const jEnergyMin = new Float64Array(J_NSP).fill(Infinity);
+  const jLowEnergy = jf(J_NSP);
+  const jNightFly = jf(J_NSP);
+  const jNightPerch = jf(J_NSP);
+  const jSlow = jf(J_NSP);
+  const jFast = jf(J_NSP);
+  const jSpeedClampSec = jf(J_NSP);
+  const jTurnSatSec = jf(J_NSP);
+  const jStuckSec = jf(J_NSP);
+  const jStuckInc = jf(J_NSP);
+  const jStuckGoal = jf(J_GOALS.length);
+  // F
+  const jNnSum = jf(J_NSP);
+  const jNnN = jf(J_NSP);
+  const jOverlapSec = jf(J_NSP);
+  const jAloneSec = jf(J_NSP);
+  // S (settling): dwell by site kind, visits ended before their minimum dwell, surface share, rests due.
+  const jDwellN = jf(J_SITE_KINDS.length);
+  const jDwellSum = jf(J_SITE_KINDS.length);
+  const jDwellShort = jf(J_SITE_KINDS.length);
+  const jDwellMinMet = jf(J_SITE_KINDS.length);
+  const jEarly = jf(J_NCAUSE);
+  const jDaySurf = jf(J_NSP);
+  const jDayAll = jf(J_NSP);
+  const jRestDue = jf(J_NSP * 2);
+  /** Birds seated straight onto a site (start of a reseed, re-placements), by species × forage/loaf/roost. */
+  const jSeated = jf(J_NSP * 3);
+  /** Arrivals on ground sites by how the bird came there (J_GROUND_VIA). */
+  const jGroundVia = jf(J_GROUND_VIA.length);
+  // Scalars (G and a few singletons); reset zeroes every field.
+  const jc = {
+    t0: 0, sim: 0, birdSec: 0, heroDist: 0, teleports: 0, heroPark: 0, heroOpen: 0, heroWater: 0, heroDense: 0,
+    heroResting: 0, day: 0, night: 0, model: 0, local: 0, flushes: 0, flushBirds: 0, poolFull: 0, recycles: 0,
+    popIn: 0, vanish: 0, dropPerched: 0, dropLanding: 0, reseeds: 0, parapet: 0, disc: 0, approachDone: 0,
+    approachDurSum: 0, approachDurMax: 0, finalN: 0, finalHSum: 0, finalHMax: 0, finalBelow: 0, belowSec: 0,
+    belowInc: 0, perchOverlapSec: 0, perchTightSec: 0, twigRim: 0, twigRemote: 0, twigSteerUnanchored: 0, twigSteerDiffers: 0,
+    twigNoNest: 0, rimFull: 0, joinFull: 0, insideSpeedSum: 0, insideSpeedN: 0, groundGroup: 0, groundGroupX: 0, groundGroupZ: 0, groundGroupT: 0,
+    surfaceGroup: 0, surfaceGroupKind: 0, surfaceGroupX: 0, surfaceGroupZ: 0, surfaceGroupT: 0,
+    qN: 0, qApplied: 0, qLapsed: 0, qWaitSum: 0, qWaitMax: 0, adoptN: 0, adoptSum: 0, adoptMax: 0,
+    planJoinN: 0, planDelaySum: 0, planDelayMax: 0, planRepeats: 0, planSkipBusy: 0, planApplied: 0,
+    forageFallback: 0, restGiveUp: 0, spiralSec: 0, sleepTurns: 0, roostUpgrades: 0,
+    seededSettled: 0, seatedAtStart: 0, retiredSettled: 0, recycleRefused: 0, recycleDeferred: 0, sleepWakes: 0,
+  };
+  const jLocalReasons: Record<string, number> = {};
+  // Directive synchrony: a pending 1 s window after each directive, then a small ring of results.
+  const J_SYNC_RING = 12;
+  const jSyncT = new Float64Array(J_SYNC_RING);
+  const jSyncSrc = new Uint8Array(J_SYNC_RING);
+  const jSyncFrac = new Float64Array(J_SYNC_RING * J_NSP);
+  const jSyncDir = new Uint8Array(J_SYNC_RING * J_NSP);
+  let jSyncNext = 0;
+  let jSyncCount = 0;
+  let jSyncPendingT0 = -1;
+  let jSyncPendingSrc = 0;
+  const jSyncPendingDir = new Uint8Array(J_NSP);
+  const jTmpN = new Float64Array(J_NSP);
+  const jTmpC = new Float64Array(J_NSP);
+  // Event ring: J_EVENTS_PER_KIND recent samples per kind, each kind at most once a second.
+  const jEvents = Array.from({ length: J_EVENT_KINDS.length * J_EVENTS_PER_KIND }, () => ({
+    used: false, t: 0, slot: -1, nest: -1, x: 0, y: 0, z: 0, detail: "", value: 0,
+  }));
+  const jEventCursor = new Uint8Array(J_EVENT_KINDS.length);
+  const jEventNextT = new Float64Array(J_EVENT_KINDS.length);
+  // Per-bird state (not counters; survives a reset).
+  const jSp = new Uint8Array(maxBirds);
+  for (const bird of birds) jSp[bird.slot] = J_SP_INDEX[bird.birdId];
+  const jIntent = new Uint8Array(maxBirds).fill(255);
+  const jSrc = new Uint8Array(maxBirds);
+  const jPurpose = new Uint8Array(maxBirds);
+  const jSteered = new Uint8Array(maxBirds);
+  const jFloorPush = new Float32Array(maxBirds);
+  const jRoofFloor = new Float32Array(maxBirds);
+  const jTurnSat = new Uint8Array(maxBirds);
+  const jSpeedClamp = new Uint8Array(maxBirds);
+  const jYClamp = new Uint8Array(maxBirds);
+  const jLastFail = new Uint8Array(maxBirds * 4);
+  const jDepCause = new Uint8Array(maxBirds);
+  /** JV_* of the bird's current trip to a site (cleared when it lets a slot go, read at touchdown). */
+  const jVia = new Uint8Array(maxBirds);
+  const jApproachT0 = new Float64Array(maxBirds);
+  /** When the bird's live intention first differed from the one its visit holds (-1: nothing queued). */
+  const jQueuedSince = new Float64Array(maxBirds).fill(-1);
+  /** 1: a recycle is being refused (committed visit); 2: deferred (in view): counted once per episode. */
+  const jRecycleHold = new Uint8Array(maxBirds);
+  const jChangedAt = new Float64Array(maxBirds).fill(-1);
+  /** State and carrying at the end of the last journal pass, so a change of mind is classified by what it interrupted. */
+  const jPrevState = new Uint8Array(maxBirds);
+  const jPrevCarry = new Uint8Array(maxBirds);
+  const jGeoNext = new Float64Array(maxBirds);
+  const jGeoLast = new Float64Array(maxBirds);
+  for (let i = 0; i < maxBirds; i++) jGeoNext[i] = (i % 10) * (J_GEO_SAMPLE / 10);
+  const jInside = new Uint8Array(maxBirds);
+  const jWaterNext = new Float64Array(maxBirds);
+  for (let i = 0; i < maxBirds; i++) jWaterNext[i] = (i % 8) * (J_WATER_SAMPLE / 8);
+  const jWaterBucket = new Uint8Array(maxBirds).fill(255);
+  const jGoalId = new Int32Array(maxBirds).fill(-1);
+  const jGoalBest = new Float64Array(maxBirds);
+  const jGoalBestT = new Float64Array(maxBirds);
+  const jGoalStuck = new Uint8Array(maxBirds);
+  const jNestWanted = new Uint8Array(nests.length);
+  let jHeroInit = false;
+  let jHeroX = 0;
+  let jHeroZ = 0;
+  let jHeroSampleT = 0;
+  let jSocialT = 0;
+  // Search scratch: what the last createSite() call found, so a failure can name its reason.
+  const js = { sp: 0, pool: 0, groundInRange: 0, groundNoSlots: 0, treeResult: 0, treeInRange: 0, roofInRange: 0, landmarkInRange: 0 };
+  /** 0: groundSpotClear() is judging a forage spot; 1: a slot inside a ground site. */
+  let jGroundCtx = 0;
+  let jNestRoofAny = 0;
+  let jNestRoofMask = 0;
+
+  const jEvent = (kind: number, bird: WildBird | null, nest: number, x: number, y: number, z: number, detail: string, value: number) => {
+    if (flockTime < jEventNextT[kind]) return;
+    jEventNextT[kind] = flockTime + 1;
+    const e = jEvents[kind * J_EVENTS_PER_KIND + jEventCursor[kind]];
+    jEventCursor[kind] = (jEventCursor[kind] + 1) % J_EVENTS_PER_KIND;
+    e.used = true;
+    e.t = flockTime;
+    e.slot = bird ? bird.slot : -1;
+    e.nest = nest;
+    e.x = x;
+    e.y = y;
+    e.z = z;
+    e.detail = detail;
+    e.value = value;
+  };
+
+  const jStateOf = (bird: WildBird): number => {
+    switch (bird.landPhase) {
+      case LAND_APPROACH: return 1;
+      case LAND_FINAL: return 2;
+      case LAND_TAKEOFF: return 8;
+      case LAND_LANDED: {
+        const kind = bird.site ? bird.site.kind : 0;
+        return kind === SITE_GROUND ? 3 : kind === SITE_ROOF ? 4 : kind === SITE_LANDMARK ? 5 : kind === SITE_TREE ? 6 : kind === SITE_NEST ? 7 : 0;
+      }
+      default: return 0;
+    }
+  };
+
+  /** journal:A — the bird's intention this frame and who set it; also clears the per-frame flight scratch. */
+  const journalIntent = (
+    bird: WildBird, intent: BirdBehavior, heroLocked: boolean, baseBehavior: BirdBehavior, dirBehavior: BirdBehavior | undefined,
+    held: boolean,
+  ) => {
+    const i = bird.slot;
+    // A held visit keeps the source that set its intention.
+    const src = held && jIntent[i] !== 255 ? jSrc[i]
+      : heroLocked ? JS_HERO
+      : bird.reaction !== REACT_NONE ? JS_REACTION
+      : bird.energy < 24 ? JS_LOW_ENERGY
+      : bird.sleeping ? JS_NIGHT
+      : bird.overrideBehavior !== null ? JS_OVERRIDE
+      : dirBehavior === "roost_perch" && !bird.roostEligible ? JS_ROOST_INELIGIBLE
+      : dirBehavior !== undefined && baseBehavior === dirBehavior ? JS_DIRECTOR
+      : JS_DEFAULT;
+    const idx = J_BEH_INDEX[intent];
+    const prev = jIntent[i];
+    if (prev !== 255 && prev !== idx) {
+      // journal:D — what the change of mind interrupted.
+      // Read from last frame's state: a hero call or director line has already lifted the bird off by now.
+      jChangedAt[i] = flockTime;
+      const ps = jPrevState[i];
+      const what = ps === 3 ? 1
+        : ps >= 4 && ps <= 7 ? 2
+        : ps === 1 || ps === 2 ? 3
+        : jPrevCarry[i] ? 4 : 0;
+      jYank[src * J_NINT + what]++;
+    }
+    jIntent[i] = idx;
+    jSrc[i] = src;
+    jSteered[i] = 0;
+    jFloorPush[i] = 0;
+    jTurnSat[i] = 0;
+    jSpeedClamp[i] = 0;
+    jYClamp[i] = 0;
+  };
+
+  /** journal:B — a search came back empty (or was deferred); remembered until the want ends or a search succeeds. */
+  const journalSeekFail = (bird: WildBird, purpose: number, reason: number, event = true) => {
+    const p = purpose - 1;
+    jFail[(jSp[bird.slot] * 4 + p) * J_NR + reason]++;
+    jLastFail[bird.slot * 4 + p] = reason;
+    if (event) jEvent(JE_SEARCH, bird, -1, bird.position.x, bird.position.y, bird.position.z, J_REASONS[reason], purpose);
+  };
+  const journalSeekOk = (bird: WildBird, purpose: number) => {
+    jLastFail[bird.slot * 4 + purpose - 1] = 0;
+  };
+  const journalSeekReset = () => {
+    js.pool = 0;
+    js.groundInRange = 0;
+    js.groundNoSlots = 0;
+    js.treeResult = 0;
+    js.treeInRange = 0;
+    js.roofInRange = 0;
+    js.landmarkInRange = 0;
+  };
+  /** Why the createSite() call just made found nothing, from what it saw on the way. */
+  const journalCreateReason = (bird: WildBird, purpose: number): number => {
+    if (js.pool) return JR_POOL;
+    if (purpose === PURPOSE_FORAGE) {
+      if (bird.birdId === "machhranga") return js.treeResult || JR_NO_TREE;
+      if (js.groundInRange === 0) return JR_NO_GROUND;
+      return js.groundNoSlots ? JR_GROUND_NO_SLOTS : JR_GROUND_REJECTED;
+    }
+    return js.roofInRange + js.landmarkInRange + js.treeInRange === 0 ? JR_NO_SURFACE : JR_ROOST_REJECTED;
+  };
+  const journalGroundReject = (reason: number) => {
+    (jGroundCtx === 0 ? jGroundSpotRej : jGroundSlotRej)[js.sp * J_GROUND_REJECT.length + reason]++;
+  };
+  /** journal:B — a collider makeRoofSite() skipped on its first pass, by reason (only those within range). */
+  const journalRoofCandidate = (c: BuildingCollider, cx: number, cz: number, range: number, minTop: number, maxTop: number) => {
+    if (Math.hypot(c.x - cx, c.z - cz) > range) return;
+    if (c.top > 0.3) js.roofInRange++;
+    const reason = c.gap !== undefined ? 0
+      : deckSet.has(c) ? 1
+      : c.top <= 0 ? 2
+      : c.top < minTop ? 3
+      : c.top > maxTop ? 4
+      : rejectedRoofs.has(c) ? 5
+      : 6;
+    jRoofTally[js.sp * J_ROOF_TALLY.length + reason]++;
+  };
+  const journalSiteCreated = (site: LandingSite) => {
+    jSitesKind[site.kind]++;
+    const cap = site.capacity;
+    const bucket = cap <= 1 ? 0 : cap <= 3 ? 1 : cap <= 7 ? 2 : cap <= 15 ? 3 : 4;
+    jSitesCap[site.kind * J_CAP_BUCKETS.length + bucket]++;
+    if (site.kind === SITE_ROOF) {
+      if (site.parapet) jc.parapet++;
+      else jc.disc++;
+    }
+  };
+  const journalNest = (nest: NestSite, field: number) => {
+    jNest[nests.indexOf(nest) * J_NNF + field]++;
+  };
+
+  /** journal:B — a landing approach began (claimSlot from flight). */
+  const journalApproachStart = (bird: WildBird, site: LandingSite) => {
+    jApproachT0[bird.slot] = flockTime;
+    if (bird.sitePurpose > 0) jLastFail[bird.slot * 4 + bird.sitePurpose - 1] = 0;
+    // A roof/tree sit of either kind answers a failed loaf (and roost) search.
+    if (bird.sitePurpose === PURPOSE_LOAF || bird.sitePurpose === PURPOSE_ROOST) {
+      jLastFail[bird.slot * 4] = 0;
+      jLastFail[bird.slot * 4 + 1] = 0;
+    }
+    jStarted[jSp[bird.slot] * J_SITE_KINDS.length + site.kind]++;
+  };
+  /** journal:B — the hand-over from steering to the flown-in final metres: height above the slot. */
+  const journalFinalStart = (bird: WildBird) => {
+    const site = bird.site;
+    if (!site) return;
+    const dy = bird.position.y - (site.slotY[bird.siteSlot] + bird.footOffset);
+    if (jc.finalN === 0 || dy > jc.finalHMax) jc.finalHMax = dy;
+    jc.finalN++;
+    jc.finalHSum += dy;
+    if (dy < -0.5) jc.finalBelow++;
+  };
+  const journalTouchDown = (bird: WildBird) => {
+    const site = bird.site;
+    if (!site) return;
+    const i = bird.slot;
+    jCompleted[jSp[i] * J_SITE_KINDS.length + site.kind]++;
+    const dur = flockTime - jApproachT0[i];
+    jc.approachDone++;
+    jc.approachDurSum += dur;
+    if (dur > jc.approachDurMax) jc.approachDurMax = dur;
+    jDepCause[i] = JC_NONE;
+    if (site.kind === SITE_GROUND) jGroundVia[jVia[i]]++;
+    jVia[i] = JV_OWN;
+  };
+  /** journal:B/D — the one funnel every slot release passes: a departure if standing, else an aborted landing. */
+  const journalRelease = (bird: WildBird, cause: number) => {
+    const sp = jSp[bird.slot];
+    if (bird.perched) {
+      const sat = bird.landedFor;
+      // S: dwell by the kind of surface, and visits cut short of their minimum.
+      const kind = bird.site ? bird.site.kind : 0;
+      jDwellN[kind]++;
+      jDwellSum[kind] += sat;
+      if (sat < J_SHORT_SIT) jDwellShort[kind]++;
+      if (sat >= bird.dwellMin) jDwellMinMet[kind]++;
+      else jEarly[cause]++;
+      jDep[cause]++;
+      jDepSit[cause] += sat;
+      jSitN[sp]++;
+      jSitSum[sp] += sat;
+      if (sat < J_SHORT_SIT) {
+        jDepShort[cause]++;
+        jSitShort[sp]++;
+      }
+      return;
+    }
+    jAbort[cause]++;
+    jAbortSp[sp]++;
+    const site = bird.site;
+    const d = site ? Math.hypot(site.slotX[bird.siteSlot] - bird.position.x, site.slotZ[bird.siteSlot] - bird.position.z) : -1;
+    jEvent(JE_ABORT, bird, -1, bird.position.x, bird.position.y, bird.position.z, J_CAUSES[cause], d);
+  };
+  const journalPlans = (from: number, to: number) => {
+    jPlans[from * 5 + to]++;
+  };
+  /** journal:D/G — a new directive: where it came from, and open a 1 s synchrony window. */
+  const journalDirective = (next: WildlifeDirective) => {
+    if (next.source === "model") jc.model++;
+    else {
+      jc.local++;
+      const reason = typeof next.sourceReason === "string" ? next.sourceReason : "none";
+      jLocalReasons[reason] = (jLocalReasons[reason] ?? 0) + 1;
+    }
+    jSyncPendingT0 = flockTime;
+    jSyncPendingSrc = next.source === "model" ? 1 : 0;
+    for (let k = 0; k < J_NSP; k++) {
+      const id = J_SPECIES[k];
+      jSyncPendingDir[k] = activeDirective.directives[id]?.behavior !== next.directives[id]?.behavior ? 1 : 0;
+    }
+  };
+  /** journal:D — placeBirdAhead() re-placing a bird: `before` at the old spot, then at the new one. */
+  const journalRecycle = (bird: WildBird, before: boolean) => {
+    const p = bird.position;
+    const seen = p.distanceTo(lastCameraPos) < J_POP_RADIUS && inCameraView(p.x, p.y, p.z, 1);
+    if (before) {
+      jc.recycles++;
+      jRecycleSp[jSp[bird.slot]]++;
+      if (bird.landPhase === LAND_LANDED) jc.dropPerched++;
+      else if (bird.landPhase === LAND_APPROACH || bird.landPhase === LAND_FINAL) jc.dropLanding++;
+      if (seen) {
+        jc.vanish++;
+        jEvent(JE_VANISH, bird, -1, p.x, p.y, p.z, J_STATES[jStateOf(bird)], p.distanceTo(lastCameraPos));
+      }
+    } else if (seen) {
+      jc.popIn++;
+      jEvent(JE_POP_IN, bird, -1, p.x, p.y, p.z, "placed_in_view", p.distanceTo(lastCameraPos));
+    }
+  };
+
+  /** Coarse distance to open water: the first ring of 12 probes that hits water. */
+  const jWaterBucketAt = (x: number, z: number): number => {
+    if (lastOpenWater(x, z)) return 0;
+    for (let r = 0; r < J_WATER_RINGS.length; r++) {
+      const rad = J_WATER_RINGS[r];
+      for (let a = 0; a < J_WATER_DIRS; a++) {
+        if (lastOpenWater(x + jWaterCos[a] * rad, z + jWaterSin[a] * rad)) return J_WATER_RING_BUCKET[r];
+      }
+    }
+    return J_WATER_BUCKETS.length - 1;
+  };
+
+  /** A standing bird whose surface is no longer in the world (collider swapped out, crown streamed away, nest unseated). */
+  const jSurfaceGone = (bird: WildBird): boolean => {
+    const site = bird.site;
+    if (!site) return true;
+    if (site.kind === SITE_ROOF) {
+      const c = site.collider;
+      if (!c || !lastGrid) return true;
+      for (const other of collisionCandidates(lastGrid, c.x, c.z)) if (other === c) return false;
+      return true;
+    }
+    if (site.kind === SITE_TREE) {
+      const trees = treePerchGrid();
+      if (!trees) return true;
+      const sx = site.slotX[bird.siteSlot];
+      const sz = site.slotZ[bird.siteSlot];
+      for (const p of trees.get(treeCell(sx, sz)) ?? EMPTY_PERCHES) {
+        if (Math.abs(p.position.x - sx) < 0.3 && Math.abs(p.position.z - sz) < 0.3) return false;
+      }
+      return true;
+    }
+    if (site.kind === SITE_LANDMARK) return !site.perch || !lastPerches.includes(site.perch);
+    if (site.kind === SITE_NEST) {
+      const nest = site.nest;
+      return !nest || !nest.anchored || (nest.anchorKind === SITE_ROOF && !anchorColliderPresent(nest));
+    }
+    return false;
+  };
+
+  /** journal:C — throttled per-bird geometry check: inside a collider, under a deck, below ground, or standing on air. */
+  const journalGeometry = (bird: WildBird, i: number, sp: number, st: number, el: number) => {
+    const p = bird.position;
+    let flags = 0;
+    let gap = 0;
+    if (bird.landPhase === LAND_LANDED) {
+      if (bird.site) {
+        const feet = p.y - bird.footOffset;
+        gap = feet - surfaceBelow(p.x, feet, p.z, true);
+        if (gap > J_GAP) flags |= 16;
+        if (jSurfaceGone(bird)) flags |= 32;
+      }
+    } else {
+      if (lastGrid) {
+        for (const c of collisionCandidates(lastGrid, p.x, p.z)) {
+          if (p.y > c.top || Math.abs(p.x - c.x) > c.halfWidth || Math.abs(p.z - c.z) > c.halfDepth) continue;
+          if (deckSet.has(c)) flags |= p.y >= c.top - J_DECK_DEPTH ? 4 : 8;
+          else if (c.top > 0.3) flags |= c.gap !== undefined ? 2 : 1;
+        }
+      }
+      if (p.y - bird.footOffset < -0.05 || (p.y < WATER_LEVEL + 0.3 && lastOpenWater(p.x, p.z))) flags |= 64;
+    }
+    const prev = jInside[i];
+    jInside[i] = flags;
+    if (flags === 0) return;
+    const cls = st === 8 ? 3 : st === 0 ? 0 : st === 1 ? 1 : 2;
+    if ((flags & 1) !== 0 && cls === 0) {
+      jInsideBeh[jIntent[i]] += el;
+      jc.insideSpeedSum += bird.speed;
+      jc.insideSpeedN++;
+    }
+    for (let k = 0; k < 4; k++) {
+      const bit = 1 << k;
+      if (!(flags & bit)) continue;
+      const idx = (sp * J_NGEO + cls) * 4 + k;
+      jGeoSec[idx] += el;
+      if (!(prev & bit)) {
+        jGeoInc[idx]++;
+        jEvent(JE_INSIDE + k, bird, -1, p.x, p.y, p.z, BIRD_BEHAVIORS[jIntent[i]] ?? "unknown", bird.speed);
+      }
+    }
+    if (flags & 16) {
+      jGapSec[sp] += el;
+      if (!(prev & 16)) {
+        jGapInc[sp]++;
+        jEvent(JE_GAP, bird, -1, p.x, p.y, p.z, J_SITE_KINDS[bird.site?.kind ?? 0], gap);
+      }
+    }
+    if (flags & 32) {
+      jOrphanSec[sp] += el;
+      if (!(prev & 32)) {
+        jOrphanInc[sp]++;
+        jOrphanKind[bird.site?.kind ?? 0]++;
+        jEvent(JE_ORPHAN, bird, -1, p.x, p.y, p.z, J_SITE_KINDS[bird.site?.kind ?? 0], bird.landedFor);
+      }
+    }
+    if (flags & 64) {
+      jc.belowSec += el;
+      if (!(prev & 64)) {
+        jc.belowInc++;
+        jEvent(JE_BELOW, bird, -1, p.x, p.y, p.z, J_STATES[st], p.y);
+      }
+    }
+  };
+
+  /** journal:F — every J_SOCIAL_SAMPLE seconds: spacing in the air, overlap on perches, alone-ness, biggest groups. */
+  const journalSocial = (count: number) => {
+    const n = Math.min(count, birds.length);
+    const r2 = J_ALONE_RADIUS * J_ALONE_RADIUS;
+    for (let i = 0; i < n; i++) {
+      const b = birds[i];
+      if (jIntent[i] === 255) continue;
+      const sp = jSp[i];
+      const air = b.landPhase === LAND_NONE || b.landPhase === LAND_TAKEOFF || b.landPhase === LAND_APPROACH;
+      if (air) {
+        let nn = Infinity;
+        let mate = false;
+        for (let j = 0; j < n; j++) {
+          if (j === i || jIntent[j] === 255) continue;
+          const o = birds[j];
+          const dx = o.position.x - b.position.x;
+          const dz = o.position.z - b.position.z;
+          if (o.landPhase === LAND_NONE || o.landPhase === LAND_TAKEOFF || o.landPhase === LAND_APPROACH) {
+            const dy = o.position.y - b.position.y;
+            const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (d < nn) nn = d;
+          }
+          if (!mate && o.birdId === b.birdId && dx * dx + dz * dz < r2) mate = true;
+        }
+        if (nn < Infinity) {
+          jNnSum[sp] += nn;
+          jNnN[sp]++;
+          if (nn < J_OVERLAP) jOverlapSec[sp] += J_SOCIAL_SAMPLE;
+        }
+        if (J_SOCIAL[sp] && !mate) jAloneSec[sp] += J_SOCIAL_SAMPLE;
+      } else if (b.landPhase === LAND_LANDED) {
+        for (let j = i + 1; j < n; j++) {
+          const o = birds[j];
+          if (o.landPhase !== LAND_LANDED || jIntent[j] === 255) continue;
+          if (Math.abs(o.position.y - b.position.y) >= J_PERCH_OVERLAP) continue;
+          const dh = Math.hypot(o.position.x - b.position.x, o.position.z - b.position.z);
+          if (dh < J_PERCH_OVERLAP) jc.perchOverlapSec += J_SOCIAL_SAMPLE;
+          if (dh < J_PERCH_TIGHT) jc.perchTightSec += J_SOCIAL_SAMPLE;
+        }
+      }
+    }
+    for (const site of sites) {
+      if (!site.active) continue;
+      let landed = 0;
+      for (let k = 0; k < site.capacity; k++) if (site.owners[k]?.landPhase === LAND_LANDED) landed++;
+      if (site.kind === SITE_GROUND) {
+        if (landed > jc.groundGroup) {
+          jc.groundGroup = landed;
+          jc.groundGroupX = site.x;
+          jc.groundGroupZ = site.z;
+          jc.groundGroupT = flockTime;
+        }
+      } else if (landed > jc.surfaceGroup) {
+        jc.surfaceGroup = landed;
+        jc.surfaceGroupKind = site.kind;
+        jc.surfaceGroupX = site.x;
+        jc.surfaceGroupZ = site.z;
+        jc.surfaceGroupT = flockTime;
+      }
+    }
+  };
+
+  /** The once-per-frame journal pass over the active birds (after the simulation step). */
+  const journalTick = (dt: number, playerPos: THREE.Vector3, count: number, resting: boolean) => {
+    jc.sim += dt;
+    jc.birdSec += count * dt;
+    // G: the hero's own context.
+    if (jHeroInit) {
+      const step = Math.hypot(playerPos.x - jHeroX, playerPos.z - jHeroZ);
+      if (step > J_TELEPORT) jc.teleports++;
+      else jc.heroDist += step;
+    }
+    jHeroInit = true;
+    jHeroX = playerPos.x;
+    jHeroZ = playerPos.z;
+    if (ambienceNight) jc.night += dt;
+    else jc.day += dt;
+    if (resting) jc.heroResting += dt;
+    jHeroSampleT -= dt;
+    if (jHeroSampleT <= 0) {
+      jHeroSampleT = J_HERO_SAMPLE;
+      const hx = playerPos.x;
+      const hz = playerPos.z;
+      if (inDhakaPark(hx, hz, 0)) jc.heroPark += J_HERO_SAMPLE;
+      if (inDhakaOpenGround(hx, hz, 0)) jc.heroOpen += J_HERO_SAMPLE;
+      if (lastOpenWater(hx, hz)) jc.heroWater += J_HERO_SAMPLE;
+      if (lastGrid) {
+        let near = 0;
+        for (const c of collisionCandidates(lastGrid, hx, hz)) {
+          if (isRoof(c) && c.top > 3 && Math.hypot(c.x - hx, c.z - hz) < J_DENSE_RADIUS) near++;
+        }
+        if (near >= J_DENSE_MIN) jc.heroDense += J_HERO_SAMPLE;
+      }
+    }
+    // D: close the synchrony window one second after a directive.
+    if (jSyncPendingT0 >= 0 && flockTime - jSyncPendingT0 >= 1) {
+      jTmpN.fill(0);
+      jTmpC.fill(0);
+      for (let i = 0; i < count && i < birds.length; i++) {
+        const sp = jSp[i];
+        jTmpN[sp]++;
+        if (jChangedAt[i] > jSyncPendingT0) jTmpC[sp]++;
+      }
+      const r = jSyncNext;
+      jSyncNext = (jSyncNext + 1) % J_SYNC_RING;
+      jSyncCount = Math.min(J_SYNC_RING, jSyncCount + 1);
+      jSyncT[r] = jSyncPendingT0;
+      jSyncSrc[r] = jSyncPendingSrc;
+      for (let k = 0; k < J_NSP; k++) {
+        const frac = jTmpN[k] > 0 ? jTmpC[k] / jTmpN[k] : Number.NaN;
+        jSyncFrac[r * J_NSP + k] = frac;
+        jSyncDir[r * J_NSP + k] = jSyncPendingDir[k];
+        if (jTmpN[k] > 0) {
+          jSyncSum[k] += frac;
+          jSyncN[k]++;
+        }
+      }
+      jSyncPendingT0 = -1;
+    }
+    jSocialT -= dt;
+    if (jSocialT <= 0) {
+      jSocialT = J_SOCIAL_SAMPLE;
+      journalSocial(count);
+    }
+    jNestWanted.fill(0);
+    for (let i = 0; i < count && i < birds.length; i++) {
+      const intent = jIntent[i];
+      if (intent === 255) continue;
+      const bird = birds[i];
+      const sp = jSp[i];
+      const st = jStateOf(bird);
+      const lp = bird.landPhase;
+      const p = bird.position;
+      const eco = SPECIES_ECOLOGY[bird.birdId];
+      // A
+      jBudget[(sp * J_NBEH + intent) * J_NST + st] += dt;
+      jSrcSec[sp * J_NSRC + jSrc[i]] += dt;
+      jBirdSec[sp] += dt;
+      if (intent === JB_ROOST && bird.activeBehavior === "soar_thermal") jThermalRestSec[sp] += dt;
+      if (bird.startleTimer > 0 && bird.heroMode === HERO_NONE && bird.reaction === REACT_NONE && lp === LAND_NONE) jStartleSec[sp] += dt;
+      // E
+      jEnergySum[sp] += bird.energy * dt;
+      if (bird.energy < jEnergyMin[sp]) jEnergyMin[sp] = bird.energy;
+      if (bird.energy < J_LOW_ENERGY) jLowEnergy[sp] += dt;
+      if (ambienceNight) {
+        if (lp === LAND_LANDED) jNightPerch[sp] += dt;
+        else jNightFly[sp] += dt;
+      } else {
+        jDayAll[sp] += dt;
+        if (lp === LAND_LANDED) jDaySurf[sp] += dt;
+      }
+      if (bird.carrying) jCarrySec[sp * 3 + (bird.carrying === "food" ? 0 : bird.carrying === "twigs" ? 1 : 2)] += dt;
+      if (jSteered[i]) {
+        // C/E: values stashed by the steering pass this frame.
+        const push = jFloorPush[i];
+        if (push > J_FLOOR_PUSH_MIN) {
+          jFloorSec[sp] += dt;
+          jFloorSum[sp] += push * dt;
+          if (push > jFloorMax[sp]) jFloorMax[sp] = push;
+        }
+        if (jRoofFloor[i] > eco.preferredAlt[1]) jFloorAboveBand[sp] += dt;
+        if (lp === LAND_NONE) {
+          jBandFly[sp] += dt;
+          if (p.y > eco.preferredAlt[1]) jBandAbove[sp] += dt;
+          else if (p.y < eco.preferredAlt[0]) jBandBelow[sp] += dt;
+        }
+        if (bird.speed < eco.speedRange[0] * 0.9) jSlow[sp] += dt;
+        else if (bird.speed > eco.speedRange[1] * 1.1) jFast[sp] += dt;
+        if (jSpeedClamp[i]) jSpeedClampSec[sp] += dt;
+        if (jTurnSat[i]) jTurnSatSec[sp] += dt;
+        if (jYClamp[i] === 1) jClampLow[sp] += dt;
+        else if (jYClamp[i] === 2) jClampHigh[sp] += dt;
+      }
+      // B: wants, and why an unserved want is unserved right now. One primary want (roost, forage
+      // or nest) from the intention; loaf is tracked alongside it, from the loaf purpose and kept
+      // after a failed loaf search (which resets loafTimer and so hides the want) until a loaf or
+      // roost approach starts or the intention can no longer loaf.
+      const carryingTwigs = bird.carrying === "twigs";
+      const airborne = lp === LAND_NONE || lp === LAND_TAKEOFF;
+      const busy = (bird.heroMode !== HERO_NONE && bird.heroMode !== HERO_ROOST) || bird.reaction !== REACT_NONE || bird.startleTimer > 0;
+      // Forage and loaf are the two kinds of rest every bird's own rhythm asks for (jPurpose).
+      let want = -1;
+      if (intent === JB_TWIGS && carryingTwigs) want = 3;
+      else if (intent === JB_ROOST) want = 0;
+      else if (jPurpose[i] === PURPOSE_FORAGE) want = 2;
+      for (let w = 0; w < 4; w++) if (w !== 1 && w !== want) jLastFail[i * 4 + w] = 0;
+      const loafCapable = intent !== JB_ROOST && !carryingTwigs;
+      if (!loafCapable) jLastFail[i * 4 + 1] = 0;
+      if (loafCapable && (jPurpose[i] === PURPOSE_LOAF || jLastFail[i * 4 + 1] !== 0)) {
+        jWantSec[sp * 4 + 1] += dt;
+        if (airborne) {
+          const fail = jLastFail[i * 4 + 1];
+          jBlockSec[(sp * 4 + 1) * J_NR + (busy ? JR_GATE_BUSY : fail !== 0 ? fail : bird.perchCooldown > 0 ? JR_GATE_PERCH_COOLDOWN : JR_SEARCHING)] += dt;
+        }
+      }
+      if (want >= 0) {
+        jWantSec[sp * 4 + want] += dt;
+        if (airborne) {
+          const fail = jLastFail[i * 4 + want];
+          const reason = busy ? JR_GATE_BUSY
+            : want === 3 && !nestForBird(bird) ? JR_NO_NEST
+            : want === 2 && ambienceNight ? JR_GATE_NIGHT
+            : fail !== 0 ? fail
+            : bird.perchCooldown > 0 ? JR_GATE_PERCH_COOLDOWN
+            : JR_SEARCHING;
+          jBlockSec[(sp * 4 + want) * J_NR + reason] += dt;
+        }
+      }
+      // B: twig carriers — the nest they steer by (nearest the hero) vs the one they can land on.
+      let steerNest: NestSite | null = null;
+      if (carryingTwigs && bird.activeBehavior === "gather_twigs" && lp === LAND_NONE && !bird.site) {
+        jNestWanted[nests.indexOf(nearestNest(p.x, p.z))] = 1;
+        const landNest = nestForBird(bird);
+        if (!landNest) jc.twigNoNest += dt;
+        if (bird.startleTimer <= 0) {
+          const nest = nearestNest(playerPos.x, playerPos.z);
+          if (Math.hypot(nest.position.x - p.x, nest.position.z - p.z) < 650) {
+            steerNest = nest;
+            if (!nest.anchored) jc.twigSteerUnanchored += dt;
+            else if (landNest !== nest) jc.twigSteerDiffers += dt;
+          }
+        }
+      }
+      // B: water for those that want to skim it.
+      if (intent === JB_SKIM && lp === LAND_NONE) {
+        if (flockTime >= jWaterNext[i]) {
+          jWaterNext[i] = flockTime + J_WATER_SAMPLE;
+          jWaterBucket[i] = jWaterBucketAt(p.x, p.z);
+        }
+        jSkimWant[sp] += dt;
+        const b = jWaterBucket[i];
+        if (b !== 255) jSkimBucketSec[sp * J_WATER_BUCKETS.length + b] += dt;
+      }
+      // E: a goal it keeps not getting closer to.
+      let gid = -1;
+      let gk = 0;
+      let gx = 0;
+      let gz = 0;
+      if (lp === LAND_APPROACH && bird.site) {
+        const s = bird.site;
+        gid = s.id * 64 + bird.siteSlot;
+        gk = s.kind;
+        gx = s.slotX[bird.siteSlot];
+        gz = s.slotZ[bird.siteSlot];
+      } else if (steerNest) {
+        gid = 100_000 + nests.indexOf(steerNest);
+        gk = steerNest.anchored ? 6 : 7;
+        gx = steerNest.position.x;
+        gz = steerNest.position.z;
+      } else if (bird.heroMode === HERO_RACE && race.active && !race.finished) {
+        gid = 200_000;
+        gk = 8;
+        gx = race.x;
+        gz = race.z;
+      }
+      if (gid !== jGoalId[i]) {
+        jGoalId[i] = gid;
+        jGoalBest[i] = Infinity;
+        jGoalBestT[i] = flockTime;
+        jGoalStuck[i] = 0;
+      }
+      if (gid >= 0) {
+        const d = Math.hypot(gx - p.x, gz - p.z);
+        if (d < jGoalBest[i] - J_STUCK_PROGRESS) {
+          jGoalBest[i] = d;
+          jGoalBestT[i] = flockTime;
+          jGoalStuck[i] = 0;
+        } else if (flockTime - jGoalBestT[i] > J_STUCK_SECONDS) {
+          jStuckSec[sp] += dt;
+          jStuckGoal[gk] += dt;
+          if (!jGoalStuck[i]) {
+            jGoalStuck[i] = 1;
+            jStuckInc[sp]++;
+            jEvent(JE_STUCK, bird, -1, p.x, p.y, p.z, J_GOALS[gk], d);
+          }
+        }
+      }
+      // C: throttled, staggered geometry checks.
+      if (flockTime >= jGeoNext[i]) {
+        const el = Math.min(J_GEO_SAMPLE * 2, flockTime - jGeoLast[i]);
+        jGeoLast[i] = flockTime;
+        jGeoNext[i] = flockTime + J_GEO_SAMPLE;
+        journalGeometry(bird, i, sp, st, el);
+      }
+      jPrevState[i] = st;
+      jPrevCarry[i] = bird.carrying ? 1 : 0;
+    }
+    for (let n = 0; n < nests.length; n++) {
+      if (nests[n].anchored) jNest[n * J_NNF + JN_ANCHORED_SEC] += dt;
+      else if (jNestWanted[n]) jNest[n * J_NNF + JN_UNANCHORED_WANTED_SEC] += dt;
+    }
+  };
+
+  const resetJournal = () => {
+    for (const a of jCounters) a.fill(0);
+    jEnergyMin.fill(Infinity);
+    for (const key of Object.keys(jc) as Array<keyof typeof jc>) jc[key] = 0;
+    jc.t0 = flockTime;
+    for (const key of Object.keys(jLocalReasons)) delete jLocalReasons[key];
+    for (const e of jEvents) e.used = false;
+    jEventCursor.fill(0);
+    jEventNextT.fill(0);
+    jSyncNext = 0;
+    jSyncCount = 0;
+    jSyncPendingT0 = -1;
+    jInside.fill(0);
+    jGoalStuck.fill(0);
+    jHeroInit = false;
+  };
+
+  const getJournal = (): NpcJournal => {
+    const r2 = (v: number) => Math.round(v * 100) / 100;
+    const bySpecies = <T,>(f: (k: number) => T): Record<BirdId, T> => {
+      const out = {} as Record<BirdId, T>;
+      for (let k = 0; k < J_NSP; k++) out[J_SPECIES[k]] = f(k);
+      return out;
+    };
+    const named = (names: string[], arr: Float64Array, offset = 0): Record<string, number> => {
+      const out: Record<string, number> = {};
+      for (let k = 0; k < names.length; k++) {
+        const v = arr[offset + k];
+        if (v !== 0) out[names[k]] = r2(v);
+      }
+      return out;
+    };
+    const perPurpose = (arr: Float64Array, sp: number) => {
+      const out: Record<string, Record<string, number>> = {};
+      for (let p = 0; p < 4; p++) {
+        const row = named(J_REASONS, arr, (sp * 4 + p) * J_NR);
+        if (Object.keys(row).length > 0) out[J_PURPOSES[p]] = row;
+      }
+      return out;
+    };
+    const minutes = jc.sim / 60;
+    const plansChangedPairs: Record<string, number> = {};
+    for (let a = 0; a < 5; a++) {
+      for (let b = 0; b < 5; b++) {
+        const v = jPlans[a * 5 + b];
+        if (v !== 0) plansChangedPairs[`${J_PURPOSE_NAMES[a]}→${J_PURPOSE_NAMES[b]}`] = v;
+      }
+    }
+    const intentionChanges: Record<string, Record<string, number>> = {};
+    for (let s = 0; s < J_NSRC; s++) {
+      const row = named(J_INTERRUPTED, jYank, s * J_NINT);
+      if (Object.keys(row).length > 0) intentionChanges[J_SOURCES[s]] = row;
+    }
+    const meanSitSecondsByCause: Record<string, number> = {};
+    for (let c = 0; c < J_NCAUSE; c++) if (jDep[c] > 0) meanSitSecondsByCause[J_CAUSES[c]] = r2(jDepSit[c] / jDep[c]);
+    const recentSync: NpcJournal["churn"]["directiveSynchrony"]["recent"] = [];
+    for (let k = 0; k < jSyncCount; k++) {
+      const r = (jSyncNext - 1 - k + J_SYNC_RING) % J_SYNC_RING;
+      recentSync.push({
+        t: r2(jSyncT[r]),
+        source: jSyncSrc[r] ? "model" : "local",
+        fraction: bySpecies((sp) => {
+          const v = jSyncFrac[r * J_NSP + sp];
+          return Number.isNaN(v) ? null : r2(v);
+        }),
+        directorBehaviourChanged: bySpecies((sp) => jSyncDir[r * J_NSP + sp] === 1),
+      });
+    }
+    const events: NpcJournal["events"] = [];
+    for (let k = 0; k < J_EVENT_KINDS.length; k++) {
+      for (let s = 0; s < J_EVENTS_PER_KIND; s++) {
+        const e = jEvents[k * J_EVENTS_PER_KIND + s];
+        if (!e.used) continue;
+        events.push({
+          t: r2(e.t),
+          ref: e.slot >= 0 ? `b${e.slot}` : e.nest >= 0 ? nests[e.nest].nestId : "",
+          species: e.slot >= 0 ? J_SPECIES[jSp[e.slot]] : null,
+          kind: J_EVENT_KINDS[k],
+          x: r2(e.x),
+          y: r2(e.y),
+          z: r2(e.z),
+          detail: e.detail,
+          value: r2(e.value),
+        });
+      }
+    }
+    events.sort((a, b) => a.t - b.t);
+    const sitesCreated: NpcJournal["blocked"]["sitesCreated"] = {};
+    for (let kind = 1; kind < J_SITE_KINDS.length; kind++) {
+      if (jSitesKind[kind] === 0) continue;
+      sitesCreated[J_SITE_KINDS[kind]] = { count: jSitesKind[kind], capacity: named(J_CAP_BUCKETS, jSitesCap, kind * J_CAP_BUCKETS.length) };
+    }
+    return {
+      version: 1,
+      glossary: {
+        intention: "What the bird is trying to do: its hero-call mode or reaction first, else the director/override/species behaviour (with low energy turning it into roost_perch). Unlike activeBehavior it is NOT swapped to soar_thermal while resting after a failed roost search (see thermalRestSeconds).",
+        timeBudget: "species → intention → actual state → seconds. States: flying (incl. hero calls), approaching (steering to a claimed slot), final_metres (kinematic glide onto it), on_ground/on_roof/on_landmark/in_tree/on_nest_rim (standing), taking_off.",
+        intentSources: "Who set the intention: hero_call, reaction_to_hero (tag/chase/mob/vignettes), low_energy (<24 forces roost_perch), override (group calls, recruitment, director lines/plans), director (the species directive), director_roost_ineligible_default (director said roost but this bird is one of the wakeful one or two per flock that stay up; the rest obey), species_default, night_roost (the bird's own bedtime: at night every bird roosts, each turning in after its own 3–43 s delay, and rising likewise at dawn; director/override behaviours wait for dawn). While a visit is held (approaching or standing) the source that set the visit's intention is kept.",
+        wantSeconds: "Seconds the bird wanted a surface: roost (roost_perch intention: director, night, low energy, override), forage and loaf (the bird's own rest rhythm: its flying bout ran out and it rolled a feeding visit or a sit; any intention can rest, flight-heavy ones less often), nest (gather_twigs carrying twigs). loaf is also kept after a failed loaf search until a sit starts.",
+        secondsByReason: "Of the want seconds, those spent airborne (not standing, not flying to a slot), by the first reason that applies: gate_busy_* (hero call/reaction/startle), no_anchored_nest_within_650m (nest want), gate_night_no_ground_forage, else the last failed search's reason (kept until it succeeds or the want ends), else gate_perch_cooldown, else searching (no failure yet: waiting on the 0.4–0.8 s search timer). gate_land_cooldown_after_visit is no longer produced (the cooldown only biases the next rest towards a sit).",
+        failures: `Failed or deferred searches by purpose and reason. no_search_token: the flock-wide budget (~4 site creations/s) was empty, retried in 0.4–0.8 s. species_roll_declined is no longer produced (the kind of rest is rolled once per bout; a failed forage search falls back to a sit). site_pool_full: all ${MAX_SITES} shared landing sites were in use. no_roof_landmark_or_tree_in_range: nothing with height within range at all. all_roost_candidates_rejected: there were buildings/perches/crowns but every one was filtered (see candidateRejections). slot_blocked_by_perched_hero: a site was made but its only free slots were within 2.6 m of the perched hero.`,
+        candidateRejections: "Per species (the searching bird's), tallies of individual candidates skipped while searching. groundSpot: forage spot probes; groundSlot: slot positions inside a new ground site (pad 1.6 m). roof: colliders within range on the first of makeRoofSite's passes, by first failing filter (plus passed_filters_in_range, and roofs whose slot layout came out empty). landmark: perches within range. tree: crowns within range and each buildTreeSite() result.",
+        sitesCreated: "Landing sites created, by kind, with how many slots each had (capacity buckets). roofSiteLayout: parapetRows = real procedural footprint with rows along the parapets; fallbackDisc = OSM/fallback box where only a central disc of radius 0.3×min half-extent − 0.35 m is used (a 7 m wide roof gets 1 slot).",
+        sitesFullWhenJoining: "Each time a search found an existing site in reach that would serve the purpose but had no free slot (counted once per site per search). When joining fails the bird then spends a search token creating a NEW site, which may sit right next to the full one (a second party on the same lawn) or fail.",
+        skimWater: "Seconds wanting skim_water while flying, binned by the nearest open water found by a coarse probe (12 directions on rings 25–1000 m, every 2 s per bird). The simulation never steers a skimmer toward water: it orbits ahead of the hero unless already over water.",
+        carryingSeconds: "Seconds holding food, twigs or shinies. Twigs go to a nest (rim or the remote timer path); food and shinies are only ever handed on by share_trade (or replaced by the next find), so long food/shinies seconds mean the bird has nowhere to take them.",
+        twigs: "rimDeliveries: twig delivered by landing on an anchored nest's rim. remoteDeliveries: the old timer path (no landing; the twig is credited to the nearest nest, anchored or not). carrierSecondsSteeringToUnanchoredNest: a twig carrier flying toward a hidden, unanchored nest (steering picks the nest nearest the HERO). carrierSecondsSteeringNestDiffersFromLandingNest: steering toward one anchored nest while landing would pick another. carrierSecondsNoAnchoredNestIn650m: no anchored nest within 650 m, so it cannot land to deliver.",
+        nests: "Per nest: seconds anchored, seconds unanchored while some twig carrier's nearest nest was it, anchor searches (every ~3.2 s while not settled), outcomes and failure reasons; heldOnMissingSurface: its roof vanished but the camera was within 450 m or a builder was on it, so it was left in place; cameraGuardSkips: a place was found but within 160 m of the camera.",
+        approaches: "started/completed by species and site kind; aborted by cause (approach and final metres). finalHandover: height above the slot when steering hands over to the kinematic final metres (fromBelow: below the slot by >0.5 m, so it climbs toward the roof edge). plansChangedPairs: from→to purpose when a plan change aborted a landing or sent a sitter away. forage→nest is a success (a twig picked up on the ground; it now flies it to a nest). A held visit never changes purpose under itself, so loaf→forage no longer occurs; pairs now only come from visits that were not held (hero-locked birds). final_timeout_12s keeps its key but the budget is now distance-aware: max(12, 6 + 0.3 × metres out + 0.5 × metres of height) at handover. Approaches give up after 70 s (key approach_timeout_45s kept).",
+        settling: "dwellBySiteKind: completed sits by surface kind (nest_rim = twig deliveries, kept apart from rests), with how many reached the visit's minimum dwell (the first number of the species' REST_HABIT range; 45 s for a roost). endedBeforeMinimumDwellByCause: sits ended early, by cause — only disturbances (hero flush/startle/close pass/low over lawn, hero call, grid swap, recycling, density) should appear. surfaceShare: fraction of day/night bird-seconds standing. restsDue: whole flying bouts (fresh after a completed rest, or drawn when the bird was placed) that ran out in flight, by the rest kind rolled — the short re-arms after a cut-short sit or a given-up search, and seated placements, are not counted; seatedPlacements: birds seated straight onto a site (after a reseed while the world comes in, or a re-placement ahead), by species and forage/loaf/roost; seatedAtStart: how many of those came from a reseed, or the real map arriving within 45 s of one (the rest are churn.seededSettledAhead); forageFellBackToLoaf: a forage search found no ground and the bird looked for a sit instead; groundArrivals: birds that came onto a ground site, by how — ownRest (its own forage search), recruitedAtLanding (called along when a forager made the site), drawnInFromFlight / drawnInFromPerch (an occupied lawn drew one more every 4–7 s, up to a party of 5–8: a ground feeder late in its flying bout within 400 m, or a loafer past its minimum within 300 m that lifted off to join — its departure is churn cause drawn_to_feeders), seated (placed straight onto the lawn, with its party at a start); restSearchesGivenUp: a sit search failed 3 times (it flies a short bout then tries again). queuedIntentions: a held visit whose live intention differed (count), and how it ended: applied when the visit ended naturally, lapsed when the live intention came back first; waits in seconds. staggered: per-bird delays adopting a species' new director behaviour, and before answering a group plan or a call; repeatedPlansIgnored: a plan identical to the last one within 150 s changed nothing; planParticipantsSkippedBusyVisiting: sitters and approaching birds a non-roost plan left alone. spiralDescentSeconds: approach seconds spent circling down because the bird was too high for the glide path. Night: every bird turns in 3–43 s after dusk (sleepTurns counts both turning in and waking), roosts until dawn and is only lifted by a pass within 22 m (15 m startle, 8 m for a perched hero) or a hero call; sleepersWoken counts sleepers that lifted off; a woken one resettles after ~6 s. Target surfaceShare.night ≥ 0.9.",
+        geometry: "Sampled every 0.25 s per bird (seconds are sample-weighted). inside*: bird origin inside a collider's AABB and below its top. Classes: flying (free flight), approaching (steering to a claimed slot), final_metres (flown in from FINAL_RANGE; floor-aware: it climbs before crossing any building between it and the slot), taking_off (climbs clear of boxes just ahead before turning away). Decks: inside_road_deck within 2 m under the deck top, under_road_deck lower. insideBuildingFlyingSecondsByIntention / insideBuildingFlyingMeanSpeed: free-flight building hits by what the bird intended, and its speed there. Free flight has no horizontal obstacle avoidance at all, only the rooftop altitude floor, so these measure how often that floor is outrun. rooftopFloor: altitude target raised by the rooftop clearance (collider top + 10 m, +6 for hero-layered flight, within 12 m of the bird or 28 m ahead); floorAboveBandTopSeconds: the floor itself was above the species' preferred band. altitudeBand: seconds in free flight above/below SPECIES_ECOLOGY.preferredAlt.",
+        perchGap: "Standing birds whose feet are more than 0.6 m above the highest surface under them (same test as getSurfaceDebug). perchOrphaned: standing on a site whose surface left the world (roof collider not in the grid, crown not in the tree grid, landmark perch gone, nest unanchored).",
+        churn: "departuresByCause: standing birds leaving, by what set them off; shortSitsByCause: of those, sits under 5 s. recycles: placeBirdAhead re-placements of flying birds left >820 m away or >360 m behind; popInWithin200mInView / vanishedWithin200mInView: the new/old spot was within 200 m of the camera and inside the approximate chase-camera frustum (both should now be 0: nothing is placed or removed in frame within 600 m). A bird on a surface, landing or lifting off is never recycled for distance: refusedCommitted counts those episodes; it is retired only beyond 1,250 m of the camera and out of frame (retiredWhileSettledOutOfView; droppedWhilePerched/droppedWhileLanding now only count these). deferredInView: a flying bird due for recycling but in frame within 600 m (waits). seededSettledAhead: a re-placed bird seated straight onto a real site 640–840 m ahead (by day 45% of re-placements, at night all, asleep on a roost); it counts in total like any recycle.",
+        intentionChanges: "Each time a bird's intention changed: who changed it → what it was doing at the end of the previous frame (standing on ground/elsewhere, landing, carrying, nothing). Read from the previous frame because a hero call or director line lifts the bird off before the change is seen.",
+        directiveSynchrony: "For each applied directive: the fraction of each species' active birds whose intention changed within 1 s (directorBehaviourChanged: the species' directive behaviour differed from the previous directive).",
+        wellbeing: "energyMean is time-weighted. slow/fast: steered flight below 0.9× / above 1.1× the species speed range. speedClampSeconds: a hero-layered target speed was clamped to its min/max. turnSaturatedSeconds: wanted to turn faster than its max turn rate. stuckOnGoal: same goal (landing slot, twig nest, race target) and no 1 m of progress for 8 s.",
+        social: "Sampled every 0.5 s. nearestNeighbourMeanMetres: 3D, flying birds only. overlappingFlightSeconds: nearest flier under 1.5 m. aloneSeconds: flying with no bird of its own species within 150 m (social species only: flockSize ≥ 4). perchedOverlapPairSeconds: pairs of standing birds within 0.6 m (and 0.6 m in height); perchedTightPairSeconds: within 1 m (a folded bird is ~0.7 m wide, 1.4 m long). Approaching birds count as fliers for spacing.",
+        approximations: "Geometry, perch gap/orphan, crowding and hero-context seconds are sample-weighted (0.25–0.5 s), not exact. slow/fast use the raw species speed range, ignoring the director's speedScale. Roof tallies count only makeRoofSite's first pass; previously_rejected_cache hides the original reason a roof was rejected on an earlier search. rooftopFloor seconds include birds approaching a slot. overDenseBuildings looks only at the hero's own 180 m collider cell. Water distance is a 12-direction ring probe (can miss narrow water between rays). Inside-collider tests use AABBs (a landmark's box is bigger than its dome or tower) and the bird's origin point.",
+        notMeasurable: "No code path exists for: a ground spot rejected for being too close to the hero; an approach aborted because its slot was taken (slots are exclusive) or by an obstacle (approaches never test obstacles); a free-flying bird below 7 m (its height is clamped). These keys are absent rather than zero.",
+      },
+      thresholds: {
+        geometrySampleSeconds: J_GEO_SAMPLE,
+        socialSampleSeconds: J_SOCIAL_SAMPLE,
+        heroSampleSeconds: J_HERO_SAMPLE,
+        waterProbeSeconds: J_WATER_SAMPLE,
+        perchGapMetres: J_GAP,
+        roadDeckDepthMetres: J_DECK_DEPTH,
+        lowEnergy: J_LOW_ENERGY,
+        shortSitSeconds: J_SHORT_SIT,
+        stuckSeconds: J_STUCK_SECONDS,
+        stuckProgressMetres: J_STUCK_PROGRESS,
+        overlapMetres: J_OVERLAP,
+        perchedOverlapMetres: J_PERCH_OVERLAP,
+        perchedTightMetres: J_PERCH_TIGHT,
+        aloneRadiusMetres: J_ALONE_RADIUS,
+        popInRadiusMetres: J_POP_RADIUS,
+        denseBuildingsRadiusMetres: J_DENSE_RADIUS,
+        denseBuildingsMinRoofs: J_DENSE_MIN,
+        floorPushMinMetres: J_FLOOR_PUSH_MIN,
+        heroTeleportMetres: J_TELEPORT,
+        maxSites: MAX_SITES,
+      },
+      context: {
+        simulatedSeconds: r2(jc.sim),
+        activeBirdsMean: jc.sim > 0 ? r2(jc.birdSec / jc.sim) : 0,
+        birdSeconds: bySpecies((sp) => r2(jBirdSec[sp])),
+        heroDistanceMetres: Math.round(jc.heroDist),
+        heroTeleports: jc.teleports,
+        heroSeconds: {
+          overPark: r2(jc.heroPark),
+          overOpenGround: r2(jc.heroOpen),
+          overWater: r2(jc.heroWater),
+          overDenseBuildings: r2(jc.heroDense),
+          resting: r2(jc.heroResting),
+        },
+        skySeconds: { day: r2(jc.day), night: r2(jc.night) },
+        directives: { model: jc.model, local: jc.local, localReasons: { ...jLocalReasons } },
+      },
+      timeBudget: bySpecies((sp) => {
+        const out: Record<string, Record<string, number>> = {};
+        for (let b = 0; b < J_NBEH; b++) {
+          const row = named(J_STATES, jBudget, (sp * J_NBEH + b) * J_NST);
+          if (Object.keys(row).length > 0) out[BIRD_BEHAVIORS[b]] = row;
+        }
+        return out;
+      }),
+      intentSources: bySpecies((sp) => named(J_SOURCES, jSrcSec, sp * J_NSRC)),
+      thermalRestSeconds: bySpecies((sp) => r2(jThermalRestSec[sp])),
+      startledSeconds: bySpecies((sp) => r2(jStartleSec[sp])),
+      blocked: {
+        wantSeconds: bySpecies((sp) => named(J_PURPOSES, jWantSec, sp * 4)),
+        secondsByReason: bySpecies((sp) => perPurpose(jBlockSec, sp)),
+        failures: bySpecies((sp) => perPurpose(jFail, sp)),
+        candidateRejections: {
+          groundSpot: bySpecies((sp) => named(J_GROUND_REJECT, jGroundSpotRej, sp * J_GROUND_REJECT.length)),
+          groundSlot: bySpecies((sp) => named(J_GROUND_REJECT, jGroundSlotRej, sp * J_GROUND_REJECT.length)),
+          roof: bySpecies((sp) => named(J_ROOF_TALLY, jRoofTally, sp * J_ROOF_TALLY.length)),
+          landmark: bySpecies((sp) => named(J_LANDMARK_TALLY, jLandTally, sp * J_LANDMARK_TALLY.length)),
+          tree: bySpecies((sp) => named(J_TREE_TALLY, jTreeTally, sp * J_TREE_TALLY.length)),
+        },
+        sitesCreated,
+        roofSiteLayout: { parapetRows: jc.parapet, fallbackDisc: jc.disc },
+        sitePoolFull: jc.poolFull,
+        sitesFullWhenJoining: jc.joinFull,
+        skimWater: bySpecies((sp) => ({
+          wantSeconds: r2(jSkimWant[sp]),
+          secondsByNearestWater: named(J_WATER_BUCKETS, jSkimBucketSec, sp * J_WATER_BUCKETS.length),
+        })),
+        carryingSeconds: bySpecies((sp) => named(["food", "twigs", "shinies"], jCarrySec, sp * 3)),
+        twigs: {
+          rimDeliveries: jc.twigRim,
+          remoteDeliveries: jc.twigRemote,
+          rimFull: jc.rimFull,
+          carrierSecondsSteeringToUnanchoredNest: r2(jc.twigSteerUnanchored),
+          carrierSecondsSteeringNestDiffersFromLandingNest: r2(jc.twigSteerDiffers),
+          carrierSecondsNoAnchoredNestIn650m: r2(jc.twigNoNest),
+        },
+        nests: nests.map((nest, n) => ({
+          id: nest.nestId,
+          anchoredNow: nest.anchored,
+          kindNow: (nest.anchored ? (nest.anchorKind === SITE_TREE ? "tree" : "roof") : "none") as "roof" | "tree" | "none",
+          counts: named(J_NEST_FIELDS, jNest, n * J_NNF),
+        })),
+        approaches: {
+          startedBySpecies: bySpecies((sp) => named(J_SITE_KINDS, jStarted, sp * J_SITE_KINDS.length)),
+          completedBySpecies: bySpecies((sp) => named(J_SITE_KINDS, jCompleted, sp * J_SITE_KINDS.length)),
+          abortedByCause: named(J_CAUSES, jAbort),
+          abortedBySpecies: bySpecies((sp) => jAbortSp[sp]),
+          durationSeconds: {
+            completed: jc.approachDone,
+            mean: jc.approachDone > 0 ? r2(jc.approachDurSum / jc.approachDone) : 0,
+            max: r2(jc.approachDurMax),
+          },
+          finalHandover: {
+            count: jc.finalN,
+            meanHeightAboveSlot: jc.finalN > 0 ? r2(jc.finalHSum / jc.finalN) : 0,
+            maxHeightAboveSlot: r2(jc.finalHMax),
+            fromBelow: jc.finalBelow,
+          },
+          plansChangedPairs,
+        },
+      },
+      geometry: {
+        insideSeconds: bySpecies((sp) => {
+          const out: Record<string, Record<string, number>> = {};
+          for (let c = 0; c < J_NGEO; c++) {
+            const row = named(J_GEO_KINDS, jGeoSec, (sp * J_NGEO + c) * 4);
+            if (Object.keys(row).length > 0) out[J_GEO_CLASSES[c]] = row;
+          }
+          return out;
+        }),
+        insideBuildingFlyingSecondsByIntention: named(BIRD_BEHAVIORS, jInsideBeh),
+        insideBuildingFlyingMeanSpeed: jc.insideSpeedN > 0 ? r2(jc.insideSpeedSum / jc.insideSpeedN) : null,
+        insideIncidents: bySpecies((sp) => {
+          const out: Record<string, Record<string, number>> = {};
+          for (let c = 0; c < J_NGEO; c++) {
+            const row = named(J_GEO_KINDS, jGeoInc, (sp * J_NGEO + c) * 4);
+            if (Object.keys(row).length > 0) out[J_GEO_CLASSES[c]] = row;
+          }
+          return out;
+        }),
+        rooftopFloor: bySpecies((sp) => ({
+          pushedSeconds: r2(jFloorSec[sp]),
+          meanPushMetres: jFloorSec[sp] > 0 ? r2(jFloorSum[sp] / jFloorSec[sp]) : 0,
+          maxPushMetres: r2(jFloorMax[sp]),
+          floorAboveBandTopSeconds: r2(jFloorAboveBand[sp]),
+        })),
+        altitudeBand: bySpecies((sp) => ({
+          flyingSeconds: r2(jBandFly[sp]),
+          aboveSeconds: r2(jBandAbove[sp]),
+          belowSeconds: r2(jBandBelow[sp]),
+        })),
+        altitudeClampSeconds: bySpecies((sp) => ({ floor7m: r2(jClampLow[sp]), ceiling1140m: r2(jClampHigh[sp]) })),
+        belowGroundOrWater: { seconds: r2(jc.belowSec), incidents: jc.belowInc },
+        perchGap: bySpecies((sp) => ({ seconds: r2(jGapSec[sp]), incidents: jGapInc[sp] })),
+        perchOrphaned: bySpecies((sp) => ({ seconds: r2(jOrphanSec[sp]), incidents: jOrphanInc[sp] })),
+        perchOrphanedBySiteKind: named(J_SITE_KINDS, jOrphanKind),
+      },
+      churn: {
+        heroFlushes: jc.flushes,
+        heroFlushBirds: jc.flushBirds,
+        departuresByCause: named(J_CAUSES, jDep),
+        meanSitSecondsByCause,
+        shortSitsByCause: named(J_CAUSES, jDepShort),
+        sitsBySpecies: bySpecies((sp) => ({
+          count: jSitN[sp],
+          meanSeconds: jSitN[sp] > 0 ? r2(jSitSum[sp] / jSitN[sp]) : 0,
+          shorterThan5s: jSitShort[sp],
+        })),
+        recycles: {
+          total: jc.recycles,
+          perMinute: minutes > 0 ? r2(jc.recycles / minutes) : 0,
+          bySpecies: bySpecies((sp) => jRecycleSp[sp]),
+          popInWithin200mInView: jc.popIn,
+          vanishedWithin200mInView: jc.vanish,
+          droppedWhilePerched: jc.dropPerched,
+          droppedWhileLanding: jc.dropLanding,
+          reseeds: jc.reseeds,
+          retiredWhileSettledOutOfView: jc.retiredSettled,
+          seededSettledAhead: jc.seededSettled,
+          refusedCommitted: jc.recycleRefused,
+          deferredInView: jc.recycleDeferred,
+        },
+        intentionChanges,
+        directiveSynchrony: {
+          meanFractionChangedWithin1s: bySpecies((sp) => (jSyncN[sp] > 0 ? r2(jSyncSum[sp] / jSyncN[sp]) : null)),
+          recent: recentSync,
+        },
+      },
+      wellbeing: bySpecies((sp) => ({
+        energyMean: jBirdSec[sp] > 0 ? r2(jEnergySum[sp] / jBirdSec[sp]) : null,
+        energyMin: Number.isFinite(jEnergyMin[sp]) ? r2(jEnergyMin[sp]) : null,
+        lowEnergySeconds: r2(jLowEnergy[sp]),
+        nightFlyingSeconds: r2(jNightFly[sp]),
+        nightPerchedSeconds: r2(jNightPerch[sp]),
+        slowSeconds: r2(jSlow[sp]),
+        fastSeconds: r2(jFast[sp]),
+        speedClampSeconds: r2(jSpeedClampSec[sp]),
+        turnSaturatedSeconds: r2(jTurnSatSec[sp]),
+        stuckOnGoalSeconds: r2(jStuckSec[sp]),
+        stuckOnGoalIncidents: jStuckInc[sp],
+      })),
+      stuckOnGoalSecondsByGoal: named(J_GOALS, jStuckGoal),
+      social: {
+        nearestNeighbourMeanMetres: bySpecies((sp) => (jNnN[sp] > 0 ? r2(jNnSum[sp] / jNnN[sp]) : null)),
+        overlappingFlightSeconds: bySpecies((sp) => r2(jOverlapSec[sp])),
+        aloneSeconds: bySpecies((sp) => (J_SOCIAL[sp] ? r2(jAloneSec[sp]) : null)),
+        perchedOverlapPairSeconds: r2(jc.perchOverlapSec),
+        perchedTightPairSeconds: r2(jc.perchTightSec),
+        largestGroundGroup: jc.groundGroup > 0
+          ? { count: jc.groundGroup, x: r2(jc.groundGroupX), z: r2(jc.groundGroupZ), t: r2(jc.groundGroupT) }
+          : null,
+        largestSurfaceGroup: jc.surfaceGroup > 0
+          ? { count: jc.surfaceGroup, kind: J_SITE_KINDS[jc.surfaceGroupKind], x: r2(jc.surfaceGroupX), z: r2(jc.surfaceGroupZ), t: r2(jc.surfaceGroupT) }
+          : null,
+      },
+      settling: {
+        dwellBySiteKind: (() => {
+          const out: NpcJournal["settling"]["dwellBySiteKind"] = {};
+          for (let kind = 1; kind < J_SITE_KINDS.length; kind++) {
+            if (jDwellN[kind] === 0) continue;
+            out[J_SITE_KINDS[kind]] = {
+              count: jDwellN[kind],
+              meanSeconds: r2(jDwellSum[kind] / jDwellN[kind]),
+              shorterThan5s: jDwellShort[kind],
+              reachedMinimumDwell: jDwellMinMet[kind],
+            };
+          }
+          return out;
+        })(),
+        endedBeforeMinimumDwellByCause: named(J_CAUSES, jEarly),
+        surfaceShare: bySpecies((sp) => ({
+          day: jDayAll[sp] > 0 ? r2(jDaySurf[sp] / jDayAll[sp]) : null,
+          night: jNightPerch[sp] + jNightFly[sp] > 0 ? r2(jNightPerch[sp] / (jNightPerch[sp] + jNightFly[sp])) : null,
+        })),
+        restsDue: bySpecies((sp) => named(["forage", "loaf"], jRestDue, sp * 2)),
+        seatedPlacements: bySpecies((sp) => named(["forage", "loaf", "roost"], jSeated, sp * 3)),
+        seatedAtStart: jc.seatedAtStart,
+        forageFellBackToLoaf: jc.forageFallback,
+        groundArrivals: named(J_GROUND_VIA, jGroundVia),
+        restSearchesGivenUp: jc.restGiveUp,
+        loafTurnedRoost: jc.roostUpgrades,
+        sleepTurns: jc.sleepTurns,
+        sleepersWoken: jc.sleepWakes,
+        queuedIntentions: {
+          count: jc.qN,
+          applied: jc.qApplied,
+          lapsed: jc.qLapsed,
+          meanWaitSeconds: jc.qApplied + jc.qLapsed > 0 ? r2(jc.qWaitSum / (jc.qApplied + jc.qLapsed)) : 0,
+          maxWaitSeconds: r2(jc.qWaitMax),
+        },
+        staggered: {
+          directorAdoptions: jc.adoptN,
+          adoptionDelayMeanSeconds: jc.adoptN > 0 ? r2(jc.adoptSum / jc.adoptN) : 0,
+          adoptionDelayMaxSeconds: r2(jc.adoptMax),
+          planJoins: jc.planJoinN,
+          planJoinDelayMeanSeconds: jc.planJoinN > 0 ? r2(jc.planDelaySum / jc.planJoinN) : 0,
+          planJoinDelayMaxSeconds: r2(jc.planDelayMax),
+          plansApplied: jc.planApplied,
+          repeatedPlansIgnored: jc.planRepeats,
+          planParticipantsSkippedBusyVisiting: jc.planSkipBusy,
+        },
+        spiralDescentSeconds: r2(jc.spiralSec),
+      },
+      events,
+    };
+  };
+
   const attachModel = (bird: WildBird, template: SpeciesTemplate) => {
     if (bird.model || disposed) return;
     const spec = birdById(bird.birdId);
     const clone = template.scene.clone(true);
+    // Keep in step with `footOffset` (which uses the same seed) so landed feet touch the surface.
     const sizeVariance = 0.94 + seededUnit(bird.seed * 3.1) * 0.14;
     clone.scale.setScalar((spec.wingspan / spec.modelSpan) * 1.28 * sizeVariance);
     bird.group.add(clone);
@@ -972,74 +2864,1499 @@ export function createNpcFlock(
     return best;
   };
 
-  // True when another active bird already holds (or is flying to) a perch within PERCH_SPACING of this spot.
-  const perchSpotTaken = (self: WildBird, count: number, x: number, y: number, z: number): boolean => {
-    for (let i = 0; i < count && i < birds.length; i++) {
-      const other = birds[i];
-      if (other === self || !other.perchPoint) continue;
-      const dx = other.perchPoint.x - x;
-      const dy = other.perchPoint.y - y;
-      const dz = other.perchPoint.z - z;
-      if (dx * dx + dy * dy + dz * dz < PERCH_SPACING * PERCH_SPACING) return true;
+  // ---- Surfaces ----------------------------------------------------------------------------
+  // Every place a bird may stand is found here. Joining a site that already has birds is a cheap
+  // scan of MAX_SITES; creating one spends a search token (about four a second across the whole
+  // flock, plus one per frame for a hero Roost call), so nothing scans the city per bird per frame.
+  let lastGrid: ColliderGrid | null = null;
+  let lastOpenWater: (x: number, z: number) => boolean = () => false;
+  let lastPerches: Perch[] = [];
+  let searchTokens = 2;
+  let heroSearchUsed = false;
+  let nestAnchorTimer = 1.5;
+  let nestAnchorCursor = 0;
+  let deckSource: BuildingCollider[] | null = null;
+  const deckSet = new Set<BuildingCollider>();
+  const gatherSeen = new Set<BuildingCollider>();
+  const nearColliders: BuildingCollider[] = [];
+  const rejectedRoofs = new Set<BuildingCollider>();
+  const EMPTY_PERCHES: Perch[] = [];
+  // The real footprint of a procedural building, read back from its tile's instance matrices:
+  // rotation, half extents, roof height (tin sheets raise it) and the roof furniture boxes.
+  const probe = {
+    cos: 1,
+    sin: 0,
+    hw: 0,
+    hd: 0,
+    top: 0,
+    obstacles: 0,
+    ox: new Float32Array(8),
+    oz: new Float32Array(8),
+    ohw: new Float32Array(8),
+    ohd: new Float32Array(8),
+  };
+  const spot = { x: 0, y: 0, z: 0 };
+
+  const treePerchGrid = () => scene.userData.treePerchGrid as Map<string, Perch[]> | undefined;
+  const treeCell = (x: number, z: number) => `${Math.floor(x / TREE_PERCH_CELL_SIZE)}:${Math.floor(z / TREE_PERCH_CELL_SIZE)}`;
+
+  const refreshDeckSet = () => {
+    const decks = scene.userData.elevatedRoadColliders as BuildingCollider[] | undefined;
+    if (!decks || decks === deckSource) return;
+    deckSource = decks;
+    deckSet.clear();
+    for (const deck of decks) deckSet.add(deck);
+  };
+
+  /** A plain building roof: not a landmark column (domes, bowls), an open plaza, or a road deck. */
+  const isRoof = (c: BuildingCollider) => c.gap === undefined && c.top > 0 && !deckSet.has(c);
+
+  /** Colliders of the 3×3 grid cells round a point (≥180 m each way), deduplicated, into `nearColliders`. */
+  const gatherColliders = (cx: number, cz: number) => {
+    nearColliders.length = 0;
+    if (!lastGrid) return;
+    gatherSeen.clear();
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oz = -1; oz <= 1; oz++) {
+        for (const c of collisionCandidates(lastGrid, cx + ox * COLLISION_CELL_SIZE, cz + oz * COLLISION_CELL_SIZE)) {
+          if (gatherSeen.has(c)) continue;
+          gatherSeen.add(c);
+          nearColliders.push(c);
+        }
+      }
+    }
+  };
+
+  const probeRoof = (c: BuildingCollider): boolean => {
+    probe.obstacles = 0;
+    probe.top = c.top;
+    const tiles = scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined;
+    if (!tiles) return false;
+    for (const tile of tiles) {
+      if (Math.abs(tile.centerX - c.x) > TILE_REACH || Math.abs(tile.centerZ - c.z) > TILE_REACH) continue;
+      const mesh = tile.buildings;
+      if (!mesh) continue;
+      const m = mesh.instanceMatrix.array;
+      const total = Math.floor(m.length / 16);
+      const buildingCount = Math.min(total, (mesh.userData.buildingCount as number | undefined) ?? total);
+      for (let i = 0; i < buildingCount; i++) {
+        const o = i * 16;
+        if (Math.abs(m[o + 12] - c.x) > 0.05 || Math.abs(m[o + 14] - c.z) > 0.05) continue;
+        if (Math.abs(m[o + 13] + m[o + 5] * 0.5 - c.top) > 0.06) continue;
+        const w = Math.hypot(m[o], m[o + 2]);
+        const d = Math.hypot(m[o + 8], m[o + 10]);
+        if (w < 0.5 || d < 0.5) return false;
+        probe.cos = m[o] / w;
+        probe.sin = -m[o + 2] / w;
+        probe.hw = w * 0.5;
+        probe.hd = d * 0.5;
+        // Roof furniture (tin sheets, water tanks, stair heads) follows the buildings in the list.
+        for (let j = buildingCount; j < total; j++) {
+          const f = j * 16;
+          const fh = m[f + 5];
+          if (Math.abs(m[f + 13] - fh * 0.5 - c.top) > 0.08) continue;
+          const dx = m[f + 12] - c.x;
+          const dz = m[f + 14] - c.z;
+          const lx = dx * probe.cos - dz * probe.sin;
+          const lz = dx * probe.sin + dz * probe.cos;
+          if (Math.abs(lx) > probe.hw + 0.5 || Math.abs(lz) > probe.hd + 0.5) continue;
+          const fw = Math.hypot(m[f], m[f + 2]);
+          const fd = Math.hypot(m[f + 8], m[f + 10]);
+          if (fh < 0.6 && fw >= w * 0.9) {
+            probe.top = Math.max(probe.top, c.top + fh);
+          } else if (probe.obstacles < 8) {
+            const n = probe.obstacles++;
+            probe.ox[n] = lx;
+            probe.oz[n] = lz;
+            probe.ohw[n] = fw * 0.5;
+            probe.ohd[n] = fd * 0.5;
+          }
+        }
+        return true;
+      }
     }
     return false;
   };
 
-  // Nearest free roost: an unclaimed landmark perch first, else a per-bird spot on a nearby rooftop.
-  const findNearbyRoofPerch = (
-    grid: ColliderGrid,
-    perches: Perch[],
-    bird: WildBird,
-    count: number,
-    centerX = bird.position.x,
-    centerZ = bird.position.z,
-    maxDist = 175,
-    avoid: THREE.Vector3 | null = null,
-  ): THREE.Vector3 | null => {
-    const x = centerX;
-    const z = centerZ;
-    // Never pick the very spot the (perched) hero sits on.
-    const nearAvoid = (px: number, pz: number) => avoid !== null && Math.hypot(px - avoid.x, pz - avoid.z) < 3;
-    let bestDist = maxDist;
-    let bestPerch: Perch | null = null;
-    for (const perch of perches) {
-      const d = Math.hypot(perch.position.x - x, perch.position.z - z);
-      if (d >= bestDist) continue;
-      if (nearAvoid(perch.position.x, perch.position.z)) continue;
-      if (perchSpotTaken(bird, count, perch.position.x, perch.position.y, perch.position.z)) continue;
-      bestDist = d;
-      bestPerch = perch;
+  /** Inside the probed footprint by `r` and clear of its roof furniture by `r` (local frame). */
+  const probeClear = (lx: number, lz: number, r: number) => {
+    if (Math.abs(lx) > probe.hw - r || Math.abs(lz) > probe.hd - r) return false;
+    for (let n = 0; n < probe.obstacles; n++) {
+      if (Math.abs(lx - probe.ox[n]) < probe.ohw[n] + r && Math.abs(lz - probe.oz[n]) < probe.ohd[n] + r) return false;
     }
-    if (bestPerch) return bestPerch.position.clone();
+    return true;
+  };
 
-    let found = false;
-    let bestX = 0;
-    let bestY = 0;
-    let bestZ = 0;
-    const offsetU = seededUnit(bird.seed * 11.3) * 2 - 1;
-    const offsetV = seededUnit(bird.seed * 17.9) * 2 - 1;
-    for (const collider of collisionCandidates(grid, x, z)) {
-      if (collider.top < 12) continue;
-      // Colliders are axis-aligned boxes around footprints that may be rotated, so stay well inside.
-      // Try the bird's own seeded roof spot, then two mirrored variants if a neighbour already sits there.
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const u = attempt === 1 ? -offsetU : offsetU;
-        const v = attempt === 2 ? -offsetV : offsetV;
-        const px = collider.x + u * collider.halfWidth * 0.35;
-        const pz = collider.z + v * collider.halfDepth * 0.35;
-        const d = Math.hypot(px - x, pz - z);
-        if (d >= bestDist) continue;
-        if (nearAvoid(px, pz)) continue;
-        if (perchSpotTaken(bird, count, px, collider.top, pz)) continue;
-        bestDist = d;
-        bestX = px;
-        bestY = collider.top;
-        bestZ = pz;
-        found = true;
+  const setSlot = (site: LandingSite, k: number, x: number, y: number, z: number, yaw: number) => {
+    site.slotX[k] = x;
+    site.slotY[k] = y;
+    site.slotZ[k] = z;
+    site.slotYaw[k] = yaw;
+  };
+
+  const slotCrowded = (site: LandingSite, n: number, x: number, z: number, min: number) => {
+    for (let k = 0; k < n; k++) {
+      if (Math.hypot(site.slotX[k] - x, site.slotZ[k] - z) < min) return true;
+    }
+    return false;
+  };
+
+  /** Roosters face into the wind; in a calm, a seeded common heading. */
+  const roostYaw = (seed: number) => {
+    const w = FOLIAGE_WIND_TARGET;
+    return Math.hypot(w.x, w.y) > 0.05 ? Math.atan2(w.x, w.y) : seededUnit(seed) * Math.PI * 2;
+  };
+
+  const resetSite = (site: LandingSite, kind: number) => {
+    site.kind = kind;
+    site.collider = null;
+    site.grid = lastGrid;
+    site.perch = null;
+    site.capacity = 0;
+    site.idle = 0;
+    site.inPark = false;
+    site.inOpenGround = false;
+    site.parapet = false;
+    site.owners.fill(null);
+  };
+
+  const buildRoofSite = (site: LandingSite, c: BuildingCollider): boolean => {
+    resetSite(site, SITE_ROOF);
+    site.collider = c;
+    site.x = c.x;
+    site.z = c.z;
+    let n = 0;
+    if (probeRoof(c)) {
+      // A row along each parapet, long edges first, each filled from its middle outwards, every
+      // bird looking out over the street. Stair heads, tanks and the parapet itself are kept clear.
+      site.parapet = true;
+      site.y = probe.top;
+      const inset = 0.75;
+      const longX = probe.hw >= probe.hd;
+      for (let edge = 0; edge < 4 && n < MAX_SITE_SLOTS; edge++) {
+        const alongX = edge < 2 ? longX : !longX;
+        const side = edge % 2 === 0 ? 1 : -1;
+        const half = (alongX ? probe.hw : probe.hd) - inset - 0.35;
+        if (half < 0) continue;
+        const rowCount = Math.floor((half * 2) / ROOF_SLOT_SPACING) + 1;
+        // Outward normal of this edge, in world space.
+        const nlx = alongX ? 0 : side;
+        const nlz = alongX ? side : 0;
+        const nx = nlx * probe.cos + nlz * probe.sin;
+        const nz = -nlx * probe.sin + nlz * probe.cos;
+        const faceYaw = Math.atan2(-nx, -nz);
+        for (let j = 0; j < rowCount && n < MAX_SITE_SLOTS; j++) {
+          let t: number;
+          if (rowCount % 2 === 1) {
+            const step = (j + 1) >> 1;
+            t = (j % 2 === 1 ? step : -step) * ROOF_SLOT_SPACING;
+          } else {
+            const step = (j >> 1) + 0.5;
+            t = (j % 2 === 0 ? step : -step) * ROOF_SLOT_SPACING;
+          }
+          const lx = alongX ? t : side * (probe.hw - inset);
+          const lz = alongX ? side * (probe.hd - inset) : t;
+          if (!probeClear(lx, lz, 0.55)) continue;
+          const wx = c.x + lx * probe.cos + lz * probe.sin;
+          const wz = c.z - lx * probe.sin + lz * probe.cos;
+          if (slotCrowded(site, n, wx, wz, ROOF_SLOT_SPACING * 0.92)) continue;
+          setSlot(site, n++, wx, probe.top, wz, faceYaw + (seededUnit(c.x * 0.37 + n * 5.1) - 0.5) * 0.4);
+        }
+      }
+    } else {
+      // Unknown footprint (an OSM polygon or a fallback box): only a central disc that any
+      // plausible footprint filling this AABB still covers, everyone facing into the wind.
+      site.y = c.top;
+      const radius = Math.min(c.halfWidth, c.halfDepth) * 0.3 - 0.35;
+      const yaw = roostYaw(c.x * 0.013 + c.z * 0.007);
+      const spacing = ROOF_SLOT_SPACING * 1.1;
+      const step = spacing / 1.75;
+      for (let k = 0; k < MAX_SITE_SLOTS; k++) {
+        const r = step * Math.sqrt(k);
+        if (r > radius) break;
+        const a = k * 2.39996;
+        setSlot(site, n++, c.x + Math.cos(a) * r, c.top, c.z + Math.sin(a) * r, yaw + (seededUnit(k * 3.7 + c.z) - 0.5) * 0.35);
+      }
+    }
+    site.capacity = n;
+    if (n === 0) jRoofTally[js.sp * J_ROOF_TALLY.length + (site.parapet ? JRF_PARAPET_EMPTY : JRF_DISC_EMPTY)]++; // journal:B
+    return n > 0;
+  };
+
+  /** Open, dry park lawn or field with no building, trunk or water within `pad` metres. */
+  const groundSpotClear = (x: number, z: number, pad: number): boolean => {
+    // journal:B — each `return false` first tallies its reason.
+    if (!inDhakaPark(x, z, -pad) && !inDhakaOpenGround(x, z, -pad)) {
+      journalGroundReject(JG_OUTSIDE);
+      return false;
+    }
+    if (lastOpenWater(x, z) || lastOpenWater(x + pad, z) || lastOpenWater(x - pad, z)
+      || lastOpenWater(x, z + pad) || lastOpenWater(x, z - pad)) {
+      journalGroundReject(JG_WATER);
+      return false;
+    }
+    if (lastGrid) {
+      for (const c of collisionCandidates(lastGrid, x, z)) {
+        // Open landmark ground (plazas, lawns) and clearings carry no height.
+        if (c.top <= 0.3) continue;
+        if (Math.abs(x - c.x) < c.halfWidth + pad && Math.abs(z - c.z) < c.halfDepth + pad) {
+          journalGroundReject(JG_BUILDING);
+          return false;
+        }
+      }
+    }
+    const trees = treePerchGrid();
+    if (trees) {
+      for (const p of trees.get(treeCell(x, z)) ?? EMPTY_PERCHES) {
+        if (Math.hypot(p.position.x - x, p.position.z - z) < 2.4) {
+          journalGroundReject(JG_TREE);
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  const buildGroundSite = (site: LandingSite, cx: number, cz: number) => {
+    resetSite(site, SITE_GROUND);
+    site.x = cx;
+    site.z = cz;
+    site.inPark = inDhakaPark(cx, cz, 0);
+    site.inOpenGround = inDhakaOpenGround(cx, cz, 0);
+    site.y = site.inPark ? PARK_GROUND_Y : OPEN_GROUND_Y;
+    // A loose sunflower scatter (no grid), every bird facing its own way.
+    const step = GROUND_SLOT_SPACING / 1.75;
+    let n = 0;
+    jGroundCtx = 1; // journal:B — slot-layout rejections tallied apart from spot-search ones
+    for (let k = 0; k < MAX_GROUND_SLOTS * 2 && n < MAX_GROUND_SLOTS; k++) {
+      const r = step * Math.sqrt(k) + (k > 0 ? (seededUnit(cx * 0.1 + k * 1.37) - 0.5) * 0.8 : 0);
+      const a = k * 2.39996 + (seededUnit(cz * 0.1 + k * 2.11) - 0.5) * 0.5;
+      const x = cx + Math.cos(a) * r;
+      const z = cz + Math.sin(a) * r;
+      if (!groundSpotClear(x, z, 1.6)) continue;
+      if (slotCrowded(site, n, x, z, GROUND_SLOT_SPACING * 0.75)) continue;
+      setSlot(site, n++, x, inDhakaPark(x, z, 0) ? PARK_GROUND_Y : OPEN_GROUND_Y, z, seededUnit(k * 7.3 + cx) * Math.PI * 2);
+    }
+    jGroundCtx = 0;
+    js.groundNoSlots = n === 0 ? 1 : 0;
+    site.capacity = n;
+    return n > 0;
+  };
+
+  /** Nearest park lawn or open ground in reach: the clear spot nearest the bird, not a random one. */
+  const findGroundSpot = (cx: number, cz: number, range: number): boolean => {
+    let bestD = Infinity;
+    for (const park of DHAKA_PARKS) {
+      const dx = cx - park.x;
+      const dz = cz - park.z;
+      if (Math.hypot(dx, dz) - Math.max(park.rx, park.rz) > range) continue;
+      // The point of the park's inner 70% nearest the bird, then a few jittered tries round it.
+      let lx = dx * park.cos - dz * park.sin;
+      let lz = dx * park.sin + dz * park.cos;
+      const e = Math.sqrt((lx * lx) / (park.rx * park.rx) + (lz * lz) / (park.rz * park.rz));
+      if (e > 0.7) {
+        lx *= 0.7 / e;
+        lz *= 0.7 / e;
+      }
+      const jitter = Math.min(park.rx, park.rz) * 0.5;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const jx = lx + (attempt === 0 ? 0 : (Math.random() - 0.5) * jitter);
+        const jz = lz + (attempt === 0 ? 0 : (Math.random() - 0.5) * jitter);
+        const wx = park.x + jx * park.cos + jz * park.sin;
+        const wz = park.z - jx * park.sin + jz * park.cos;
+        const d = Math.hypot(wx - cx, wz - cz);
+        if (d <= range) js.groundInRange++; // journal:B
+        if (d > range || d >= bestD) continue;
+        if (!groundSpotClear(wx, wz, 4)) continue;
+        bestD = d;
+        spot.x = wx;
+        spot.z = wz;
         break;
       }
     }
-    return found ? new THREE.Vector3(bestX, bestY, bestZ) : null;
+    for (const ground of DHAKA_OPEN_GROUNDS) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const wx = clamp(cx, ground.minX + 30, ground.maxX - 30) + (attempt === 0 ? 0 : (Math.random() - 0.5) * 120);
+        const wz = clamp(cz, ground.minZ + 30, ground.maxZ - 30) + (attempt === 0 ? 0 : (Math.random() - 0.5) * 120);
+        const d = Math.hypot(wx - cx, wz - cz);
+        if (d <= range) js.groundInRange++; // journal:B
+        if (d > range || d >= bestD) continue;
+        if (!groundSpotClear(wx, wz, 4)) continue;
+        bestD = d;
+        spot.x = wx;
+        spot.z = wz;
+        break;
+      }
+    }
+    return bestD < Infinity;
+  };
+
+  const treePerchTaken = (perch: Perch) => {
+    for (const site of sites) {
+      if (!site.active || site.kind !== SITE_TREE) continue;
+      for (let k = 0; k < site.capacity; k++) {
+        if (Math.abs(site.slotX[k] - perch.position.x) < 0.3 && Math.abs(site.slotZ[k] - perch.position.z) < 0.3) return true;
+      }
+    }
+    return false;
+  };
+
+  const nearWater = (x: number, z: number) => (
+    lastOpenWater(x + 14, z) || lastOpenWater(x - 14, z) || lastOpenWater(x, z + 14) || lastOpenWater(x, z - 14)
+  );
+
+  /** A point inside a building collider's box, below its top (road decks and landmark colliders aside). */
+  const insideBuildingBox = (x: number, y: number, z: number): boolean => {
+    if (!lastGrid) return false;
+    for (const c of collisionCandidates(lastGrid, x, z)) {
+      if (y >= c.top || c.top <= 0.3 || c.gap !== undefined || deckSet.has(c)) continue;
+      if (Math.abs(x - c.x) <= c.halfWidth && Math.abs(z - c.z) <= c.halfDepth) return true;
+    }
+    return false;
+  };
+
+  /**
+   * A stand of tree crowns, one bird per crown (real crown tops from the tile builder). A crown
+   * whose top lies inside a building's box (a tree drawn through a building) is never a slot.
+   */
+  const buildTreeSite = (site: LandingSite, cx: number, cz: number, range: number, wantWater: boolean): boolean => {
+    const trees = treePerchGrid();
+    if (!trees) {
+      // journal:B
+      jTreeTally[js.sp * J_TREE_TALLY.length]++;
+      js.treeResult = JR_NO_TREE;
+      return false;
+    }
+    let first: Perch | null = null;
+    let bestScore = Infinity;
+    let jInRange = 0;
+    const cellX = Math.floor(cx / TREE_PERCH_CELL_SIZE);
+    const cellZ = Math.floor(cz / TREE_PERCH_CELL_SIZE);
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oz = -1; oz <= 1; oz++) {
+        for (const p of trees.get(`${cellX + ox}:${cellZ + oz}`) ?? EMPTY_PERCHES) {
+          if (p.position.y < 4) continue;
+          const d = Math.hypot(p.position.x - cx, p.position.z - cz);
+          if (d > range) continue;
+          jInRange++; // journal:B
+          const score = d + (wantWater && !nearWater(p.position.x, p.position.z) ? 400 : 0);
+          if (score >= bestScore || treePerchTaken(p) || insideBuildingBox(p.position.x, p.position.y, p.position.z)) continue;
+          bestScore = score;
+          first = p;
+        }
+      }
+    }
+    // journal:B — crowns in reach, and what this call came to.
+    jTreeTally[js.sp * J_TREE_TALLY.length + 1] += jInRange;
+    js.treeInRange += jInRange;
+    if (!first || (wantWater && bestScore > range)) {
+      const result = !first ? (jInRange === 0 ? JR_NO_TREE : JR_TREES_TAKEN) : JR_NO_TREE_WATER;
+      jTreeTally[js.sp * J_TREE_TALLY.length + (result === JR_NO_TREE ? 2 : result === JR_TREES_TAKEN ? 3 : 4)]++;
+      js.treeResult = result;
+      return false;
+    }
+    jTreeTally[js.sp * J_TREE_TALLY.length + 5]++;
+    resetSite(site, SITE_TREE);
+    site.perch = first;
+    site.x = first.position.x;
+    site.y = first.position.y;
+    site.z = first.position.z;
+    let n = 0;
+    setSlot(site, n++, first.position.x, first.position.y, first.position.z, seededUnit(first.position.x) * Math.PI * 2);
+    const fx = Math.floor(first.position.x / TREE_PERCH_CELL_SIZE);
+    const fz = Math.floor(first.position.z / TREE_PERCH_CELL_SIZE);
+    for (let ox = -1; ox <= 1 && n < MAX_TREE_SLOTS; ox++) {
+      for (let oz = -1; oz <= 1 && n < MAX_TREE_SLOTS; oz++) {
+        for (const p of trees.get(`${fx + ox}:${fz + oz}`) ?? EMPTY_PERCHES) {
+          if (n >= MAX_TREE_SLOTS) break;
+          if (p === first || p.position.y < 4) continue;
+          if (Math.hypot(p.position.x - first.position.x, p.position.z - first.position.z) > 26) continue;
+          if (slotCrowded(site, n, p.position.x, p.position.z, 1.4) || treePerchTaken(p)) continue;
+          if (insideBuildingBox(p.position.x, p.position.y, p.position.z)) continue;
+          setSlot(site, n++, p.position.x, p.position.y, p.position.z, seededUnit(p.position.z) * Math.PI * 2);
+        }
+      }
+    }
+    site.capacity = n;
+    return true;
+  };
+
+  /** A landmark's own seated perch; a short row beside it only where it sits on a flat top. */
+  const buildLandmarkSite = (site: LandingSite, perch: Perch) => {
+    resetSite(site, SITE_LANDMARK);
+    site.perch = perch;
+    const p = perch.position;
+    site.x = p.x;
+    site.y = p.y;
+    site.z = p.z;
+    let n = 0;
+    setSlot(site, n++, p.x, p.y, p.z, perch.heading);
+    let flat = false;
+    if (lastGrid) {
+      for (const c of collisionCandidates(lastGrid, p.x, p.z)) {
+        if (
+          Math.abs(c.top - p.y) < 0.3
+          && Math.abs(p.x - c.x) < c.halfWidth - 4
+          && Math.abs(p.z - c.z) < c.halfDepth - 4
+        ) flat = true;
+      }
+    }
+    if (flat) {
+      const rx = Math.cos(perch.heading);
+      const rz = -Math.sin(perch.heading);
+      for (let j = 1; j <= 2; j++) {
+        for (const s of [1, -1]) setSlot(site, n++, p.x + rx * s * j * ROOF_SLOT_SPACING, p.y, p.z + rz * s * j * ROOF_SLOT_SPACING, perch.heading);
+      }
+    }
+    site.capacity = n;
+  };
+
+  const siteOccupancy = (site: LandingSite) => {
+    let n = 0;
+    for (let k = 0; k < site.capacity; k++) if (site.owners[k]) n++;
+    return n;
+  };
+
+  /** A free slot beside this bird's own kind if any are there already, else the next in order. */
+  const freeSlotFor = (site: LandingSite, bird: WildBird, avoidX: number, avoidZ: number, avoidR: number): number => {
+    let cx = 0;
+    let cz = 0;
+    let same = 0;
+    for (let k = 0; k < site.capacity; k++) {
+      const o = site.owners[k];
+      if (o && o.birdId === bird.birdId) {
+        cx += site.slotX[k];
+        cz += site.slotZ[k];
+        same++;
+      }
+    }
+    if (same > 0) {
+      cx /= same;
+      cz /= same;
+    }
+    let best = -1;
+    let bestScore = Infinity;
+    for (let k = 0; k < site.capacity; k++) {
+      if (site.owners[k]) continue;
+      if (avoidR > 0 && Math.hypot(site.slotX[k] - avoidX, site.slotZ[k] - avoidZ) < avoidR) continue;
+      const score = same > 0 ? Math.hypot(site.slotX[k] - cx, site.slotZ[k] - cz) : k;
+      if (score < bestScore) {
+        bestScore = score;
+        best = k;
+      }
+    }
+    return best;
+  };
+
+  /** `cause` only labels the release for the journal (JC_*). */
+  const releaseSlot = (bird: WildBird, cause = JC_NONE) => {
+    const site = bird.site;
+    if (site && bird.siteSlot >= 0) {
+      // journal:B/D
+      journalRelease(bird, cause);
+      jVia[bird.slot] = JV_OWN;
+    }
+    if (site && bird.siteSlot >= 0 && site.owners[bird.siteSlot] === bird) site.owners[bird.siteSlot] = null;
+    bird.site = null;
+    bird.siteSlot = -1;
+    bird.sitePurpose = PURPOSE_NONE;
+    if (bird.landPhase === LAND_APPROACH || bird.landPhase === LAND_FINAL) bird.landPhase = LAND_NONE;
+  };
+
+  /** True while trySeedSettled() is claiming: claimSlot then starts no approach. */
+  let seatingBird = false;
+  const claimSlot = (bird: WildBird, site: LandingSite, k: number, purpose: number) => {
+    releaseSlot(bird);
+    site.owners[k] = bird;
+    site.idle = 0;
+    bird.site = site;
+    bird.siteSlot = k;
+    bird.sitePurpose = purpose;
+    if (seatingBird) {
+      // A re-placement is seated straight onto the slot (touchDown follows): no approach.
+      bird.visitBehavior = bird.intent;
+    } else if (bird.landPhase === LAND_NONE) {
+      bird.landPhase = LAND_APPROACH;
+      bird.phaseTime = 0;
+      // A visit is a commitment: this intention is held until the visit ends.
+      bird.visitBehavior = bird.intent;
+      journalApproachStart(bird, site); // journal:B
+    }
+  };
+
+  /**
+   * Leave the surface (or abort a landing) with a short flap-up instead of a teleport. With an
+   * `awayX/Z` (the hero), the bird lifts off away from it.
+   */
+  const takeOff = (bird: WildBird, cooldown: number, awayX = Number.NaN, awayZ = Number.NaN, cause = JC_NONE) => {
+    const wasLanded = bird.landPhase === LAND_LANDED;
+    // A landing aborted while still flying fast just carries on flying.
+    const wasDown = wasLanded || (bird.landPhase === LAND_FINAL && bird.speed < 9);
+    const purpose = bird.sitePurpose;
+    if (wasLanded && bird.sleeping) jc.sleepWakes++; // journal:S — a sleeper lifted off (flush, call, map swap)
+    if (purpose === PURPOSE_FORAGE || purpose === PURPOSE_LOAF || purpose === PURPOSE_ROOST) {
+      // A rest that ran its course starts a fresh flying bout; one cut short (a flush, a call)
+      // leaves the bird wanting to settle again soon.
+      const done = wasLanded && bird.landedFor >= bird.dwellMin;
+      bird.loafTimer = done ? activeBout(bird) : 8 + seededUnit(bird.seed * 2.3 + flockTime) * 22;
+      bird.fullBout = done;
+      if (purpose === PURPOSE_FORAGE && wasLanded) bird.landCooldown = Math.max(bird.landCooldown, 40 + seededUnit(bird.seed * 1.9 + flockTime) * 50);
+    }
+    if (wasLanded) bird.landPhase = LAND_FINAL;
+    // journal:B/D — `perched` is still set here, so the journal tells a departure from an abort.
+    releaseSlot(bird, cause);
+    bird.perched = false;
+    bird.takeoffDelay = 0;
+    bird.perchCooldown = Math.max(bird.perchCooldown, cooldown);
+    bird.hopT = -1;
+    bird.peckT = -1;
+    bird.walkX = 0;
+    bird.walkZ = 0;
+    if (!wasDown) return;
+    bird.landPhase = LAND_TAKEOFF;
+    bird.phaseTime = 0;
+    if (!Number.isNaN(awayX)) {
+      const dx = bird.position.x - awayX;
+      const dz = bird.position.z - awayZ;
+      if (dx * dx + dz * dz > 0.01) bird.yaw = wrapAngle(Math.atan2(-dx, -dz) + (Math.random() - 0.5) * 0.9);
+    }
+    if (wasLanded) bird.speed = 0.5;
+    bird.verticalSpeed = Math.max(bird.verticalSpeed, 4.5);
+  };
+
+  /**
+   * Everyone standing on `site` lifts off within a moment of each other (a flush or a move-on).
+   * `respectDwell`: a party moving on takes only those that have sat their own minimum and are
+   * most of the way (PARTY_LEAVE_SHARE) through their own visit; the rest feed on, so a lawn
+   * turns over in parts instead of emptying at once.
+   */
+  const departSite = (site: LandingSite, minLanded: number, spread: number, cause = JC_NONE, respectDwell = false) => {
+    for (let k = 0; k < site.capacity; k++) {
+      const o = site.owners[k];
+      if (!o || o.landPhase !== LAND_LANDED || o.landedFor < minLanded || o.takeoffDelay > 0) continue;
+      if (respectDwell && (
+        o.landedFor < o.dwellMin || o.sitePurpose !== PURPOSE_FORAGE
+        || o.landedFor < (o.landedFor + o.landTimer) * PARTY_LEAVE_SHARE
+      )) continue;
+      if (o.heroMode === HERO_ROOST) continue;
+      o.takeoffDelay = 0.02 + Math.random() * spread;
+      jDepCause[o.slot] = cause; // journal:D
+    }
+  };
+
+  const allocSite = (): LandingSite | null => {
+    for (const site of sites) if (!site.active) return site;
+    return null;
+  };
+
+  const roofSiteFor = (c: BuildingCollider) => {
+    for (const site of sites) if (site.active && site.collider === c) return true;
+    return false;
+  };
+
+  const landmarkSiteFor = (perch: Perch) => {
+    for (const site of sites) if (site.active && site.kind === SITE_LANDMARK && site.perch === perch) return true;
+    return false;
+  };
+
+  const makeRoofSite = (
+    site: LandingSite, cx: number, cz: number, range: number, minTop: number, maxTop: number, preferTop: number,
+    wantWater = false,
+  ): boolean => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      gatherColliders(cx, cz);
+      let best: BuildingCollider | null = null;
+      let bestScore = Infinity;
+      for (const c of nearColliders) {
+        if (!isRoof(c) || c.top < minTop || c.top > maxTop || rejectedRoofs.has(c)) {
+          if (attempt === 0) journalRoofCandidate(c, cx, cz, range, minTop, maxTop); // journal:B
+          continue;
+        }
+        if (Math.min(c.halfWidth, c.halfDepth) < 3.5) {
+          if (attempt === 0) journalRoofCandidate(c, cx, cz, range, minTop, maxTop); // journal:B
+          continue;
+        }
+        const d = Math.hypot(c.x - cx, c.z - cz);
+        if (d > range) continue;
+        if (attempt === 0) {
+          // journal:B
+          js.roofInRange++;
+          jRoofTally[js.sp * J_ROOF_TALLY.length + JRF_PASSED]++;
+        }
+        let score = d + Math.abs(c.top - preferTop) * 0.4;
+        if (score >= bestScore) continue;
+        // Kingfishers: a roof edge over the water beats a nearer one inland.
+        if (wantWater && !nearWater(c.x, c.z)) score += 150;
+        if (score >= bestScore) continue;
+        if (roofSiteFor(c)) {
+          if (attempt === 0) jRoofTally[js.sp * J_ROOF_TALLY.length + JRF_TAKEN]++; // journal:B
+          continue;
+        }
+        bestScore = score;
+        best = c;
+      }
+      if (!best) return false;
+      if (buildRoofSite(site, best)) return true;
+      if (rejectedRoofs.size > 2_000) rejectedRoofs.clear();
+      rejectedRoofs.add(best);
+    }
+    return false;
+  };
+
+  const makeLandmarkSite = (site: LandingSite, cx: number, cz: number, range: number, avoidX: number, avoidZ: number, avoidR: number) => {
+    let best: Perch | null = null;
+    let bestD = range;
+    for (const perch of lastPerches) {
+      const d = Math.hypot(perch.position.x - cx, perch.position.z - cz);
+      if (d < range) {
+        // journal:B — perches in reach and why they don't serve (pure re-checks).
+        js.landmarkInRange++;
+        jLandTally[js.sp * J_LANDMARK_TALLY.length]++;
+        if (perch.position.y < 6) jLandTally[js.sp * J_LANDMARK_TALLY.length + 1]++;
+        else if (landmarkSiteFor(perch)) jLandTally[js.sp * J_LANDMARK_TALLY.length + 2]++;
+      }
+      if (d >= bestD || perch.position.y < 6 || landmarkSiteFor(perch)) continue;
+      // A landmark whose only spot is under the (perched) hero has no room.
+      if (avoidR > 0 && Math.hypot(perch.position.x - avoidX, perch.position.z - avoidZ) < avoidR) {
+        const flat = lastGrid !== null && collisionCandidates(lastGrid, perch.position.x, perch.position.z)
+          .some((c) => Math.abs(c.top - perch.position.y) < 0.3);
+        if (!flat) {
+          jLandTally[js.sp * J_LANDMARK_TALLY.length + 3]++; // journal:B
+          continue;
+        }
+      }
+      bestD = d;
+      best = perch;
+    }
+    if (!best) return false;
+    buildLandmarkSite(site, best);
+    return true;
+  };
+
+  const activateSite = (site: LandingSite) => {
+    site.active = true;
+    site.idle = 0;
+    journalSiteCreated(site); // journal:B
+    return site;
+  };
+
+  /** Make a new site for this bird's purpose, species by species (kites up high, kingfishers by water). */
+  const createSite = (
+    bird: WildBird, purpose: number, cx: number, cz: number, range: number, avoidX: number, avoidZ: number, avoidR: number,
+  ): LandingSite | null => {
+    journalSeekReset(); // journal:B
+    js.sp = jSp[bird.slot];
+    const site = allocSite();
+    if (!site) {
+      // journal:B
+      js.pool = 1;
+      jc.poolFull++;
+      return null;
+    }
+    const species = bird.birdId;
+    if (purpose === PURPOSE_FORAGE) {
+      if (species === "machhranga") return buildTreeSite(site, cx, cz, Math.min(range, 240), true) ? activateSite(site) : null;
+      if (species === "tiya" && Math.random() < 0.6 && buildTreeSite(site, cx, cz, Math.min(range, 240), false)) return activateSite(site);
+      if (findGroundSpot(cx, cz, range) && buildGroundSite(site, spot.x, spot.z)) return activateSite(site);
+      return null;
+    }
+    if (species === "chil") {
+      // Kites take the tallest thing about: a landmark, else a roof (most of Dhaka's are 12–30 m,
+      // so the floor is 12 m and taller ones score better), else a crown.
+      if (makeLandmarkSite(site, cx, cz, range * 1.5, avoidX, avoidZ, avoidR)) return activateSite(site);
+      if (makeRoofSite(site, cx, cz, range * 1.5, CHIL_MIN_ROOF, 400, 60)) return activateSite(site);
+      return buildTreeSite(site, cx, cz, range, false) ? activateSite(site) : null;
+    }
+    if (species === "machhranga") {
+      if (buildTreeSite(site, cx, cz, range, true)) return activateSite(site);
+      return makeRoofSite(site, cx, cz, range, 6, 30, 12, true) ? activateSite(site) : null;
+    }
+    if (species === "tiya" && buildTreeSite(site, cx, cz, range, false)) return activateSite(site);
+    if (makeRoofSite(site, cx, cz, range, 8, 90, 22)) return activateSite(site);
+    if (makeLandmarkSite(site, cx, cz, range, avoidX, avoidZ, avoidR)) return activateSite(site);
+    return buildTreeSite(site, cx, cz, range, false) ? activateSite(site) : null;
+  };
+
+  const siteServes = (site: LandingSite, bird: WildBird, purpose: number) => {
+    if (purpose === PURPOSE_FORAGE) {
+      if (site.kind === SITE_GROUND) return !ambienceNight && GROUND_FORAGE_CHANCE[bird.birdId] > 0;
+      return site.kind === SITE_TREE && (bird.birdId === "tiya" || bird.birdId === "machhranga");
+    }
+    if (purpose !== PURPOSE_ROOST && purpose !== PURPOSE_LOAF) return false;
+    if (site.kind === SITE_GROUND || site.kind === SITE_NEST) return false;
+    if (bird.birdId === "chil") return site.kind !== SITE_ROOF || site.y >= CHIL_MIN_ROOF;
+    if (bird.birdId === "machhranga") return site.kind === SITE_TREE || (site.kind === SITE_ROOF && site.y <= 30);
+    return true;
+  };
+
+  /**
+   * Join the best site that already has room in reach; ones with birds on them win, its own kind
+   * most of all. Kites keep to themselves (and the small birds keep away from kites).
+   */
+  const joinSite = (
+    bird: WildBird, purpose: number, cx: number, cz: number, range: number, avoidX: number, avoidZ: number, avoidR: number,
+  ): boolean => {
+    let best: LandingSite | null = null;
+    let bestSlot = -1;
+    let bestScore = Infinity;
+    const isKite = bird.birdId === "chil";
+    // Robins and kingfishers roost alone or as a pair; the social species crowd in.
+    const solitaryRoost = purpose === PURPOSE_ROOST && SPECIES_ECOLOGY[bird.birdId].flockSize <= 2;
+    for (const site of sites) {
+      if (!site.active || !siteServes(site, bird, purpose)) continue;
+      const d = Math.hypot(site.x - cx, site.z - cz);
+      if (d > range) continue;
+      let same = 0;
+      let other = 0;
+      let mixedWithKite = false;
+      for (let s = 0; s < site.capacity; s++) {
+        const o = site.owners[s];
+        if (!o) continue;
+        if (o.birdId === bird.birdId) same++;
+        else {
+          other++;
+          if (isKite || o.birdId === "chil") mixedWithKite = true;
+        }
+      }
+      if (mixedWithKite) continue;
+      if (solitaryRoost && (other > 0 || same >= 2)) continue;
+      const k = freeSlotFor(site, bird, avoidX, avoidZ, avoidR);
+      if (k < 0) {
+        jc.joinFull++; // journal:B — a site that would serve, in reach, with no free slot
+        continue;
+      }
+      const score = d - 70 * same - 30 * other;
+      if (score < bestScore) {
+        bestScore = score;
+        best = site;
+        bestSlot = k;
+      }
+    }
+    if (!best) return false;
+    claimSlot(bird, best, bestSlot, purpose);
+    return true;
+  };
+
+  /**
+   * A new site draws company: a forager's party (its own kind from further, a couple of other
+   * ground feeders from close by), or — for the social species — mates of its own kind to a sit or
+   * a roost. Only birds whose own flying bout is nearly over (or who want to roost) come along, so
+   * this is a call answered, not a plan imposed; their intentions are untouched.
+   */
+  const recruitTo = (site: LandingSite, leader: WildBird, count: number, purpose: number) => {
+    const forage = purpose === PURPOSE_FORAGE;
+    if (!forage && SPECIES_ECOLOGY[leader.birdId].flockSize < 4) return;
+    const cap = forage ? 6 : 4;
+    let same = 0;
+    let mixed = 0;
+    for (let i = 0; i < count && i < birds.length && same + mixed < cap; i++) {
+      const b = birds[i];
+      if (b === leader || b.site || b.landPhase !== LAND_NONE || b.carrying === "twigs") continue;
+      if (b.heroMode !== HERO_NONE || b.reaction !== REACT_NONE || b.startleTimer > 0 || b.perchCooldown > 0) continue;
+      if (purpose === PURPOSE_ROOST ? b.intent !== "roost_perch" : b.loafTimer > (forage ? 30 : 20) || b.intent === "roost_perch") continue;
+      const isSame = b.birdId === leader.birdId;
+      if (!isSame && (!forage || site.kind !== SITE_GROUND || mixed >= 2 || GROUND_FORAGE_CHANCE[b.birdId] < 0.5)) continue;
+      const d = Math.hypot(b.position.x - leader.position.x, b.position.z - leader.position.z);
+      if (d > (isSame ? 320 : 150)) continue;
+      const k = freeSlotFor(site, b, 0, 0, 0);
+      if (k < 0) return;
+      b.loafTimer = 0;
+      b.restKind = forage ? PURPOSE_FORAGE : PURPOSE_LOAF;
+      claimSlot(b, site, k, purpose);
+      jVia[b.slot] = JV_RECRUITED; // journal:S
+      if (isSame) same++;
+      else mixed++;
+    }
+  };
+
+  const nestForBird = (bird: WildBird): NestSite | null => {
+    let best: NestSite | null = null;
+    let bestD = 650;
+    for (const nest of nests) {
+      if (!nest.anchored) continue;
+      const d = Math.hypot(nest.position.x - bird.position.x, nest.position.z - bird.position.z);
+      if (d < bestD) {
+        bestD = d;
+        best = nest;
+      }
+    }
+    return best;
+  };
+
+  /** Find (or join) somewhere to land for `purpose`; on failure, fall back to flying as before. */
+  const seekSite = (bird: WildBird, purpose: number, playerPos: THREE.Vector3, resting: boolean, count: number) => {
+    bird.searchCooldown = 0.4 + Math.random() * 0.4;
+    if (purpose === PURPOSE_NEST) {
+      const nest = nestForBird(bird);
+      if (!nest) {
+        journalSeekFail(bird, purpose, JR_NO_NEST); // journal:B
+        return;
+      }
+      const k = freeSlotFor(nest.site, bird, 0, 0, 0);
+      // A full rim: circle until a builder leaves.
+      if (k >= 0) {
+        claimSlot(bird, nest.site, k, purpose);
+        journalSeekOk(bird, purpose); // journal:B
+      } else {
+        bird.searchCooldown = 1.5;
+        // journal:B
+        journalSeekFail(bird, purpose, JR_RIM_FULL);
+        jc.rimFull++;
+        journalNest(nest, JN_RIM_FULL);
+      }
+      return;
+    }
+    let cx = bird.position.x;
+    let cz = bird.position.z;
+    // Create within the old reach; join from further (company is worth a longer flight). Each
+    // failed rest search widens the next one.
+    const widen = 1 + Math.min(bird.restMisses, 3) * 0.4;
+    let range = (purpose === PURPOSE_FORAGE ? 420 : purpose === PURPOSE_LOAF ? 200 : 240) * widen;
+    let joinRange = (purpose === PURPOSE_FORAGE ? JOIN_RANGE_FORAGE : purpose === PURPOSE_LOAF ? JOIN_RANGE_LOAF
+      : SPECIES_ECOLOGY[bird.birdId].flockSize <= 2 ? SOLITARY_ROOST_JOIN_RANGE : JOIN_RANGE_ROOST) * widen;
+    let avoidX = 0;
+    let avoidZ = 0;
+    let avoidR = 0;
+    const heroCall = bird.heroMode === HERO_ROOST;
+    const closeBy = heroCall && resting && bird.heroSlot < 4;
+    if (heroCall) {
+      // Roost near the hero; when the hero is itself perched, the first few settle close by,
+      // round a point 25 m ahead of it, inside the perched camera's view.
+      cx = closeBy ? playerPos.x + hFwdX * 25 : playerPos.x;
+      cz = closeBy ? playerPos.z + hFwdZ * 25 : playerPos.z;
+      range = closeBy ? 40 : 175;
+      joinRange = range;
+      if (resting) {
+        avoidX = playerPos.x;
+        avoidZ = playerPos.z;
+        avoidR = 2.6;
+      }
+    }
+    if (joinSite(bird, purpose, cx, cz, joinRange, avoidX, avoidZ, avoidR)) {
+      journalSeekOk(bird, purpose); // journal:B
+      bird.restMisses = 0;
+      return;
+    }
+    const free = heroCall && !heroSearchUsed;
+    if (!free && searchTokens < 1) {
+      journalSeekFail(bird, purpose, JR_TOKEN, false); // journal:B
+      return;
+    }
+    if (free) heroSearchUsed = true;
+    else searchTokens -= 1;
+    const site = createSite(bird, purpose, cx, cz, range, avoidX, avoidZ, avoidR);
+    if (site) {
+      const k = freeSlotFor(site, bird, avoidX, avoidZ, avoidR);
+      if (k >= 0) {
+        claimSlot(bird, site, k, purpose);
+        journalSeekOk(bird, purpose); // journal:B
+        bird.restMisses = 0;
+        if (!heroCall) recruitTo(site, bird, count, purpose);
+        return;
+      }
+    }
+    // Nothing in reach.
+    journalSeekFail(bird, purpose, site ? JR_HERO_SLOT : journalCreateReason(bird, purpose)); // journal:B
+    bird.searchCooldown = 1.2 + Math.random();
+    if (closeBy) {
+      // Nothing right in front of the perched hero: look round the hero instead.
+      bird.heroSlot = 99;
+      bird.searchCooldown = 0;
+    } else if (purpose === PURPOSE_ROOST) {
+      // At night a bird doesn't soar a while before trying again: it widens the search at once.
+      bird.thermalRest = bird.sleeping ? 4 : THERMAL_REST_SECONDS;
+      bird.restMisses = Math.min(bird.restMisses + 1, 3);
+    } else if (purpose === PURPOSE_FORAGE) {
+      // No ground in reach: rest on a roof or in a crown instead of circling.
+      bird.restKind = PURPOSE_LOAF;
+      bird.landCooldown = 30 + Math.random() * 30;
+      bird.searchCooldown = 0.3;
+      jc.forageFallback++; // journal:S
+    } else if (purpose === PURPOSE_LOAF) {
+      bird.restMisses++;
+      bird.searchCooldown = 3 + Math.random() * 3;
+      if (bird.restMisses >= 3) {
+        // Nowhere to sit even further out (open water, a park's middle): a short bout, then again.
+        bird.restMisses = 0;
+        bird.loafTimer = 15 + seededUnit(bird.seed * 6.7 + flockTime) * 25;
+        bird.fullBout = false;
+        jc.restGiveUp++; // journal:S
+      }
+    }
+  };
+
+  /** What this bird would land for right now (hero calls first, then the director's behaviour). */
+  const landingPurpose = (bird: WildBird, behavior: BirdBehavior): number => {
+    if (bird.heroMode === HERO_ROOST) return bird.thermalRest > 0 ? PURPOSE_NONE : PURPOSE_ROOST;
+    if (bird.heroMode !== HERO_NONE || bird.reaction !== REACT_NONE || bird.startleTimer > 0) return PURPOSE_NONE;
+    if (behavior === "roost_perch") return bird.perchCooldown > 0 ? PURPOSE_NONE : PURPOSE_ROOST;
+    if (behavior === "gather_twigs" && bird.carrying === "twigs") return nestForBird(bird) ? PURPOSE_NEST : PURPOSE_NONE;
+    if (bird.perchCooldown > 0) return PURPOSE_NONE;
+    // Every behaviour rests: the bird's own flying bout (stretched by flight-heavy behaviours) ran out.
+    if (bird.loafTimer > 0) return PURPOSE_NONE;
+    return bird.restKind === PURPOSE_FORAGE && ambienceNight ? PURPOSE_LOAF : bird.restKind;
+  };
+
+  /** Length of a fresh flying bout for this bird (seconds before FLIGHT_FACTOR stretching). */
+  const activeBout = (bird: WildBird) => {
+    const a = REST_HABIT[bird.birdId].active;
+    return a[0] + seededUnit(bird.seed * 7.13 + flockTime * 0.173) * (a[1] - a[0]);
+  };
+
+  /** The flying bout ran out: what kind of rest this one is (a feeding visit or a sit). */
+  const rollRestKind = (bird: WildBird, behavior: BirdBehavior): number => {
+    const habit = REST_HABIT[bird.birdId];
+    const foraging = behavior === "forage_food" || behavior === "collect_shinies" || behavior === "gather_twigs"
+      || (behavior === "skim_water" && bird.birdId === "machhranga");
+    // Just fed: a sit next. Directed foragers feed more often.
+    // (Kites never feed on the ground: their habit's share is 0 and stays 0.)
+    const chance = habit.ground <= 0 ? 0
+      : bird.landCooldown > 0 ? habit.ground * 0.3
+      : Math.min(0.95, habit.ground + (foraging ? 0.25 : 0));
+    return !ambienceNight && seededUnit(bird.seed * 5.71 + flockTime * 0.137) < chance ? PURPOSE_FORAGE : PURPOSE_LOAF;
+  };
+
+  // ---- Nests on real surfaces -------------------------------------------------------------
+  const nestScale = (nest: NestSite) => NEST_SCALE * (1 + (nest.level - 1) * NEST_LEVEL_GROWTH);
+  /** Cup radius at the top level, plus a margin: the part that must stand on the roof. */
+  const NEST_FOOTPRINT = 2.9 * NEST_SCALE * (1 + 4 * NEST_LEVEL_GROWTH) + 0.3;
+
+  /** Seat the nest on its surface at its current level, and lay its rim slots out round it. */
+  const layoutNest = (nest: NestSite) => {
+    const s = nestScale(nest);
+    nest.body.scale.setScalar(s);
+    nest.position.y = nest.surfaceY + NEST_BASE_DROP * s;
+    const site = nest.site;
+    site.x = nest.position.x;
+    site.y = nest.position.y + NEST_RIM_TOP * s;
+    site.z = nest.position.z;
+    site.capacity = 6;
+    site.active = nest.anchored;
+    for (let k = 0; k < 6; k++) {
+      const a = k * (Math.PI / 3) + 0.4;
+      const r = NEST_RIM_RADIUS * s;
+      setSlot(site, k, site.x + Math.cos(a) * r, site.y, site.z + Math.sin(a) * r, Math.atan2(Math.cos(a), Math.sin(a)));
+    }
+  };
+
+  /** Best roof for a nest within NEST_SEARCH_RADIUS of home, into `spot`; returns its collider. */
+  const findNestRoof = (nest: NestSite): BuildingCollider | null => {
+    // journal:B — whether any roof qualified, and how the qualifying ones failed (1: no clear spot, 2: disc too small).
+    jNestRoofAny = 0;
+    jNestRoofMask = 0;
+    gatherColliders(nest.homeX, nest.homeZ);
+    // Nearest first: a handful of passes, each taking the nearest not yet tried.
+    let lastD = -1;
+    for (let pass = 0; pass < 6; pass++) {
+      let best: BuildingCollider | null = null;
+      let bestD = NEST_SEARCH_RADIUS;
+      for (const c of nearColliders) {
+        if (!isRoof(c) || c.top < 10 || c.top > 90 || Math.min(c.halfWidth, c.halfDepth) < 4) continue;
+        const d = Math.hypot(c.x - nest.homeX, c.z - nest.homeZ);
+        if (d <= lastD || d >= bestD) continue;
+        bestD = d;
+        best = c;
+      }
+      if (!best) return null;
+      jNestRoofAny = 1; // journal:B
+      lastD = bestD;
+      if (probeRoof(best)) {
+        // The centre, else a quarter of the way to each corner: clear of stair heads and tanks.
+        for (let t = 0; t < 5; t++) {
+          const lx = t === 0 ? 0 : (t % 2 === 0 ? 1 : -1) * probe.hw * 0.25;
+          const lz = t === 0 ? 0 : (t < 3 ? 1 : -1) * probe.hd * 0.25;
+          if (!probeClear(lx, lz, NEST_FOOTPRINT)) continue;
+          spot.x = best.x + lx * probe.cos + lz * probe.sin;
+          spot.z = best.z - lx * probe.sin + lz * probe.cos;
+          spot.y = probe.top;
+          return best;
+        }
+        jNestRoofMask |= 1; // journal:B
+      } else if (Math.min(best.halfWidth, best.halfDepth) * 0.3 >= NEST_FOOTPRINT) {
+        spot.x = best.x;
+        spot.z = best.z;
+        spot.y = best.top;
+        return best;
+      } else {
+        jNestRoofMask |= 2; // journal:B
+      }
+    }
+    return null;
+  };
+
+  const findNestTree = (nest: NestSite): Perch | null => {
+    const trees = treePerchGrid();
+    if (!trees) return null;
+    let best: Perch | null = null;
+    let bestD = NEST_SEARCH_RADIUS;
+    const cellX = Math.floor(nest.homeX / TREE_PERCH_CELL_SIZE);
+    const cellZ = Math.floor(nest.homeZ / TREE_PERCH_CELL_SIZE);
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oz = -1; oz <= 1; oz++) {
+        for (const p of trees.get(`${cellX + ox}:${cellZ + oz}`) ?? EMPTY_PERCHES) {
+          if (p.position.y < 6) continue;
+          const d = Math.hypot(p.position.x - nest.homeX, p.position.z - nest.homeZ);
+          if (d >= bestD || lastOpenWater(p.position.x, p.position.z)) continue;
+          bestD = d;
+          best = p;
+        }
+      }
+    }
+    return best;
+  };
+
+  const anchorColliderPresent = (nest: NestSite) => {
+    const c = nest.anchorCollider;
+    if (!c || !lastGrid) return false;
+    for (const other of collisionCandidates(lastGrid, c.x, c.z)) if (other === c) return true;
+    return false;
+  };
+
+  /**
+   * Seat a nest on a real roof or tree crown near its configured place. It never moves while the
+   * camera is close or a builder is on it, so a better surface streaming in never makes it jump.
+   */
+  const anchorNest = (nest: NestSite, cameraPos: THREE.Vector3) => {
+    const valid = nest.anchored && (nest.anchorKind === SITE_TREE || anchorColliderPresent(nest));
+    const camD = Math.hypot(cameraPos.x - nest.position.x, cameraPos.z - nest.position.z);
+    if (nest.anchored && (camD < 450 || siteOccupancy(nest.site) > 0)) {
+      if (!valid) journalNest(nest, JN_HELD_INVALID); // journal:B
+      return;
+    }
+    const wantTree = nest.prefersTree || lastOpenWater(nest.homeX, nest.homeZ);
+    if (valid && nest.anchorKind === (wantTree ? SITE_TREE : SITE_ROOF)) return;
+    journalNest(nest, JN_SEARCHES); // journal:B
+    let kind = 0;
+    let collider: BuildingCollider | null = null;
+    let tree: Perch | null = null;
+    if (wantTree) {
+      tree = findNestTree(nest);
+      if (tree) kind = SITE_TREE;
+      else if ((collider = findNestRoof(nest))) kind = SITE_ROOF;
+    } else {
+      collider = findNestRoof(nest);
+      if (collider) kind = SITE_ROOF;
+      else if ((tree = findNestTree(nest))) kind = SITE_TREE;
+    }
+    if (kind === 0) {
+      // journal:B — both a roof and a tree were tried; record how each failed.
+      journalNest(nest, jNestRoofAny === 0 ? JN_FAIL_NO_ROOF : (jNestRoofMask & 1) !== 0 ? JN_FAIL_NO_CLEAR : JN_FAIL_DISC);
+      journalNest(nest, JN_FAIL_NO_TREE);
+      jEvent(JE_NEST, null, nests.indexOf(nest), nest.homeX, 0, nest.homeZ, jNestRoofAny === 0 ? "no_roof_candidate" : "roof_unusable_and_no_tree", camD);
+      if (nest.anchored && !valid) {
+        journalNest(nest, JN_UNANCHORED); // journal:B
+        // Its roof went away (the map swapped) and nothing replaces it yet: hide rather than float.
+        nest.anchored = false;
+        nest.anchorKind = 0;
+        nest.mesh.visible = false;
+        nest.site.active = false;
+      }
+      return;
+    }
+    // Nothing better than what it has.
+    if (valid && kind === nest.anchorKind) return;
+    if (tree) {
+      spot.x = tree.position.x;
+      spot.z = tree.position.z;
+      // Crown perches sit 0.3 m under the crown top; the cup nestles a little into the leaves.
+      spot.y = tree.position.y - 0.05;
+    }
+    // Don't pop into existence right in front of the camera.
+    if (Math.hypot(cameraPos.x - spot.x, cameraPos.z - spot.z) < 160) {
+      journalNest(nest, JN_CAMERA_GUARD); // journal:B
+      return;
+    }
+    journalNest(nest, nest.anchored ? JN_REANCHORED : JN_ANCHORED); // journal:B
+    nest.anchored = true;
+    nest.anchorKind = kind;
+    nest.anchorCollider = collider;
+    nest.anchorTree = tree;
+    nest.surfaceY = spot.y;
+    nest.position.x = spot.x;
+    nest.position.z = spot.z;
+    nest.mesh.visible = true;
+    for (let k = 0; k < nest.site.capacity; k++) {
+      const o = nest.site.owners[k];
+      if (o) releaseSlot(o, JC_NEST_MOVED);
+    }
+    layoutNest(nest);
+  };
+
+  const deliverTwig = (nest: NestSite, bird: WildBird) => {
+    nest.twigs++;
+    flockBag.twigs = Math.min(99, flockBag.twigs + 1);
+    bird.carrying = null;
+    const needed = nest.level * 5;
+    if (nest.twigs >= needed && nest.level < 5) {
+      nest.twigs = 0;
+      nest.level++;
+      if (nest.anchored) layoutNest(nest);
+      else nest.body.scale.setScalar(nestScale(nest));
+      drawNestPill(nest, currentLocale);
+      spawnCallRing(nest.position, "gather", 44);
+      recordSceneEvent("nest_upgraded", bird);
+      const place = placeName(currentLocale, nest.areaName);
+      pushEvent(
+        "economy",
+        "economy",
+        currentLocale === "bn" ? `${place} · বাসা স্তর ${nest.level}` : `${place} nest Lv ${nest.level}`,
+        currentLocale === "bn" ? "ঝাঁক মিলে ঢাকার একটি বাসা বড় করল" : "Flock upgraded a communal Dhaka nest",
+      );
+    }
+  };
+
+  /** The map's collider grid was replaced (fallback city → real map): roofs under birds are gone. */
+  const onGridSwap = () => {
+    rejectedRoofs.clear();
+    for (const site of sites) {
+      if (!site.active || site.kind !== SITE_ROOF) continue;
+      for (let k = 0; k < site.capacity; k++) {
+        const o = site.owners[k];
+        if (o) takeOff(o, 4, Number.NaN, Number.NaN, JC_GRID_SWAP);
+      }
+      site.active = false;
+    }
+  };
+
+  const tickSites = (dt: number) => {
+    for (const site of sites) {
+      if (!site.active) continue;
+      if (siteOccupancy(site) > 0) site.idle = 0;
+      else if ((site.idle += dt) > SITE_IDLE_SECONDS) site.active = false;
+    }
+  };
+
+  // ---- Landing, standing and lifting off (kinematic: no boids, no roof floor) --------------
+  const animateBird = (
+    bird: WildBird, flap: number, rest: number, timeScale: number, dt: number, cameraPos: THREE.Vector3,
+  ) => {
+    bird.group.visible = bird.position.distanceTo(cameraPos) < 1_100;
+    if (!bird.group.visible || !bird.mixer || !bird.flapAction || !bird.glideAction || !bird.restAction) return;
+    bird.flapWeight = THREE.MathUtils.lerp(bird.flapWeight, flap, 1 - Math.exp(-6 * dt));
+    bird.restWeight = THREE.MathUtils.lerp(bird.restWeight, rest, 1 - Math.exp(-5 * dt));
+    const air = 1 - bird.restWeight;
+    bird.flapAction.setEffectiveWeight(bird.flapWeight * air);
+    bird.glideAction.setEffectiveWeight((1 - bird.flapWeight) * air);
+    bird.restAction.setEffectiveWeight(bird.restWeight);
+    bird.flapAction.timeScale = timeScale;
+    bird.mixer.update(dt);
+  };
+
+  const turnToward = (bird: WildBird, yaw: number, rate: number, dt: number) => {
+    bird.yaw = wrapAngle(bird.yaw + clamp(wrapAngle(yaw - bird.yaw) * rate, -3.5, 3.5) * dt);
+  };
+
+  /** `seated`: placed straight onto the slot by a re-placement (no approach to count). */
+  const touchDown = (bird: WildBird, seated = false) => {
+    const site = bird.site;
+    if (!site) return;
+    const k = bird.siteSlot;
+    if (!seated) journalTouchDown(bird); // journal:B
+    else jDepCause[bird.slot] = JC_NONE;
+    bird.position.set(site.slotX[k], site.slotY[k] + bird.footOffset, site.slotZ[k]);
+    bird.landPhase = LAND_LANDED;
+    bird.perched = true;
+    bird.phaseTime = 0;
+    bird.landedFor = 0;
+    bird.speed = 0;
+    bird.verticalSpeed = 0;
+    bird.velocity.set(0, 0, 0);
+    bird.walkX = 0;
+    bird.walkZ = 0;
+    bird.hopT = -1;
+    bird.peckT = -1;
+    bird.hopTimer = 0.8 + seededUnit(bird.seed * 4.3 + flockTime) * 2.5;
+    bird.peckTimer = 0.5 + seededUnit(bird.seed * 6.1 + flockTime) * 1.5;
+    bird.takeoffDelay = 0;
+    const r = seededUnit(bird.seed * 8.9 + flockTime);
+    // How long this visit lasts; its range's low end is the minimum nothing but a disturbance cuts.
+    const habit = REST_HABIT[bird.birdId];
+    const range = bird.sitePurpose === PURPOSE_FORAGE ? habit.forage : habit.loaf;
+    if (bird.sitePurpose === PURPOSE_FORAGE || bird.sitePurpose === PURPOSE_LOAF) {
+      bird.dwellMin = range[0] * SETTLE_REST_SCALE;
+      bird.landTimer = (range[0] + r * (range[1] - range[0])) * SETTLE_REST_SCALE;
+    } else if (bird.sitePurpose === PURPOSE_NEST) {
+      bird.dwellMin = 0;
+      bird.landTimer = 1.6 + r * 1.8;
+    } else {
+      // A roost lasts until the bird no longer wants to roost (dawn, the director), not before this.
+      bird.dwellMin = ROOST_MIN_DWELL;
+      bird.landTimer = 0;
+    }
+    // Hero-called roosters sit the full hold from the moment they land.
+    if (bird.heroMode === HERO_ROOST) bird.heroTimer = ROOST_HERO_SECONDS;
+    // A forager finds something soon after it lands.
+    if (bird.sitePurpose === PURPOSE_FORAGE) bird.actionTimer = Math.min(bird.actionTimer, 2 + r * 3);
+    // Kingfishers remember a perch by the water to make their sorties from.
+    if (bird.birdId === "machhranga" && site.kind !== SITE_NEST && (lastOpenWater(site.x, site.z) || nearWater(site.x, site.z))) {
+      bird.homeX = site.x;
+      bird.homeZ = site.z;
+      bird.homeSet = true;
+    }
+  };
+
+  /** scanPath() result: see there. */
+  const pathScan = { need: -Infinity, hold: -Infinity, entry: Infinity };
+  /**
+   * Collider boxes (padded `pad`, tops above 0.3 m) crossed by the next `look` metres of a horizontal
+   * path from (x, z) along the unit (ux, uz), the bird's own spot included. `need`: the height it must
+   * be above to cross them (top + `clear`); `hold`: the height to fly at over them; `entry`: how far
+   * along the path the first box it is below begins (0 when already in its padding; Infinity: none).
+   * With a slot (`slotY` not NaN, the feet-on height): a box holding the slot itself (a roof-edge slot,
+   * a landmark perch below its collider's top) only needs the bird no lower than the slot, and a box
+   * whose padding alone reaches the slot is not padded. Without one (a take-off), a box the bird is
+   * already inside below its top is ignored (a landmark perch): climbing out of it is not the point.
+   */
+  const scanPath = (
+    x: number, y: number, z: number, ux: number, uz: number, look: number, pad: number, clear: number,
+    slotX: number, slotZ: number, slotY: number,
+  ) => {
+    pathScan.need = -Infinity;
+    pathScan.hold = -Infinity;
+    pathScan.entry = Infinity;
+    const grid = lastGrid;
+    if (!grid) return;
+    const here = collisionCandidates(grid, x, z);
+    const there = collisionCandidates(grid, x + ux * look, z + uz * look);
+    const withSlot = !Number.isNaN(slotY);
+    for (let pass = 0; pass < 2; pass++) {
+      const list = pass === 0 ? here : there;
+      if (pass === 1 && list === here) break;
+      for (const c of list) {
+        if (c.top <= 0.3) continue;
+        let p = pad;
+        let need = c.top + clear;
+        let hold = need + 0.4;
+        if (withSlot) {
+          const sdx = Math.abs(slotX - c.x);
+          const sdz = Math.abs(slotZ - c.z);
+          if (sdx <= c.halfWidth && sdz <= c.halfDepth) {
+            need = Math.min(need, slotY - 0.25);
+            hold = need;
+          } else if (sdx <= c.halfWidth + pad && sdz <= c.halfDepth + pad) {
+            p = 0;
+          }
+        } else if (y < c.top && Math.abs(x - c.x) <= c.halfWidth && Math.abs(z - c.z) <= c.halfDepth) {
+          continue;
+        }
+        // Slab test of the segment [0, look] against the padded footprint.
+        let t0 = 0;
+        let t1 = look;
+        const minX = c.x - c.halfWidth - p;
+        const maxX = c.x + c.halfWidth + p;
+        if (Math.abs(ux) > 1e-6) {
+          const a = (minX - x) / ux;
+          const b = (maxX - x) / ux;
+          const near = a < b ? a : b;
+          const far = a < b ? b : a;
+          if (near > t0) t0 = near;
+          if (far < t1) t1 = far;
+        } else if (x < minX || x > maxX) {
+          continue;
+        }
+        const minZ = c.z - c.halfDepth - p;
+        const maxZ = c.z + c.halfDepth + p;
+        if (Math.abs(uz) > 1e-6) {
+          const a = (minZ - z) / uz;
+          const b = (maxZ - z) / uz;
+          const near = a < b ? a : b;
+          const far = a < b ? b : a;
+          if (near > t0) t0 = near;
+          if (far < t1) t1 = far;
+        } else if (z < minZ || z > maxZ) {
+          continue;
+        }
+        if (t0 > t1) continue;
+        if (need > pathScan.need) pathScan.need = need;
+        if (hold > pathScan.hold) pathScan.hold = hold;
+        if (y < need && t0 < pathScan.entry) pathScan.entry = t0;
+      }
+    }
+  };
+
+  /**
+   * The last few metres: slow down, sink along a glide path onto the slot, feet on the surface.
+   * Floor-aware: a box across the path just ahead is crossed above its top (climbing first at a
+   * crawl when below it), so a lawn behind a building is reached over, then down.
+   */
+  const flyFinal = (bird: WildBird, spec: ReturnType<typeof birdById>, dt: number, cameraPos: THREE.Vector3) => {
+    const site = bird.site;
+    if (!site) {
+      // journal:B — no slot to release, so the abort is counted here.
+      jAbort[JC_FINAL_LOST]++;
+      jAbortSp[jSp[bird.slot]]++;
+      bird.landPhase = LAND_NONE;
+      return;
+    }
+    const k = bird.siteSlot;
+    bird.phaseTime += dt;
+    if (bird.phaseTime > bird.finalBudget) {
+      takeOff(bird, 8, Number.NaN, Number.NaN, JC_FINAL_TIMEOUT);
+      return;
+    }
+    const tx = site.slotX[k];
+    const ty = site.slotY[k] + bird.footOffset;
+    const tz = site.slotZ[k];
+    const dx = tx - bird.position.x;
+    const dz = tz - bird.position.z;
+    const hd = Math.hypot(dx, dz);
+    const dy = ty - bird.position.y;
+    // Slow enough that the height bleeds off by the time the slot is reached.
+    // Coming in from below (a roof above it), it climbs first rather than flying into the wall.
+    const sinkTime = Math.max(0, -dy) / 6;
+    const climbTime = Math.max(0, dy) / 3.5;
+    let want = clamp(hd * 1.2, 0.6, 24);
+    if (sinkTime > 0.25) want = Math.min(want, hd / sinkTime + 0.4);
+    if (climbTime > 0.25) want = Math.min(want, (hd / climbTime) * 0.8 + 0.2);
+    bird.speed = THREE.MathUtils.lerp(bird.speed, want, 1 - Math.exp(-2.8 * dt));
+    // Boxes between it and the slot: below one just ahead, crawl (stopping short of its padding)
+    // while climbing over it.
+    const ux = hd > 1e-4 ? dx / hd : 0;
+    const uz = hd > 1e-4 ? dz / hd : 0;
+    scanPath(
+      bird.position.x, bird.position.y, bird.position.z, ux, uz,
+      Math.min(hd, FINAL_BLOCK_LOOK + bird.speed * 0.5), FINAL_BLOCK_PAD, FINAL_BLOCK_CLEAR, tx, tz, ty,
+    );
+    const blocked = pathScan.entry < Infinity;
+    if (blocked) {
+      const climbFor = Math.max(0.3, (pathScan.need - bird.position.y) / 3.5);
+      const crawl = Math.max(0, pathScan.entry - 0.3) / climbFor;
+      // Braking at rate 6 covers speed / 6 metres, so it may brake rather than snap while that
+      // still stops it short of the padding.
+      if (bird.speed > crawl) {
+        bird.speed = Math.min(
+          THREE.MathUtils.lerp(bird.speed, crawl, 1 - Math.exp(-6 * dt)),
+          Math.max(crawl, Math.max(0, pathScan.entry - 0.3) * 6),
+        );
+      }
+    }
+    const step = Math.min(hd, bird.speed * dt);
+    if (hd > 1e-4) {
+      bird.position.x += (dx / hd) * step;
+      bird.position.z += (dz / hd) * step;
+    }
+    // The same shallow path the approach flew (a steeper one would make it climb at the handover).
+    const glideY = ty + Math.min(hd * GLIDE_SLOPE, 30);
+    const holdY = Math.max(glideY, pathScan.hold);
+    // Time spent climbing over (or held above) boxes doesn't count against the budget, up to a point.
+    if ((blocked || holdY > glideY) && bird.finalClimb < FINAL_CLIMB_EXTRA) {
+      bird.finalClimb += dt;
+      bird.finalBudget += dt;
+    }
+    const vy = clamp((holdY - bird.position.y) * 2.2, -7.5, 4);
+    bird.verticalSpeed = THREE.MathUtils.lerp(bird.verticalSpeed, vy, 1 - Math.exp(-7 * dt));
+    bird.position.y += bird.verticalSpeed * dt;
+    if (hd < 0.6 && bird.position.y < ty && ty - bird.position.y < 0.3) bird.position.y = ty;
+    bird.velocity.set(hd > 1e-4 ? (dx / hd) * bird.speed : 0, bird.verticalSpeed, hd > 1e-4 ? (dz / hd) * bird.speed : 0);
+    turnToward(bird, hd > 0.9 ? Math.atan2(-dx, -dz) : site.slotYaw[k], 4, dt);
+    bird.pitch = THREE.MathUtils.lerp(bird.pitch, 0.32 * clamp(bird.speed / 10, 0, 1) - (bird.verticalSpeed < -3 ? 0.08 : 0), 1 - Math.exp(-6 * dt));
+    bird.roll = THREE.MathUtils.lerp(bird.roll, 0, 1 - Math.exp(-6 * dt));
+    euler.set(bird.pitch, bird.yaw, bird.roll);
+    bird.group.quaternion.setFromEuler(euler);
+    const near = hd < 2 && Math.abs(dy) < 1.5;
+    animateBird(bird, 0.85, near ? 0.6 : 0, spec.flapRate * 1.3, dt, cameraPos);
+    if (hd < 0.12 && Math.abs(bird.position.y - ty) < 0.12) touchDown(bird);
+  };
+
+  /**
+   * A brief flap-up off the surface before ordinary flight takes over. With a box just ahead (a wall
+   * beside a lawn, a taller neighbour), it first climbs near-vertically until clear of it.
+   */
+  const flyTakeoff = (bird: WildBird, spec: ReturnType<typeof birdById>, dt: number, cameraPos: THREE.Vector3) => {
+    const ecology = SPECIES_ECOLOGY[bird.birdId];
+    bird.phaseTime += dt;
+    const fx = -Math.sin(bird.yaw);
+    const fz = -Math.cos(bird.yaw);
+    scanPath(
+      bird.position.x, bird.position.y, bird.position.z, fx, fz,
+      TAKEOFF_LOOK, TAKEOFF_PAD, TAKEOFF_CLEAR, 0, 0, Number.NaN,
+    );
+    const climbing = pathScan.entry < Infinity && bird.phaseTime < TAKEOFF_CLIMB_MAX;
+    bird.speed = THREE.MathUtils.lerp(bird.speed, climbing ? 1 : ecology.speedRange[0] * 0.85, 1 - Math.exp(-2.2 * dt));
+    if (climbing) {
+      const climbFor = Math.max(0.3, (pathScan.need - bird.position.y) / 6);
+      bird.speed = Math.min(bird.speed, Math.max(0, pathScan.entry - 0.3) / climbFor);
+    }
+    bird.verticalSpeed = THREE.MathUtils.lerp(bird.verticalSpeed, 7, 1 - Math.exp(-6 * dt));
+    const vx = fx * bird.speed;
+    const vz = fz * bird.speed;
+    bird.velocity.set(vx, bird.verticalSpeed, vz);
+    bird.position.x += vx * dt;
+    bird.position.z += vz * dt;
+    bird.position.y += bird.verticalSpeed * dt;
+    bird.pitch = THREE.MathUtils.lerp(bird.pitch, 0.38, 1 - Math.exp(-8 * dt));
+    bird.roll = THREE.MathUtils.lerp(bird.roll, 0, 1 - Math.exp(-6 * dt));
+    euler.set(bird.pitch, bird.yaw, bird.roll);
+    bird.group.quaternion.setFromEuler(euler);
+    animateBird(bird, 1, 0, spec.flapRate * 1.35, dt, cameraPos);
+    if (!climbing && bird.phaseTime >= TAKEOFF_SECONDS) bird.landPhase = LAND_NONE;
+  };
+
+  /** Standing: rest pose on the slot; on the ground, little hops, turns and pecks. */
+  const poseStanding = (
+    bird: WildBird, dt: number, sceneTime: number, reducedMotion: boolean, cameraPos: THREE.Vector3,
+  ) => {
+    const site = bird.site;
+    if (!site) return;
+    const k = bird.siteSlot;
+    bird.landedFor += dt;
+    // Asleep on a roost: hunkered down, bill dipped, no hopping, pecking or looking round, and the
+    // resting clip slowed to a breath. (The models have no separate head bone to tuck.)
+    const asleep = bird.sleeping && bird.sitePurpose === PURPOSE_ROOST && bird.takeoffDelay <= 0;
+    let lift = asleep ? -0.03 : 0;
+    let pitch = asleep ? -0.14 : 0;
+    if (asleep) {
+      turnToward(bird, site.slotYaw[k], 0.6, dt);
+    } else if (site.kind === SITE_GROUND && !reducedMotion) {
+      if (bird.hopT >= 0) {
+        bird.hopT = Math.min(1, bird.hopT + dt / 0.3);
+        const t = bird.hopT;
+        bird.walkX = bird.hopFromX + (bird.hopToX - bird.hopFromX) * t;
+        bird.walkZ = bird.hopFromZ + (bird.hopToZ - bird.hopFromZ) * t;
+        lift = Math.sin(Math.PI * t) * 0.2;
+        turnToward(bird, Math.atan2(-(bird.hopToX - bird.hopFromX), -(bird.hopToZ - bird.hopFromZ)), 9, dt);
+        if (t >= 1) bird.hopT = -1;
+      } else if (bird.peckT >= 0) {
+        bird.peckT += dt / 0.4;
+        pitch = -0.55 * Math.sin(Math.PI * Math.min(1, bird.peckT));
+        if (bird.peckT >= 1) bird.peckT = -1;
+      } else {
+        bird.hopTimer -= dt;
+        bird.peckTimer -= dt;
+        if (bird.hopTimer <= 0) {
+          const a = Math.random() * Math.PI * 2;
+          const d = 0.35 + Math.random() * 0.7;
+          let tx = bird.walkX + Math.cos(a) * d;
+          let tz = bird.walkZ + Math.sin(a) * d;
+          const r = Math.hypot(tx, tz);
+          if (r > 1.1) {
+            tx *= 1.1 / r;
+            tz *= 1.1 / r;
+          }
+          bird.hopFromX = bird.walkX;
+          bird.hopFromZ = bird.walkZ;
+          bird.hopToX = tx;
+          bird.hopToZ = tz;
+          bird.hopT = 0;
+          bird.hopTimer = 1.4 + Math.random() * 3.2;
+        } else if (bird.peckTimer <= 0) {
+          bird.peckT = 0;
+          bird.peckTimer = 0.7 + Math.random() * 1.8;
+        }
+      }
+    } else {
+      const idleTurn = reducedMotion ? 0 : Math.sin(sceneTime * 0.45 + bird.seed * 4) * 0.35;
+      turnToward(bird, site.slotYaw[k] + idleTurn, 2.5, dt);
+    }
+    bird.position.set(site.slotX[k] + bird.walkX, site.slotY[k] + bird.footOffset + lift, site.slotZ[k] + bird.walkZ);
+    bird.speed = 0;
+    bird.verticalSpeed = 0;
+    bird.velocity.set(0, 0, 0);
+    bird.pitch = THREE.MathUtils.lerp(bird.pitch, pitch, 1 - Math.exp(-14 * dt));
+    bird.roll = 0;
+    euler.set(bird.pitch, bird.yaw, 0);
+    bird.group.quaternion.setFromEuler(euler);
+    animateBird(bird, 0, 1, 1, asleep ? dt * 0.3 : dt, cameraPos);
   };
 
   const placeBirdAhead = (
@@ -1054,6 +4371,7 @@ export function createNpcFlock(
     const fwdZ = -Math.cos(playerYaw);
     const rightX = Math.cos(playerYaw);
     const rightZ = -Math.sin(playerYaw);
+    if (!initial) journalRecycle(bird, true); // journal:D
 
     const r1 = seededUnit(bird.seed + (initial ? 1.3 : performance.now() * 0.001));
     const r2 = seededUnit(bird.seed * 2.7 + (initial ? 4.1 : performance.now() * 0.0017));
@@ -1079,8 +4397,19 @@ export function createNpcFlock(
       980,
     );
 
-    const px = playerPos.x + fwdX * forwardDist + rightX * lateralDist;
-    const pz = playerPos.z + fwdZ * forwardDist + rightZ * lateralDist;
+    let px = playerPos.x + fwdX * forwardDist + rightX * lateralDist;
+    let pz = playerPos.z + fwdZ * forwardDist + rightZ * lateralDist;
+    if (!initial && inCameraView(px, targetAlt, pz, 1.05)) {
+      // No pop-in: a spot in frame is pushed out along the camera's line of sight past POP_GUARD_DIST.
+      const ox = px - lastCameraPos.x;
+      const oz = pz - lastCameraPos.z;
+      const d = Math.hypot(ox, oz);
+      const want = POP_GUARD_DIST + 20 + r2 * 120;
+      if (d < want && d > 1) {
+        px = lastCameraPos.x + (ox / d) * want;
+        pz = lastCameraPos.z + (oz / d) * want;
+      }
+    }
 
     bird.position.set(px, targetAlt, pz);
     bird.thermalCenterX = px + (r2 - 0.5) * 140;
@@ -1090,10 +4419,316 @@ export function createNpcFlock(
     bird.speed = ecology.speedRange[0] + r1 * (ecology.speedRange[1] - ecology.speedRange[0]);
     bird.velocity.set(-Math.sin(bird.yaw) * bird.speed, 0, -Math.cos(bird.yaw) * bird.speed);
     bird.verticalSpeed = 0;
+    releaseSlot(bird, JC_RECYCLED);
+    bird.landPhase = LAND_NONE;
     bird.perched = false;
-    bird.perchPoint = null;
+    bird.takeoffDelay = 0;
+    bird.walkX = 0;
+    bird.walkZ = 0;
     bird.thermalRest = 0;
     bird.startleTimer = 0;
+    // A fresh flying bout drawn over the whole of it (not always a full one), so some placed birds
+    // come due for a rest soon. (A bird then seated on a site sets its own.)
+    bird.loafTimer = Math.max(0.5, seededUnit(bird.seed * 3.97 + flockTime * 0.37 + (initial ? 2.2 : 0)) * REST_HABIT[bird.birdId].active[1]);
+    bird.fullBout = true;
+    if (!initial) journalRecycle(bird, false); // journal:D
+  };
+
+  const SEAT_OK = 0;
+  const SEAT_NO_TOKEN = 1;
+  const SEAT_FAILED = 2;
+  /**
+   * Seat a flying bird on a real site round (cx, cz), found by the normal join / create search,
+   * part-way through a visit: at night asleep on a roost, by day on a rest of the kind it rolls.
+   * `guardView`: never where the camera would see it appear. SEAT_NO_TOKEN: nothing to join and no
+   * search budget this frame (worth another try); on failure it stays a flier, on the bout it had.
+   */
+  const seatOnSite = (bird: WildBird, cx: number, cz: number, guardView: boolean): number => {
+    const night = ambienceNight;
+    const u1 = seededUnit(bird.seed * 12.7 + flockTime * 0.29);
+    let purpose: number;
+    const prevLoaf = bird.loafTimer;
+    if (night) {
+      purpose = PURPOSE_ROOST;
+      bird.sleeping = true;
+      bird.sleepDelay = -1;
+      bird.intent = "roost_perch";
+      bird.carrying = null;
+    } else {
+      // A bird seated mid-visit has not "just fed": the spawn / leftover feed cooldown would cut its
+      // forage chance to a third and put nearly every seated bird on a roof instead of a lawn.
+      bird.landCooldown = 0;
+      purpose = rollRestKind(bird, bird.intent);
+      bird.restKind = purpose;
+      bird.loafTimer = 0;
+    }
+    // A feeding visit looks as far as a flying forager would (joining an existing party first).
+    const range = purpose === PURPOSE_FORAGE ? CREATE_RANGE_FORAGE : 220;
+    seatingBird = true;
+    let ok = joinSite(bird, purpose, cx, cz, purpose === PURPOSE_FORAGE ? JOIN_RANGE_FORAGE : range, 0, 0, 0);
+    const noToken = !ok && searchTokens < 1;
+    if (!ok && !noToken) {
+      searchTokens -= 1;
+      const site = createSite(bird, purpose, cx, cz, range, 0, 0, 0);
+      const k = site ? freeSlotFor(site, bird, 0, 0, 0) : -1;
+      if (site && k >= 0) {
+        claimSlot(bird, site, k, purpose);
+        ok = true;
+      }
+    }
+    seatingBird = false;
+    // (Re-read: claimSlot set it, which TypeScript's narrowing above does not see.)
+    const site = bird.site as LandingSite | null;
+    if (!ok || !site) {
+      bird.loafTimer = prevLoaf; // stays a flier, on the bout it had
+      return noToken ? SEAT_NO_TOKEN : SEAT_FAILED;
+    }
+    const k = bird.siteSlot;
+    const sx = site.slotX[k];
+    const sy = site.slotY[k];
+    const sz = site.slotZ[k];
+    if (
+      guardView
+      && inCameraView(sx, sy, sz, 1.05)
+      && Math.hypot(sx - lastCameraPos.x, sy - lastCameraPos.y, sz - lastCameraPos.z) < POP_GUARD_DIST
+    ) {
+      // It would appear in front of the player: let go of the slot unseen (no visit to journal).
+      site.owners[k] = null;
+      bird.site = null;
+      bird.siteSlot = -1;
+      bird.sitePurpose = PURPOSE_NONE;
+      bird.loafTimer = prevLoaf;
+      return SEAT_FAILED;
+    }
+    seatOnSlot(bird, purpose, u1);
+    return SEAT_OK;
+  };
+
+  /** seatOnSite()'s last step: the bird holds its slot; put it down there part-way through its visit. */
+  const seatOnSlot = (bird: WildBird, purpose: number, u1: number) => {
+    touchDown(bird, true);
+    // Part-way through its visit, so seated birds don't all leave together.
+    if (purpose === PURPOSE_ROOST) {
+      bird.landedFor = ROOST_MIN_DWELL;
+    } else if (purpose === PURPOSE_FORAGE) {
+      // A feeding party moves on with every member that has sat its minimum (departSite), so a seated
+      // forager is credited no time on the lawn. Its visit keeps the full length it drew: shortening it
+      // put every seated feeder near its 35–45 s minimum, so the first lawn emptied in one go.
+    } else {
+      const pre = u1 * 0.6 * bird.landTimer;
+      bird.landedFor = pre;
+      bird.landTimer -= pre;
+    }
+    bird.flapWeight = 0;
+    bird.restWeight = 1;
+    // journal:S
+    jSeated[jSp[bird.slot] * 3 + (purpose === PURPOSE_FORAGE ? 0 : purpose === PURPOSE_LOAF ? 1 : 2)]++;
+    if (bird.site?.kind === SITE_GROUND) jGroundVia[JV_SEATED]++;
+    jVia[bird.slot] = JV_OWN;
+  };
+
+  /** How big a feeding party this lawn grows to (seeded per site, within GROUND_GROUP_SIZE). */
+  const groundGroupSize = (site: LandingSite) => GROUND_GROUP_SIZE[0] + Math.min(
+    GROUND_GROUP_SIZE[1] - GROUND_GROUP_SIZE[0],
+    Math.floor(seededUnit(site.x * 0.013 + site.z * 0.007) * (GROUND_GROUP_SIZE[1] - GROUND_GROUP_SIZE[0] + 1)),
+  );
+
+  /**
+   * After a re-placement: seat the bird on a real site ahead of the hero, so the city ahead already
+   * has birds sitting in it. At night every re-placed bird is seated, asleep on a roost; by day
+   * SEED_SETTLED_DAY of them. Never where the camera would see it appear. False: it stays in the air
+   * where it was placed.
+   */
+  const trySeedSettled = (bird: WildBird, playerPos: THREE.Vector3, playerYaw: number): boolean => {
+    if (bird.heroMode !== HERO_NONE || bird.reaction !== REACT_NONE || !lastGrid || bird.site) return false;
+    if (!ambienceNight && seededUnit(bird.seed * 11.3 + flockTime * 0.31) >= SEED_SETTLED_DAY) return false;
+    const u1 = seededUnit(bird.seed * 12.7 + flockTime * 0.29);
+    const u2 = seededUnit(bird.seed * 13.9 + flockTime * 0.41);
+    const fx = -Math.sin(playerYaw);
+    const fz = -Math.cos(playerYaw);
+    const ahead = SEED_AHEAD_MIN + u1 * SEED_AHEAD_SPREAD;
+    const side = (u2 - 0.5) * 2 * SEED_LATERAL;
+    const cx = playerPos.x + fx * ahead + Math.cos(playerYaw) * side;
+    const cz = playerPos.z + fz * ahead - Math.sin(playerYaw) * side;
+    if (seatOnSite(bird, cx, cz, true) !== SEAT_OK) return false;
+    jc.seededSettled++; // journal:D
+    return true;
+  };
+
+  /** Birds placed by the last reseed and not yet seated or let fly (1: undecided, 2: to be seated). */
+  const seatPending = new Uint8Array(maxBirds);
+  /** flockTime before which a bird whose seating found nothing tries again (the world may still be streaming in). */
+  const seatRetryAt = new Float64Array(maxBirds);
+  let seatPendingCount = 0;
+  let seatPendingUntil = 0;
+  let lastReseedAt = -Infinity;
+  const armStartSeating = () => {
+    seatPending.fill(1);
+    seatRetryAt.fill(0);
+    seatPendingCount = birds.length;
+    seatPendingUntil = flockTime + START_SEAT_WINDOW;
+  };
+  /**
+   * After a reseed (the first population, a teleport): as soon as the world is in (it may not be on
+   * the first frame), seat SEED_SETTLED_DAY of the birds (at night all) on real sites round where
+   * they were placed, as trySeedSettled() does for re-placed birds. Birds near the hero may be seen
+   * landing there: the scene has only just appeared. Gives up after START_SEAT_WINDOW seconds.
+   */
+  const seatAtStart = (count: number) => {
+    if (seatPendingCount === 0) return;
+    if (flockTime > seatPendingUntil) {
+      seatPending.fill(0);
+      seatPendingCount = 0;
+      return;
+    }
+    if (!lastGrid || lastGrid.size === 0) return;
+    for (let i = 0; i < birds.length && seatPendingCount > 0; i++) {
+      const state = seatPending[i];
+      if (state === 0 || flockTime < seatRetryAt[i]) continue;
+      const bird = birds[i];
+      // Lifting off, under a hero call or a reaction: perhaps later in the window.
+      if (bird.landPhase === LAND_TAKEOFF || bird.heroMode !== HERO_NONE || bird.reaction !== REACT_NONE) continue;
+      let done = i >= count || bird.site !== null || bird.landPhase !== LAND_NONE;
+      if (!done && state === 1) {
+        if (!ambienceNight && seededUnit(bird.seed * 11.3 + flockTime * 0.31) >= SEED_SETTLED_DAY) done = true;
+        else seatPending[i] = 2;
+      }
+      if (!done) {
+        const result = seatOnSite(bird, bird.position.x, bird.position.z, false);
+        if (result === SEAT_NO_TOKEN) continue; // next frame, when the search budget has refilled
+        if (result === SEAT_FAILED) {
+          // Nothing in reach yet (its tile may still be streaming in): try again in a couple of seconds.
+          seatRetryAt[i] = flockTime + 2 + seededUnit(bird.seed * 7.7) * 0.8;
+          continue;
+        }
+        jc.seatedAtStart++; // journal:S
+        const site = bird.site as LandingSite | null;
+        if (site && site.kind === SITE_GROUND && !ambienceNight) seatCompanions(site, bird, count);
+      }
+      seatPending[i] = 0;
+      seatPendingCount--;
+    }
+  };
+
+  /**
+   * A forager seated on a lawn at the start brings its party: other birds the start is seating anyway
+   * (so no more of the flock sits than before), of the kinds that feed on the ground (by
+   * GROUND_FORAGE_CHANCE: never kites or kingfishers), from within the forage join range, are seated
+   * there too, up to the lawn's group size.
+   */
+  const seatCompanions = (site: LandingSite, leader: WildBird, count: number) => {
+    let n = siteOccupancy(site);
+    const want = groundGroupSize(site);
+    for (let j = 0; j < count && j < birds.length && n < want; j++) {
+      const b = birds[j];
+      if (b === leader || seatPending[j] === 0 || b.site !== null || b.landPhase !== LAND_NONE) continue;
+      if (b.heroMode !== HERO_NONE || b.reaction !== REACT_NONE || b.carrying === "twigs") continue;
+      // Undecided birds are only taken if the start's own roll would seat them.
+      if (seatPending[j] === 1 && seededUnit(b.seed * 11.3 + flockTime * 0.31) >= SEED_SETTLED_DAY) continue;
+      if (seededUnit(b.seed * 9.7 + flockTime * 0.23) >= GROUND_FORAGE_CHANCE[b.birdId]) continue;
+      if (!siteServes(site, b, PURPOSE_FORAGE)) continue;
+      if (Math.hypot(b.position.x - site.x, b.position.z - site.z) > JOIN_RANGE_FORAGE) continue;
+      const k = freeSlotFor(site, b, 0, 0, 0);
+      if (k < 0) return;
+      b.restKind = PURPOSE_FORAGE;
+      b.loafTimer = 0;
+      seatingBird = true;
+      claimSlot(b, site, k, PURPOSE_FORAGE);
+      seatingBird = false;
+      seatOnSlot(b, PURPOSE_FORAGE, seededUnit(b.seed * 12.7 + flockTime * 0.29));
+      seatPending[j] = 0;
+      seatPendingCount--;
+      jc.seatedAtStart++; // journal:S
+      n++;
+    }
+  };
+
+  let drawInTimer = DRAW_IN_INTERVAL[0];
+  let drawInCursor = 0;
+  /**
+   * Local enhancement: a lawn with birds feeding on it draws one more now and then — a ground feeder
+   * in flight whose bout is well on, or a loafer perched near by that has sat its minimum (it lifts
+   * off and flies down to join). One bird per draw across all lawns, every few seconds, until the
+   * lawn's party has its group size. Never at night; never a bird busy with something else.
+   */
+  const drawInToGround = (count: number, dt: number) => {
+    if (ambienceNight) return;
+    drawInTimer -= dt;
+    if (drawInTimer > 0) return;
+    drawInTimer = DRAW_IN_INTERVAL[0] + Math.random() * (DRAW_IN_INTERVAL[1] - DRAW_IN_INTERVAL[0]);
+    // The next lawn (round the sites in turn) with birds standing on it and room in its party.
+    let site: LandingSite | null = null;
+    for (let s = 0; s < sites.length && !site; s++) {
+      const cand = sites[(drawInCursor + s) % sites.length];
+      if (!cand.active || cand.kind !== SITE_GROUND) continue;
+      let owned = 0;
+      let standing = 0;
+      for (let k = 0; k < cand.capacity; k++) {
+        const o = cand.owners[k];
+        if (!o) continue;
+        owned++;
+        if (o.landPhase === LAND_LANDED && o.takeoffDelay <= 0) standing++;
+      }
+      if (standing === 0 || owned >= Math.min(cand.capacity, groundGroupSize(cand))) continue;
+      site = cand;
+      drawInCursor = (drawInCursor + s + 1) % sites.length;
+    }
+    if (!site) return;
+    // Fliers only while the sky keeps its share of free fliers after this one comes down (birds already
+    // on their way to a site don't count); perched ones lift off, so they always may.
+    let airborne = 0;
+    for (let i = 0; i < count && i < birds.length; i++) {
+      if (birds[i].landPhase !== LAND_LANDED && birds[i].site === null) airborne++;
+    }
+    const fliersOk = airborne - 1 >= count * DRAW_IN_AIRBORNE_SHARE;
+    let best: WildBird | null = null;
+    let bestScore = Infinity;
+    for (let i = 0; i < count && i < birds.length; i++) {
+      const b = birds[i];
+      if (GROUND_FORAGE_CHANCE[b.birdId] <= 0 || b.sleeping || b.intent === "roost_perch" || b.carrying === "twigs") continue;
+      if (b.heroMode !== HERO_NONE || b.planBehavior !== null || b.reaction !== REACT_NONE || b.startleTimer > 0) continue;
+      // A bird answering a mate's call (soar, play, share, gather) is busy; one sent foraging is not.
+      if (b.overrideTimer > 0 && b.overrideBehavior !== "forage_food") continue;
+      if (b.landCooldown > 0 || !siteServes(site, b, PURPOSE_FORAGE)) continue;
+      const d = Math.hypot(b.position.x - site.x, b.position.z - site.z);
+      let score: number;
+      if (b.landPhase === LAND_NONE) {
+        if (!fliersOk || b.site !== null || b.perchCooldown > 0 || d > DRAW_IN_FLIER_RANGE) continue;
+        const a = REST_HABIT[b.birdId].active;
+        if (b.loafTimer > (a[0] + a[1]) * 0.5 * DRAW_IN_BOUT_LEFT) continue;
+        score = d + 150; // a percher nearby comes first
+      } else if (b.landPhase === LAND_LANDED) {
+        const s = b.site;
+        if (!s || s.kind === SITE_GROUND || s.kind === SITE_NEST || b.sitePurpose !== PURPOSE_LOAF) continue;
+        if (b.takeoffDelay > 0 || b.landedFor < b.dwellMin || d > DRAW_IN_PERCH_RANGE) continue;
+        score = d;
+      } else {
+        continue;
+      }
+      if (score >= bestScore) continue;
+      // The occasional ground feeders (parakeets) come down only now and then.
+      if (seededUnit(b.seed * 3.71 + flockTime * 0.11) >= GROUND_FORAGE_CHANCE[b.birdId]) continue;
+      bestScore = score;
+      best = b;
+    }
+    if (!best) return;
+    const k = freeSlotFor(site, best, 0, 0, 0);
+    if (k < 0) return;
+    if (best.landPhase === LAND_LANDED) {
+      // Off the roof or crown and down to the feeders: it lifts off now, and its forage search
+      // (which prefers a site with birds on it) takes it to them once it is clear.
+      takeOff(best, 0, Number.NaN, Number.NaN, JC_DRAWN);
+      best.restKind = PURPOSE_FORAGE;
+      best.loafTimer = 0;
+      best.fullBout = false;
+      best.searchCooldown = 0;
+      jVia[best.slot] = JV_DRAWN_PERCH; // journal:S
+      return;
+    }
+    best.restKind = PURPOSE_FORAGE;
+    best.loafTimer = 0;
+    claimSlot(best, site, k, PURPOSE_FORAGE);
+    jVia[best.slot] = JV_DRAWN_FLIGHT; // journal:S
   };
 
   const birdName = (bird: WildBird, locale: Locale) => (locale === "bn" ? bird.name[1] : bird.name[0]);
@@ -1130,8 +4765,27 @@ export function createNpcFlock(
     bird.reactionCooldown = Math.max(bird.reactionCooldown, 14);
   };
 
+  // Group plans and calls: each bird answers after its own delay (seeded per bird and plan), and
+  // keeps at it for its own while, so nothing flips a whole species in one frame.
+  let lastPlanKey = "";
+  let lastPlanAt = -Infinity;
+  let planSerial = 0;
+  /** Bumped per applied directive (re-seeds the adoption order); a reply to the hero adopts fast. */
+  let directiveSerial = 0;
+  let directiveFast = false;
+  const queueOverride = (bird: WildBird, behavior: BirdBehavior, seconds: number, delay: number) => {
+    bird.planBehavior = behavior;
+    bird.planSeconds = seconds;
+    bird.planDelay = Math.max(0.01, delay);
+    // journal:S
+    jc.planJoinN++;
+    jc.planDelaySum += bird.planDelay;
+    if (bird.planDelay > jc.planDelayMax) jc.planDelayMax = bird.planDelay;
+  };
+
   const assignHero = (bird: WildBird, mode: number, seconds: number, slot = -1) => {
     endReaction(bird, 10);
+    bird.planBehavior = null;
     bird.heroMode = mode;
     bird.heroTimer = seconds;
     bird.heroSlot = slot;
@@ -1144,13 +4798,11 @@ export function createNpcFlock(
     bird.energy = Math.max(bird.energy, 40);
     if (mode === HERO_ROOST) {
       bird.perchCooldown = 0;
-      if (!bird.perched) bird.perchPoint = null;
-    } else if (bird.perched) {
-      bird.perched = false;
-      bird.perchPoint = null;
-      bird.perchCooldown = 6;
-      bird.position.y += 2.2;
-      bird.verticalSpeed = 8;
+      // Already sitting: it holds its place. Flying to some other roof: it re-picks near the hero.
+      if (bird.landPhase !== LAND_LANDED) releaseSlot(bird, JC_HERO_CALL);
+      else bird.sitePurpose = PURPOSE_ROOST;
+    } else {
+      takeOff(bird, 6, Number.NaN, Number.NaN, JC_HERO_CALL);
     }
   };
 
@@ -1162,6 +4814,7 @@ export function createNpcFlock(
     bubble.active = false;
     bubble.bird = null;
     bubble.thinking = false;
+    bubble.directed = false;
     bubble.sprite.visible = false;
     bubble.material.opacity = 0;
   };
@@ -1215,6 +4868,28 @@ export function createNpcFlock(
     return oldest;
   };
 
+  /** Puts `text` up as a bark-style bubble over `bird` and spends the global and per-bird pacing. */
+  const showBarkBubble = (
+    bubble: SpeechBubble,
+    bird: WildBird,
+    text: string,
+    locale: Locale,
+    duration: number,
+    directed: boolean,
+  ) => {
+    bubble.bird = bird;
+    bubble.active = true;
+    bubble.age = 0;
+    bubble.duration = duration;
+    bubble.hold = 0;
+    bubble.reply = false;
+    bubble.thinking = false;
+    bubble.directed = directed;
+    paintBubble(bubble, birdName(bird, locale), text, locale);
+    globalBarkCooldown = BARK_GAP_SECONDS;
+    bird.barkCooldown = BARK_BIRD_COOLDOWN;
+  };
+
   /** A short in-character line over a bird, paced globally; `feed` also records it in the flock feed. */
   const tryBark = (
     bird: WildBird,
@@ -1226,6 +4901,9 @@ export function createNpcFlock(
     callType?: BirdCallType,
   ): boolean => {
     if (!enabled || disposed) return false;
+    // A model drives the flock: canned lines (and their feed entries) are skipped, and "done"
+    // is reported so nothing defers or retries a bark that can never show.
+    if (!scriptedBarksAllowed()) return true;
     const locale = currentLocale;
     if (bird.position.distanceTo(lastCameraPos) >= BARK_RANGE) return false;
     // Never spend the bubble budget on a bird the player can't see.
@@ -1240,16 +4918,7 @@ export function createNpcFlock(
     let text = locale === "bn" ? line[1] : line[0];
     if (partner) text = text.replace("{name}", birdName(partner, locale));
     text = text.replace("{place}", placeLabel(place, locale));
-    bubble.bird = bird;
-    bubble.active = true;
-    bubble.age = 0;
-    bubble.duration = 3.2;
-    bubble.hold = 0;
-    bubble.reply = false;
-    bubble.thinking = false;
-    paintBubble(bubble, birdName(bird, locale), text, locale);
-    globalBarkCooldown = BARK_GAP_SECONDS;
-    bird.barkCooldown = BARK_BIRD_COOLDOWN;
+    showBarkBubble(bubble, bird, text, locale, 3.2, false);
     lastBark = { name: birdName(bird, locale), species: bird.birdId, text };
     // Notable barks also go to the feed, but only when they were actually shown.
     if (feed) {
@@ -1269,6 +4938,315 @@ export function createNpcFlock(
     queuedBark.delay = delay;
     queuedBark.partner = partner;
   };
+
+  // ---- Director: scene events and directed lines -----------------------------------------
+  // What the hero and the flock just did, for the director to react to: a small fixed ring
+  // (no per-frame allocation) on the flock's own flight clock, so pauses don't age events.
+  let flockTime = 0;
+  let flyingNow = false;
+  let lastResting: boolean | null = null;
+  let thermalShared = false;
+  const sceneEvents: Array<{ kind: NpcSceneEventKind; at: number; slot: number }> = Array.from(
+    { length: MAX_SCENE_EVENTS },
+    () => ({ kind: "hero_perched" as NpcSceneEventKind, at: -Infinity, slot: -1 }),
+  );
+  const isFoundEvent = (kind: NpcSceneEventKind) => (
+    kind === "found_food" || kind === "found_twigs" || kind === "found_shinies"
+  );
+  /**
+   * A repeat of a kind within `window` seconds refreshes that entry instead of crowding the ring.
+   * Background finds are only noted once per window, and are the first to make room.
+   */
+  const recordSceneEvent = (kind: NpcSceneEventKind, bird: WildBird | null, window = 6) => {
+    const found = isFoundEvent(kind);
+    let victim = sceneEvents[0];
+    let victimAge = -Infinity;
+    for (const entry of sceneEvents) {
+      if (entry.kind === kind && flockTime - entry.at < window) {
+        if (found) return;
+        entry.at = flockTime;
+        entry.slot = bird ? bird.slot : -1;
+        return;
+      }
+      const age = flockTime - entry.at + (isFoundEvent(entry.kind) ? 60 : 0);
+      if (age > victimAge) {
+        victimAge = age;
+        victim = entry;
+      }
+    }
+    victim.kind = kind;
+    victim.at = flockTime;
+    victim.slot = bird ? bird.slot : -1;
+  };
+  /** Close and on screen: a find the hero could actually have watched. */
+  const heroSees = (bird: WildBird, distToPlayer: number) => (
+    distToPlayer < BARK_RANGE && inCameraView(bird.position.x, bird.position.y, bird.position.z, 1)
+  );
+  const HERO_CALL_EVENTS: Record<BirdCallType, NpcSceneEventKind> = {
+    gather: "hero_called_gather",
+    soar: "hero_called_soar",
+    share: "hero_called_share",
+    play: "hero_called_play",
+    roost: "hero_called_roost",
+  };
+
+  // Lines the director wrote for named nearby birds: a fixed queue, played one by one as
+  // bark-style bubbles, spread across the ~28 s until the next directive.
+  type DirectedLine = {
+    slot: number;
+    text: string;
+    behavior: BirdBehavior | null;
+    /** Seconds until this line is due. */
+    startIn: number;
+    /** Once due: seconds left for its bird to come on screen before the line is dropped. */
+    waitLeft: number;
+    pending: boolean;
+  };
+  const DIRECTED_LINE_WAIT = 20;
+  const DIRECTED_MIN_GAP = 4;
+  const DIRECTED_BEHAVIOR_SECONDS = 12;
+  const LINE_REF = /^b(\d{1,3})$/;
+  const directedLines: DirectedLine[] = Array.from({ length: MAX_BIRD_LINES }, () => ({
+    slot: -1, text: "", behavior: null, startIn: 0, waitLeft: 0, pending: false,
+  }));
+  let directedPending = 0;
+  let directedGap = 0;
+  let directedLocale: Locale = initialLocale;
+  /** Slots sent as refs in the last scene read: a line may only be spoken by one of them. */
+  const sceneSlotsSent = new Uint8Array(maxBirds);
+  const director = {
+    applied: false,
+    source: "local" as NonNullable<WildlifeDirective["source"]>,
+    sourceReason: null as WildlifeDirective["sourceReason"] | null,
+    appliedAt: 0,
+    received: 0,
+    played: 0,
+    dropped: 0,
+    totalReceived: 0,
+    totalPlayed: 0,
+    totalDropped: 0,
+    lastLine: null as { name: string; text: string } | null,
+  };
+
+  /**
+   * Canned barks are the voice of the flock only while no AI model drives it: once the latest
+   * directive came from the model, its behaviour carries the scene and scripted bubbles stay off.
+   */
+  function scriptedBarksAllowed(): boolean {
+    return !(director.applied && director.source === "model");
+  }
+
+  const dropDirectedLine = (line: DirectedLine) => {
+    if (!line.pending) return;
+    line.pending = false;
+    directedPending--;
+    director.dropped++;
+    director.totalDropped++;
+  };
+  const dropAllDirectedLines = () => {
+    if (directedPending === 0) return;
+    for (const line of directedLines) dropDirectedLine(line);
+  };
+
+  /** While the director's lines are queued or on screen, canned ambient chatter keeps quiet. */
+  const directedBusy = (): boolean => {
+    if (directedPending > 0) return true;
+    for (const bubble of bubbles) if (bubble.active && bubble.directed) return true;
+    return false;
+  };
+
+  const queueDirectedLines = (directive: WildlifeDirective, locale: Locale) => {
+    // Lines still unplayed from the previous directive are superseded.
+    dropAllDirectedLines();
+    director.applied = true;
+    director.source = directive.source === "model" ? "model" : "local";
+    director.sourceReason = typeof directive.sourceReason === "string" ? directive.sourceReason : null;
+    director.appliedAt = performance.now();
+    director.received = 0;
+    director.played = 0;
+    director.dropped = 0;
+    const raw: unknown = directive.lines;
+    if (!NPC_CHAT_ENABLED || !Array.isArray(raw) || raw.length === 0) return;
+    director.received = raw.length;
+    director.totalReceived += raw.length;
+    const count = activeBirdCount();
+    let queued = 0;
+    let at = 1 + Math.random() * 2;
+    for (let k = 0; k < raw.length; k++) {
+      const item: unknown = raw[k];
+      const entry = item !== null && typeof item === "object" ? item as Record<string, unknown> : null;
+      const match = entry && typeof entry.ref === "string" ? LINE_REF.exec(entry.ref) : null;
+      const slot = match ? Number(match[1]) : -1;
+      const text = entry && typeof entry.text === "string" ? entry.text.replace(/\s+/g, " ").trim() : "";
+      let duplicate = false;
+      for (let q = 0; q < queued; q++) if (directedLines[q].slot === slot) duplicate = true;
+      if (
+        k >= MAX_BIRD_LINES
+        || !enabled
+        || !flyingNow
+        || slot < 0
+        || slot >= count
+        || slot >= birds.length
+        || sceneSlotsSent[slot] !== 1
+        || !text
+        || text.length > MAX_BIRD_LINE_LENGTH
+        || duplicate
+      ) {
+        director.dropped++;
+        director.totalDropped++;
+        continue;
+      }
+      const behavior = typeof entry?.behavior === "string" && (BIRD_BEHAVIORS as string[]).includes(entry.behavior)
+        ? entry.behavior as BirdBehavior
+        : null;
+      const line = directedLines[queued++];
+      line.slot = slot;
+      line.text = text;
+      line.behavior = behavior;
+      line.startIn = at;
+      line.waitLeft = DIRECTED_LINE_WAIT;
+      line.pending = true;
+      directedPending++;
+      at += 5 + Math.random() * 3;
+    }
+    directedLocale = locale;
+  };
+
+  /** Shows a due line if its bird is on screen and the bubble budget allows; true when shown. */
+  const playDirectedLine = (line: DirectedLine, bird: WildBird): boolean => {
+    if (bird.position.distanceTo(lastCameraPos) >= BARK_RANGE) return false;
+    if (!inCameraView(bird.position.x, bird.position.y + 2, bird.position.z, 0.85)) return false;
+    // The same pacing as canned barks (global gap, two bubbles), but not the per-bird cooldown,
+    // and never on top of a bubble the bird is already showing.
+    if (globalBarkCooldown > 0 || countBarkBubbles() >= MAX_BARK_BUBBLES) return false;
+    for (const bubble of bubbles) if (bubble.active && bubble.bird === bird) return false;
+    const bubble = acquireBubble(bird, 0);
+    if (!bubble) return false;
+    const locale = directedLocale;
+    // Long enough to read: ~3.6 s for a few words up to ~7.5 s for a full 90 characters.
+    showBarkBubble(bubble, bird, line.text, locale, clamp(2.6 + line.text.length * 0.055, 3.6, 7.5), true);
+    directedGap = DIRECTED_MIN_GAP;
+    // Words and motion agree: the speaker starts doing what it says (unless it flies for the hero).
+    if (line.behavior && bird.heroMode === HERO_NONE) {
+      endReaction(bird, 10);
+      bird.overrideBehavior = line.behavior;
+      bird.overrideTimer = DIRECTED_BEHAVIOR_SECONDS;
+      // A visit is a commitment: a speaker that is sitting or landing finishes its visit first (the
+      // new behaviour is queued behind it; JC_DIRECTOR_LINE no longer lifts anyone off).
+    }
+    const name = birdName(bird, locale);
+    pushEvent("npc_call", "flock", `${name} · ${speciesLabel(bird, locale)}`, line.text);
+    director.lastLine = { name, text: line.text };
+    line.pending = false;
+    directedPending--;
+    director.played++;
+    director.totalPlayed++;
+    return true;
+  };
+
+  const updateDirectedLines = (dt: number, count: number) => {
+    // A reply or "…" bubble has the floor: the schedule waits until it is gone.
+    for (const bubble of bubbles) if (bubble.active && bubble.reply) return;
+    directedGap = Math.max(0, directedGap - dt);
+    for (const line of directedLines) {
+      if (!line.pending) continue;
+      if (line.startIn > 0) {
+        line.startIn -= dt;
+        continue;
+      }
+      line.waitLeft -= dt;
+      const bird = line.slot < count ? birds[line.slot] : null;
+      if (!bird || line.waitLeft <= 0 || (race.active && bird.heroMode === HERO_RACE)) {
+        dropDirectedLine(line);
+        continue;
+      }
+      if (directedGap <= 0) playDirectedLine(line, bird);
+    }
+  };
+
+  const sceneActivity = (bird: WildBird): NpcSceneActivity => {
+    if (bird.perched) return "perched";
+    if (bird.heroMode === HERO_RACE) return "racing";
+    if (bird.heroMode !== HERO_NONE || bird.reaction === REACT_TAG) return "with_hero";
+    if (bird.startleTimer > 0 && bird.reaction === REACT_NONE) return "scatter_evade";
+    return bird.activeBehavior;
+  };
+
+  const SCENE_RADIUS = 260;
+  const SCENE_EVENT_MAX_AGE = 90;
+  /** The real birds near the hero (in view and in bubble range first) and the recent events. */
+  const readScene = (playerPos: THREE.Vector3, cameraPos: THREE.Vector3, playerYaw: number): NpcScene => {
+    if (!enabled) {
+      sceneSlotsSent.fill(0);
+      return { birds: [], events: [] };
+    }
+    // The first request can come before the first flying frame: place the flock and aim the
+    // view test here rather than read a sky nobody has set up yet.
+    if (!initializedAroundPlayer) reseedAround(playerPos, playerYaw);
+    sceneSlotsSent.fill(0);
+    lastCameraPos.copy(cameraPos);
+    hFwdX = -Math.sin(playerYaw);
+    hFwdZ = -Math.cos(playerYaw);
+    hRightX = Math.cos(playerYaw);
+    hRightZ = -Math.sin(playerYaw);
+    const count = activeBirdCount();
+    const near: Array<{ bird: WildBird; distance: number; inView: boolean; rank: number }> = [];
+    for (let i = 0; i < count && i < birds.length; i++) {
+      const bird = birds[i];
+      const distance = bird.position.distanceTo(playerPos);
+      if (distance > SCENE_RADIUS) continue;
+      const inView = inCameraView(bird.position.x, bird.position.y + 2, bird.position.z, 0.85);
+      // Birds that could actually show a bubble right now come first, then any in view.
+      const speakable = inView && bird.position.distanceTo(lastCameraPos) < BARK_RANGE;
+      near.push({ bird, distance, inView, rank: speakable ? 0 : inView ? 1 : 2 });
+    }
+    near.sort((a, b) => a.rank - b.rank || a.distance - b.distance);
+    const sceneBirds: NpcSceneBird[] = [];
+    for (const { bird, distance, inView } of near) {
+      if (sceneBirds.length >= MAX_SCENE_BIRDS) break;
+      sceneSlotsSent[bird.slot] = 1;
+      sceneBirds.push({
+        ref: `b${bird.slot}`,
+        // The English name exactly as the bubble title shows it: a BIRD_NICKNAMES nickname, with
+        // the flock's overflow numeral past the end of the list ("Kalu 2"), which the route accepts.
+        name: birdName(bird, "en"),
+        birdId: bird.birdId,
+        personality: bird.personality,
+        activity: sceneActivity(bird),
+        distance: Math.round(distance),
+        inView,
+      });
+    }
+    const events: NpcSceneEvent[] = [];
+    for (const entry of sceneEvents) {
+      const ago = flockTime - entry.at;
+      if (!(ago <= SCENE_EVENT_MAX_AGE)) continue;
+      const event: NpcSceneEvent = { kind: entry.kind, secondsAgo: Math.max(0, Math.round(ago)) };
+      if (entry.slot >= 0 && sceneSlotsSent[entry.slot] === 1) event.ref = `b${entry.slot}`;
+      events.push(event);
+    }
+    events.sort((a, b) => a.secondsAgo - b.secondsAgo);
+    return { birds: sceneBirds, events: events.slice(0, MAX_SCENE_EVENTS) };
+  };
+
+  const getDirectorDebug = (): NpcDirectorDebugState => ({
+    source: director.applied ? director.source : null,
+    sourceReason: director.applied ? director.sourceReason ?? null : null,
+    ageSeconds: director.applied ? Math.round((performance.now() - director.appliedAt) / 100) / 10 : null,
+    lines: {
+      received: director.received,
+      played: director.played,
+      dropped: director.dropped,
+      queued: directedPending,
+    },
+    totals: {
+      received: director.totalReceived,
+      played: director.totalPlayed,
+      dropped: director.totalDropped,
+    },
+    lastLine: director.lastLine,
+    scriptedBarks: scriptedBarksAllowed(),
+  });
 
   // The bird most likely to answer a message: nearest of the asked species, else nearest of any.
   const pickSpeaker = (target: BirdId | "all", playerPos: THREE.Vector3): WildBird | null => {
@@ -1310,6 +5288,7 @@ export function createNpcFlock(
     bubble.hold = 0;
     bubble.reply = true;
     bubble.thinking = true;
+    bubble.directed = false;
     paintBubble(bubble, birdName(bird, currentLocale), "…", currentLocale);
   };
 
@@ -1325,6 +5304,7 @@ export function createNpcFlock(
       bubble.hold = 10;
       bubble.reply = true;
       bubble.thinking = false;
+      bubble.directed = false;
       paintBubble(bubble, title, text, locale);
     }
     bird.barkCooldown = BARK_BIRD_COOLDOWN;
@@ -1370,6 +5350,7 @@ export function createNpcFlock(
     if (winner === null) {
       heroBag.shinies = Math.min(20, heroBag.shinies + 1);
       race.winnerName = "hero";
+      recordSceneEvent("race_hero_won", lead);
       pushEvent(
         "economy",
         "hero",
@@ -1386,6 +5367,7 @@ export function createNpcFlock(
       if (second) queueBark(second, "raceLose", 1.8);
     } else {
       race.winnerName = birdName(winner, "en");
+      recordSceneEvent("race_bird_won", winner);
       const species = speciesLabel(winner, locale);
       pushEvent(
         "flock",
@@ -1479,8 +5461,10 @@ export function createNpcFlock(
       if (nest.twigs >= needed && nest.level < 5) {
         nest.twigs = 0;
         nest.level++;
-        nest.mesh.scale.setScalar(1 + (nest.level - 1) * 0.22);
+        if (nest.anchored) layoutNest(nest);
+        else nest.body.scale.setScalar(nestScale(nest));
         drawNestPill(nest, currentLocale);
+        recordSceneEvent("nest_upgraded", null);
       }
       totalGifts++;
       pushEvent(
@@ -1553,12 +5537,19 @@ export function createNpcFlock(
     queuedBark.bird = null;
     vignetteLeft = 0;
     for (const bubble of bubbles) hideBubble(bubble);
+    // Disable or a reseed: queued lines and the last scene's refs no longer describe this sky.
+    dropAllDirectedLines();
+    sceneSlotsSent.fill(0);
   };
 
   const reseedAround = (pos: THREE.Vector3, yaw: number) => {
     initializedAroundPlayer = true;
     resetHeroState();
+    jc.reseeds++; // journal:D
     for (const bird of birds) placeBirdAhead(bird, pos, yaw, true);
+    // Some of them start out sitting, once the world is in (see seatAtStart).
+    armStartSeating();
+    lastReseedAt = flockTime;
   };
 
   const applyTrade = (trade: TradeTransfer) => {
@@ -1579,7 +5570,13 @@ export function createNpcFlock(
     locale: Locale,
     heroReply = false,
   ): NpcSpeaker | null => {
+    journalDirective(directive); // journal:D/G (reads the outgoing directive, so before the swap)
     activeDirective = directive;
+    // Birds adopt a changed species behaviour each after its own delay (see the bird loop).
+    directiveSerial++;
+    directiveFast = heroReply;
+    // Lines are queued (or, with the flock off, dropped) before anything else can return early.
+    queueDirectedLines(directive, locale);
     if (directive.trade) {
       applyTrade(directive.trade);
       pushEvent(
@@ -1591,8 +5588,20 @@ export function createNpcFlock(
       );
     }
 
-    if (directive.groupPlan) {
+    // The local brain sends the same plan (kites calling crows and parakeets up a thermal) with
+    // nearly every directive; re-applying it re-rolled whole species every 14–28 s. A plan equal to
+    // the last one applied changes nothing for a while; a reply to the hero always applies.
+    const plan0 = directive.groupPlan;
+    const planKey = plan0 ? `${plan0.initiator}|${plan0.activity}|${plan0.callType}|${plan0.participants.join(",")}` : "";
+    const planRepeat = plan0 !== null && plan0 !== undefined && !heroReply
+      && planKey === lastPlanKey && flockTime - lastPlanAt < PLAN_REPEAT_WINDOW;
+    if (planRepeat) jc.planRepeats++; // journal:S
+    if (directive.groupPlan && !planRepeat) {
       const plan = directive.groupPlan;
+      lastPlanKey = planKey;
+      lastPlanAt = flockTime;
+      planSerial++;
+      jc.planApplied++; // journal:S
       const count = activeBirdCount();
       const initiatorBird = birds
         .slice(0, count)
@@ -1606,19 +5615,43 @@ export function createNpcFlock(
       }
 
       // A roost the hero asked for by message applies to everyone; the director's own (night,
-      // storm) roost only to each species' seeded subset, so the sky never falls asleep at once.
+      // storm) roost to all but the wakeful one or two.
       const roostPlan = plan.activity === "roost_perch";
-      const participantSet = new Set(plan.participants);
       let echoed = 0;
       for (let i = 0; i < count && i < birds.length; i++) {
         const b = birds[i];
-        if (!participantSet.has(b.birdId)) continue;
+        if (!plan.participants.includes(b.birdId)) continue;
         // Hero calls outrank the director.
         if (b.heroMode !== HERO_NONE) continue;
         if (roostPlan && !heroReply && !b.roostEligible) continue;
-        b.overrideBehavior = plan.activity;
-        b.overrideTimer = 18;
-        if (!roostPlan) b.perched = false;
+        // A visit is a commitment: sitters (and birds on their way down) are left to it. A roost
+        // plan still reaches them: a sit simply becomes the roost.
+        if (!roostPlan && b.site !== null && b.landPhase !== LAND_NONE && b.landPhase !== LAND_TAKEOFF) {
+          // (Foragers already at it stay for a forage plan, as before; a message never wakes a sleeper.)
+          if (!heroReply || b.sleeping || (plan.activity === "forage_food" && b.sitePurpose === PURPOSE_FORAGE)) {
+            jc.planSkipBusy++; // journal:S
+            continue;
+          }
+          // The hero asked by message: that does recruit sitters, each lifting off in its own moment.
+          if (b.landPhase === LAND_LANDED) {
+            if (b.takeoffDelay <= 0) {
+              b.takeoffDelay = 0.3 + seededUnit(b.seed * 2.9 + flockTime) * 2.2;
+              jDepCause[b.slot] = JC_GROUP_PLAN; // journal:D
+            }
+          } else if (b.landPhase === LAND_FINAL) {
+            takeOff(b, 3, Number.NaN, Number.NaN, JC_GROUP_PLAN);
+          } else {
+            releaseSlot(b, JC_GROUP_PLAN);
+          }
+        }
+        // Each answers after its own moment and keeps at it for its own while (seeded per bird,
+        // per plan), so a species never flips, or flips back, in one frame.
+        queueOverride(
+          b,
+          plan.activity,
+          18 * (0.8 + 0.4 * seededUnit(b.seed * 5.37 + planSerial * 0.41)),
+          heroReply ? 0.1 + seededUnit(b.seed * 3.17 + planSerial * 0.71) * 1.2 : 0.4 + seededUnit(b.seed * 3.17 + planSerial * 0.71) * PLAN_DELAY_SPREAD,
+        );
         if (b !== initiatorBird && echoed < 2 && b.position.distanceTo(playerPos) < 340) {
           echoed++;
           spawnCallRing(b.position, plan.callType, 34);
@@ -1675,6 +5708,8 @@ export function createNpcFlock(
 
     let responders = 0;
     let answerer: WildBird | null = null;
+    /** The bird the director hears about (the race's lead racer has no answer bark of its own). */
+    let eventBird: WildBird | null = null;
 
     if (callType === "gather") {
       for (const bird of birds) if (bird.heroMode === HERO_GATHER) releaseHero(bird);
@@ -1700,6 +5735,7 @@ export function createNpcFlock(
       thermal.baseY = Math.max(0, playerPos.y - 180);
       thermal.timeLeft = THERMAL_SECONDS;
       thermal.age = 0;
+      thermalShared = false;
       thermalGroup.visible = true;
       const list = collectCandidates(playerPos, CALL_RADIUS);
       // Natural soarers first; if few answer, anyone else nearby joins the spiral.
@@ -1790,6 +5826,7 @@ export function createNpcFlock(
           "play",
         );
         if (!quiet) barkSoon(list[0], "raceStart", true, false, 6);
+        eventBird = list[0];
         if (n > 1) queueBark(list[1], "call_play", 2.6);
       }
       responders = n;
@@ -1823,6 +5860,8 @@ export function createNpcFlock(
         callType,
       );
     }
+    // The message path's courtesy gather is not something the hero "called".
+    if (!quiet) recordSceneEvent(HERO_CALL_EVENTS[callType], answerer ?? eventBird);
     lastHeroCall = callType;
     return responders;
   };
@@ -1870,19 +5909,25 @@ export function createNpcFlock(
     let lifted = 0;
     for (let j = 0; j < count && j < birds.length; j++) {
       const other = birds[j];
-      if (!other.perched || other.heroMode === HERO_ROOST) continue;
-      if (Math.hypot(other.position.x - origin.position.x, other.position.z - origin.position.z) > 45) continue;
-      other.perched = false;
-      other.perchPoint = null;
-      other.perchCooldown = 14;
-      other.position.y += 2.2;
-      other.verticalSpeed = 9;
+      if ((!other.perched && other.landPhase !== LAND_FINAL) || other.heroMode === HERO_ROOST) continue;
+      // Sleepers further than a few wingspans from the commotion sleep on.
+      if (Math.hypot(other.position.x - origin.position.x, other.position.z - origin.position.z) > (other.sleeping ? 20 : 45)) continue;
+      // Lift off within a moment of each other, away from the hero.
+      if (other.perched && other.takeoffDelay <= 0) jDepCause[j] = JC_FLUSH; // journal:D (a pending departure keeps its cause)
+      if (other.perched) other.takeoffDelay = other.takeoffDelay > 0 ? other.takeoffDelay : 0.02 + Math.random() * 0.35;
+      else takeOff(other, other.sleeping ? 6 : 14, playerPos.x, playerPos.z, JC_FLUSH);
+      // Woken sleepers resettle within seconds rather than flying all night.
+      other.perchCooldown = Math.max(other.perchCooldown, other.sleeping ? 6 : 14);
       other.startleTimer = 3 + seededUnit(other.seed * 5.3) * 1.2;
       lifted++;
     }
+    // journal:D
+    jc.flushes++;
+    jc.flushBirds += lifted;
     spawnCallRing(origin.position, "roost", 42);
     onBirdCall(origin.birdId, false, clamp(origin.position.distanceTo(playerPos) / 360, 0.1, 0.8));
     barkSoon(origin, "flushed", true, lifted >= 3, 3);
+    recordSceneEvent("hero_flushed_perch", origin);
   };
 
   // One bounded bit of ambient business between two birds near the hero.
@@ -1891,7 +5936,9 @@ export function createNpcFlock(
     let b: WildBird | null = null;
     for (let i = 0; i < count && i < birds.length; i++) {
       const bird = birds[i];
-      if (bird.heroMode !== HERO_NONE || bird.reaction !== REACT_NONE || bird.perched || bird.startleTimer > 0) continue;
+      if (bird.heroMode !== HERO_NONE || bird.reaction !== REACT_NONE || bird.landPhase !== LAND_NONE || bird.startleTimer > 0 || bird.sleeping) continue;
+      // A bird whose rest is due (or that has a site) goes to rest rather than play.
+      if (bird.loafTimer <= 0 || bird.site !== null) continue;
       const d = bird.position.distanceTo(playerPos);
       if (d < 40 || d > 240 || bird.position.distanceTo(lastCameraPos) > BARK_RANGE - 20) continue;
       // Only scenes the player can actually watch.
@@ -1901,6 +5948,8 @@ export function createNpcFlock(
       else break;
     }
     if (!a) return;
+    // The little scene still plays out, but silently while the director's lines have the floor.
+    const talk = !directedBusy();
     const roll = Math.random();
     if (!b || a.personality === "showoff" || roll < 0.3) {
       a.reaction = REACT_LOOP;
@@ -1910,7 +5959,7 @@ export function createNpcFlock(
       a.reactionY = a.position.y;
       a.orbitAngle = Math.atan2(a.position.z - a.reactionZ, a.position.x - a.reactionX);
       vignetteLeft = 6;
-      tryBark(a, "vigLoop", true, true);
+      if (talk) tryBark(a, "vigLoop", true, true);
     } else if (roll < 0.68) {
       a.reaction = REACT_FLEE;
       a.reactionTimer = 8;
@@ -1920,8 +5969,10 @@ export function createNpcFlock(
       b.reactionTimer = 8;
       b.reactionPartner = a;
       vignetteLeft = 8;
-      tryBark(a, "vigBicker", true, true, b);
-      queueBark(b, "vigBickerReply", 2.4, a);
+      if (talk) {
+        tryBark(a, "vigBicker", true, true, b);
+        queueBark(b, "vigBickerReply", 2.4, a);
+      }
     } else {
       a.reaction = REACT_PAIR_LEAD;
       a.reactionTimer = 10;
@@ -1933,7 +5984,7 @@ export function createNpcFlock(
       b.reactionTimer = 10;
       b.reactionPartner = a;
       vignetteLeft = 10;
-      tryBark(a, "vigPair", true, true, b);
+      if (talk) tryBark(a, "vigPair", true, true, b);
     }
   };
 
@@ -1955,13 +6006,25 @@ export function createNpcFlock(
     playerSpecies,
   ) => {
     root.visible = flying && enabled;
-    if (!flying || !enabled) return;
+    flyingNow = flying && enabled;
+    if (!flying || !enabled) {
+      // Hidden or switched off: the director's lines are not saved up for later.
+      dropAllDirectedLines();
+      return;
+    }
 
     if (!templatesStarted) ensureSpeciesTemplates();
     if (!initializedAroundPlayer) reseedAround(playerPos, playerYaw);
     lastPlayerYaw = playerYaw;
     lastCameraPos.copy(cameraPos);
     if (paused || dt <= 0) return;
+    flockTime += dt;
+    // Hero perching and taking off, for the director (seeded on the first frame: no false edge).
+    if (lastResting === null) lastResting = resting;
+    else if (resting !== lastResting) {
+      lastResting = resting;
+      recordSceneEvent(resting ? "hero_perched" : "hero_took_off", null);
+    }
 
     // Animate expanding 3D acoustic call rings and nest sky indicators.
     for (const ring of rings) {
@@ -1978,8 +6041,33 @@ export function createNpcFlock(
       }
     }
 
+    // Surfaces: the map's grid (swapped wholesale when the real map reveals), water, perches,
+    // the flock-wide search budget, idle sites, and one nest anchoring check at a time.
+    if (grid !== lastGrid) {
+      if (lastGrid !== null) {
+        onGridSwap();
+        // The real map arriving soon after a reseed lifts the roof sitters seated at the start:
+        // seat the start's share again on the new map (the scene has only just appeared).
+        if (flockTime - lastReseedAt < START_SEAT_REARM) armStartSeating();
+      }
+      lastGrid = grid;
+    }
+    lastOpenWater = openWater;
+    lastPerches = (scene.userData.perches as Perch[] | undefined) ?? EMPTY_PERCHES;
+    refreshDeckSet();
+    searchTokens = Math.min(2, searchTokens + dt * 4);
+    heroSearchUsed = false;
+    tickSites(dt);
+    nestAnchorTimer -= dt;
+    if (nestAnchorTimer <= 0) {
+      nestAnchorTimer = 0.8;
+      anchorNest(nests[nestAnchorCursor], cameraPos);
+      nestAnchorCursor = (nestAnchorCursor + 1) % nests.length;
+    }
+
     const pulse = reducedMotion ? 1 : 0.9 + Math.sin(sceneTime * 1.9) * 0.14;
     for (const nest of nests) {
+      if (!nest.anchored) continue;
       const camDist = nest.position.distanceTo(cameraPos);
       nest.glowRing.scale.setScalar(pulse);
       nest.beacon.visible = camDist < 1_750;
@@ -2010,6 +6098,8 @@ export function createNpcFlock(
     }
 
     const count = activeBirdCount();
+    seatAtStart(count);
+    drawInToGround(count, dt);
     const fwdX = -Math.sin(playerYaw);
     const fwdZ = -Math.cos(playerYaw);
     const rightX = Math.cos(playerYaw);
@@ -2095,6 +6185,22 @@ export function createNpcFlock(
       if (thermal.timeLeft <= 0) {
         endThermal();
       } else {
+        // Once per thermal: the hero and at least two called birds climbing the same column.
+        if (!thermalShared && Math.hypot(playerPos.x - thermal.x, playerPos.z - thermal.z) < THERMAL_RADIUS) {
+          let climbers = 0;
+          let firstClimber: WildBird | null = null;
+          for (let i = 0; i < count && i < birds.length; i++) {
+            const bird = birds[i];
+            if (bird.heroMode !== HERO_SOAR) continue;
+            if (Math.hypot(bird.position.x - thermal.x, bird.position.z - thermal.z) >= THERMAL_RADIUS + 20) continue;
+            climbers++;
+            if (!firstClimber) firstClimber = bird;
+          }
+          if (climbers >= 2) {
+            thermalShared = true;
+            recordSceneEvent("thermal_shared", firstClimber);
+          }
+        }
         const envelope = Math.min(1, thermal.age / 1.5) * Math.min(1, thermal.timeLeft / 3);
         thermalGroup.position.set(thermal.x, thermal.baseY, thermal.z);
         thermalColumnMat.opacity = 0.06 * envelope;
@@ -2133,15 +6239,18 @@ export function createNpcFlock(
       }
     }
 
+    if (directedPending > 0) updateDirectedLines(dt, count);
+
     // Autonomous bird-to-bird acoustic signaling: birds initiate spontaneous group activities,
     // never touching birds that answer the hero or are busy reacting to it.
     autonomousCallCooldown -= dt;
     if (autonomousCallCooldown <= 0 && count > 0) {
       autonomousCallCooldown = 7 + Math.random() * 5;
       const nearby = birds.slice(0, count).filter((b) => (
-        !b.perched
+        b.landPhase === LAND_NONE
         && b.heroMode === HERO_NONE
         && b.reaction === REACT_NONE
+        && !b.sleeping
         && b.position.distanceTo(playerPos) < 320
       ));
       if (nearby.length >= 2) {
@@ -2156,25 +6265,26 @@ export function createNpcFlock(
         onBirdCall(caller.birdId, false, clamp(caller.position.distanceTo(playerPos) / 380, 0.15, 0.9));
 
         let joined = 0;
+        planSerial++;
         for (const mate of nearby) {
           if (mate === caller || mate.position.distanceTo(caller.position) > 190) continue;
+          // Each mate answers the call after its own short moment, for its own while.
+          const u = seededUnit(mate.seed * 4.41 + planSerial * 0.37);
+          const delay = 0.2 + u * 2.3;
+          const hold = 0.85 + seededUnit(mate.seed * 6.03 + planSerial * 0.53) * 0.3;
           if (callType === "soar" && (mate.birdId === "chil" || mate.birdId === "crow")) {
-            mate.overrideBehavior = "soar_thermal";
+            queueOverride(mate, "soar_thermal", 12 * hold, delay);
             mate.thermalCenterX = caller.position.x;
             mate.thermalCenterZ = caller.position.z;
-            mate.overrideTimer = 12;
             joined++;
           } else if (callType === "play" && (mate.birdId === caller.birdId || mate.birdId === "crow")) {
-            mate.overrideBehavior = "aerial_play";
-            mate.overrideTimer = 11;
+            queueOverride(mate, "aerial_play", 11 * hold, delay);
             joined++;
           } else if (callType === "share") {
-            mate.overrideBehavior = "share_trade";
-            mate.overrideTimer = 10;
+            queueOverride(mate, "share_trade", 10 * hold, delay);
             joined++;
           } else if (callType === "gather" && mate.birdId === caller.birdId) {
-            mate.overrideBehavior = "migrate_stream";
-            mate.overrideTimer = 12;
+            queueOverride(mate, "migrate_stream", 12 * hold, delay);
             joined++;
           }
         }
@@ -2198,9 +6308,11 @@ export function createNpcFlock(
     idleBarkTimer -= dt;
     if (idleBarkTimer <= 0) {
       idleBarkTimer = 8 + Math.random() * 7;
+      // The director's own lines are the chatter while they last.
+      const quiet = directedBusy();
       let speaker: WildBird | null = null;
       let bestScore = 0;
-      for (let i = 0; i < count && i < birds.length; i++) {
+      for (let i = 0; i < count && i < birds.length && !quiet; i++) {
         const bird = birds[i];
         if (bird.heroMode === HERO_RACE || bird.barkCooldown > 0) continue;
         if (bird.position.distanceTo(playerPos) > 120 || bird.position.distanceTo(cameraPos) > BARK_RANGE) continue;
@@ -2231,7 +6343,6 @@ export function createNpcFlock(
 
     const wind = FOLIAGE_WIND_TARGET;
     const windScale = activeDirective.windSensitivity;
-    const perches = (scene.userData.perches as Perch[] | undefined) ?? [];
     const focusLandmark = landmarkByKind(activeDirective.focusLandmark);
     const focusWorld = focusLandmark ? coordinatesToWorld(focusLandmark.lat, focusLandmark.lon) : null;
     // A boost (54 m/s at full throttle) or a dive counts as a fast pass.
@@ -2246,6 +6357,11 @@ export function createNpcFlock(
     for (let i = 0; i < birds.length; i++) {
       const bird = birds[i];
       if (i >= count) {
+        jIntent[i] = 255; // journal:A — out of the journal while inactive
+        jQueuedSince[i] = -1; // journal:S
+        if (bird.site) releaseSlot(bird, JC_DENSITY);
+        bird.landPhase = LAND_NONE;
+        bird.perched = false;
         if (bird.heroMode !== HERO_NONE) releaseHero(bird);
         if (bird.reaction !== REACT_NONE) endReaction(bird, 0);
         bird.pendingBark = null;
@@ -2257,6 +6373,57 @@ export function createNpcFlock(
       const spec = birdById(bird.birdId);
       const dir = activeDirective.directives[bird.birdId];
 
+      // The species' director behaviour reaches each bird after its own seeded delay (a changed
+      // directive staggers over ~1.5–11.5 s; an unchanged one changes nothing).
+      const dirBehavior = dir?.behavior ?? ecology.defaultBehavior;
+      if (dirBehavior !== bird.followBehavior) {
+        if (bird.followDelay < 0) {
+          const u = seededUnit(bird.seed * 7.31 + directiveSerial * 0.618);
+          bird.followDelay = directiveFast ? 0.2 + u * 1.5 : FOLLOW_DELAY_MIN + u * FOLLOW_DELAY_SPREAD;
+          // journal:S
+          jc.adoptN++;
+          jc.adoptSum += bird.followDelay;
+          if (bird.followDelay > jc.adoptMax) jc.adoptMax = bird.followDelay;
+        } else {
+          bird.followDelay -= dt;
+          if (bird.followDelay <= 0) {
+            bird.followBehavior = dirBehavior;
+            bird.followDelay = -1;
+          }
+        }
+      } else {
+        bird.followDelay = -1;
+      }
+      // Dusk and dawn: every bird turns in (and wakes) in its own time, on the same day/night
+      // signal as the night ground-forage gate. Nothing it carries goes to bed with it.
+      const wantSleep = ambienceNight;
+      if (wantSleep !== bird.sleeping) {
+        if (bird.sleepDelay < 0) {
+          bird.sleepDelay = SLEEP_DELAY_MIN + seededUnit(bird.seed * 9.17 + (wantSleep ? 0.5 : 1.5)) * SLEEP_DELAY_SPREAD;
+        } else {
+          bird.sleepDelay -= dt;
+          if (bird.sleepDelay <= 0) {
+            bird.sleeping = wantSleep;
+            bird.sleepDelay = -1;
+            // (A twig already on its way to a nest rim is delivered first.)
+            if (wantSleep && bird.sitePurpose !== PURPOSE_NEST) bird.carrying = null;
+            jc.sleepTurns++; // journal:S
+          }
+        }
+      } else {
+        bird.sleepDelay = -1;
+      }
+      // A group plan or call this bird has heard takes hold after its own moment.
+      if (bird.planBehavior !== null) {
+        bird.planDelay -= dt;
+        if (bird.planDelay <= 0) {
+          if (bird.heroMode === HERO_NONE) {
+            bird.overrideBehavior = bird.planBehavior;
+            bird.overrideTimer = bird.planSeconds;
+          }
+          bird.planBehavior = null;
+        }
+      }
       if (bird.overrideTimer > 0) {
         bird.overrideTimer -= dt;
         if (bird.overrideTimer <= 0) bird.overrideBehavior = null;
@@ -2291,26 +6458,64 @@ export function createNpcFlock(
       const heroMode = bird.heroMode;
       const heroLocked = heroMode !== HERO_NONE;
 
-      let baseBehavior: BirdBehavior = bird.overrideBehavior ?? dir?.behavior ?? ecology.defaultBehavior;
-      // Only a seeded third of each species obeys a director's mass roost; the rest stay aloft.
+      let baseBehavior: BirdBehavior = bird.overrideBehavior ?? bird.followBehavior;
+      // A director's mass roost reaches everyone but the wakeful one or two.
       if (baseBehavior === "roost_perch" && bird.overrideBehavior === null && !bird.roostEligible) {
         baseBehavior = ecology.defaultBehavior;
       }
+      // Night: everyone roosts (the director itself only turns the small birds in); a director or
+      // override behaviour waits for dawn (an override that runs out first is simply dropped).
+      if (bird.sleeping) baseBehavior = "roost_perch";
       // Low energy gently nudges free-will birds to eat or soar/roost naturally (never a hero call).
       const wantedBehavior: BirdBehavior = !heroLocked && bird.energy < 24 ? "roost_perch" : baseBehavior;
+      bird.intent = wantedBehavior;
+      // A visit is a commitment: while approaching or standing, the intention it was made with is
+      // held; a different live intention waits (is queued) until the visit ends. Hero calls and
+      // reactions are not held (they lift the bird off when they start).
+      const visiting = bird.site !== null
+        && (bird.landPhase === LAND_APPROACH || bird.landPhase === LAND_FINAL || bird.landPhase === LAND_LANDED);
+      // Bedtime ends a visit to the ground on the way in (nobody lands to feed at night); a ground
+      // visit already under way ends in the landed branch below.
+      const nightGround = bird.sleeping && bird.site !== null && bird.site.kind === SITE_GROUND;
+      const held = visiting && !heroLocked && bird.reaction === REACT_NONE
+        && !(nightGround && bird.landPhase === LAND_APPROACH);
+      const intention: BirdBehavior = held ? bird.visitBehavior : wantedBehavior;
+      // journal:S — the queue: since when the live intention has differed from the held one.
+      if (held && wantedBehavior !== bird.visitBehavior) {
+        if (jQueuedSince[i] < 0) {
+          jQueuedSince[i] = flockTime;
+          jc.qN++;
+        }
+      } else if (jQueuedSince[i] >= 0) {
+        const wait = flockTime - jQueuedSince[i];
+        if (held) jc.qLapsed++;
+        else jc.qApplied++;
+        jc.qWaitSum += wait;
+        if (wait > jc.qWaitMax) jc.qWaitMax = wait;
+        jQueuedSince[i] = -1;
+      }
       // With no roost in reach (water, parks), ride a thermal to recharge before searching again.
       if (bird.thermalRest > 0) bird.thermalRest = Math.max(0, bird.thermalRest - dt);
-      let behavior: BirdBehavior = wantedBehavior === "roost_perch" && bird.thermalRest > 0
+      // The bird's own behaviour, before a hero call or a reaction relabels it.
+      const ownBehavior: BirdBehavior = intention === "roost_perch" && bird.thermalRest > 0
         ? "soar_thermal"
-        : wantedBehavior;
+        : intention;
+      let behavior: BirdBehavior = ownBehavior;
       if (heroLocked) {
         behavior = heroMode === HERO_ROOST && bird.thermalRest > 0 ? "soar_thermal" : HERO_MODE_BEHAVIOR[heroMode];
       } else if (bird.reaction !== REACT_NONE) {
         behavior = REACTION_BEHAVIOR[bird.reaction];
       }
       bird.activeBehavior = behavior;
-      // A bird that gave up roosting releases its claimed spot for others.
-      if (!bird.perched && bird.perchPoint && behavior !== "roost_perch") bird.perchPoint = null;
+      // journal:A — the intention before the thermal-rest swap, and who set it.
+      journalIntent(
+        bird,
+        heroLocked ? HERO_MODE_BEHAVIOR[heroMode] : bird.reaction !== REACT_NONE ? REACTION_BEHAVIOR[bird.reaction] : intention,
+        heroLocked,
+        baseBehavior,
+        dir ? bird.followBehavior : undefined,
+        held,
+      );
 
       const dxPlayer = bird.position.x - playerPos.x;
       const dzPlayer = bird.position.z - playerPos.z;
@@ -2325,53 +6530,111 @@ export function createNpcFlock(
         ? heroMode !== HERO_RACE && flatDistToPlayer > 1500
         : flatDistToPlayer > 820 || (aheadDot < -360 && flatDistToPlayer > 460);
       if (tooFar) {
-        if (heroLocked) releaseHero(bird);
-        endReaction(bird, 0);
-        placeBirdAhead(bird, playerPos, playerYaw, false);
+        // A bird on a surface, landing or lifting off finishes its visit where it is: it is only
+        // retired once beyond sight and out of frame. A flying bird is never removed (nor, in
+        // placeBirdAhead, placed) inside the camera's view closer than POP_GUARD_DIST.
+        const lp = bird.landPhase;
+        const committedVisit = lp === LAND_TAKEOFF
+          || (bird.site !== null && (lp === LAND_APPROACH || lp === LAND_FINAL || lp === LAND_LANDED));
+        const camD = bird.position.distanceTo(cameraPos);
+        const inView = inCameraView(bird.position.x, bird.position.y, bird.position.z, 1.05);
+        let recycle = false;
+        if (committedVisit) {
+          if (lp !== LAND_TAKEOFF && camD > SETTLED_RETIRE_DIST && !inView) {
+            recycle = true;
+            jc.retiredSettled++; // journal:D
+          } else if (jRecycleHold[i] !== 1) {
+            jRecycleHold[i] = 1;
+            jc.recycleRefused++; // journal:D
+          }
+        } else if (inView && camD < POP_GUARD_DIST) {
+          if (jRecycleHold[i] !== 2) {
+            jRecycleHold[i] = 2;
+            jc.recycleDeferred++; // journal:D
+          }
+        } else {
+          recycle = true;
+        }
+        if (recycle) {
+          jRecycleHold[i] = 0;
+          if (heroLocked) releaseHero(bird);
+          endReaction(bird, 0);
+          placeBirdAhead(bird, playerPos, playerYaw, false);
+          trySeedSettled(bird, playerPos, playerYaw);
+        }
+      } else {
+        jRecycleHold[i] = 0;
       }
 
       if (bird.perchCooldown > 0) bird.perchCooldown = Math.max(0, bird.perchCooldown - dt);
       if (bird.startleTimer > 0) bird.startleTimer = Math.max(0, bird.startleTimer - dt);
+      if (bird.landCooldown > 0) bird.landCooldown -= dt;
+      if (bird.searchCooldown > 0) bird.searchCooldown -= dt;
+      // The flying bout runs down (slower under flight-heavy behaviours: the bird's own, not a hero
+      // call's or a reaction's label); when it runs out the bird decides what kind of rest it wants.
+      if (bird.loafTimer > 0 && bird.landPhase === LAND_NONE) {
+        const stretch = ownBehavior === ecology.defaultBehavior
+          ? 1
+          : Math.min(FLIGHT_FACTOR[ownBehavior] ?? 1, FLIGHT_FACTOR_CAP[bird.birdId]?.[ownBehavior] ?? Infinity);
+        bird.loafTimer -= dt / stretch;
+        if (bird.loafTimer <= 0) {
+          bird.restKind = rollRestKind(bird, ownBehavior);
+          if (bird.fullBout) jRestDue[jSp[i] * 2 + (bird.restKind === PURPOSE_FORAGE ? 0 : 1)]++; // journal:S
+        }
+      }
 
       // Economic ticks: foraging, gathering twigs, building nests, collecting shinies, trading.
+      // Where there is ground to land on, finds happen down there (a forager on its way down waits
+      // for the landing, and twigs are delivered at the nest rim); elsewhere, in the air as before.
+      const groundFind = bird.sitePurpose === PURPOSE_FORAGE && bird.landPhase === LAND_LANDED;
+      const findWaits = bird.site !== null && !groundFind
+        && (bird.sitePurpose === PURPOSE_FORAGE || bird.sitePurpose === PURPOSE_NEST);
+      // A feeding visit feeds whatever the bird had in mind when it came down.
+      const findBehavior: BirdBehavior = groundFind
+        && behavior !== "forage_food" && behavior !== "skim_water" && behavior !== "gather_twigs" && behavior !== "collect_shinies"
+        ? "forage_food"
+        : behavior;
+      // A visit's minimum stands even after the find it came for.
+      const stayFor = groundFind ? Math.max(0, bird.dwellMin - bird.landedFor) : 0;
       bird.actionTimer -= dt;
-      if (bird.actionTimer <= 0 && !bird.perched) {
-        bird.actionTimer = 7 + seededUnit(bird.seed + sceneTime) * 6;
-        if (behavior === "forage_food" || behavior === "skim_water") {
+      // No finds (and nothing carried) at night.
+      if (bird.actionTimer <= 0 && (!bird.perched || groundFind) && !findWaits && !ambienceNight) {
+        bird.actionTimer = groundFind
+          ? 4 + seededUnit(bird.seed + sceneTime) * 4
+          : 7 + seededUnit(bird.seed + sceneTime) * 6;
+        if (groundFind) bird.peckT = 0;
+        if (groundFind && findBehavior === "gather_twigs" && bird.carrying === "twigs") {
+          // Holding its twig until the visit ends (then it flies it to a nest).
+        } else if (findBehavior === "forage_food" || findBehavior === "skim_water") {
           flockBag.food = Math.min(99, flockBag.food + 1);
           bird.energy = Math.min(100, bird.energy + 18);
           bird.carrying = "food";
-          if (Math.random() < 0.25) tryBark(bird, "found_food");
-        } else if (behavior === "gather_twigs") {
+          if (heroSees(bird, distToPlayer)) recordSceneEvent("found_food", bird, 30);
+          if (Math.random() < 0.25 && !directedBusy()) tryBark(bird, "found_food");
+        } else if (findBehavior === "gather_twigs") {
           if (bird.carrying === "twigs") {
-            const nest = nearestNest(bird.position.x, bird.position.z);
-            nest.twigs++;
-            flockBag.twigs = Math.min(99, flockBag.twigs + 1);
-            bird.carrying = null;
-            const needed = nest.level * 5;
-            if (nest.twigs >= needed && nest.level < 5) {
-              nest.twigs = 0;
-              nest.level++;
-              nest.mesh.scale.setScalar(1 + (nest.level - 1) * 0.22);
-              drawNestPill(nest, currentLocale);
-              spawnCallRing(nest.position, "gather", 44);
-              const place = placeName(currentLocale, nest.areaName);
-              pushEvent(
-                "economy",
-                "economy",
-                currentLocale === "bn" ? `${place} · বাসা স্তর ${nest.level}` : `${place} nest Lv ${nest.level}`,
-                currentLocale === "bn" ? "ঝাঁক মিলে ঢাকার একটি বাসা বড় করল" : "Flock upgraded a communal Dhaka nest",
-              );
-            }
+            // No anchored nest in reach (or its rim is full): the old remote delivery.
+            const remoteNest = nearestNest(bird.position.x, bird.position.z);
+            // journal:B
+            jc.twigRemote++;
+            journalNest(remoteNest, JN_REMOTE);
+            deliverTwig(remoteNest, bird);
           } else {
             bird.carrying = "twigs";
-            if (Math.random() < 0.25) tryBark(bird, "found_twigs");
+            // Picked up: it feeds on a while (FIND_STAY_SHARE of what was left of its visit), then flies
+            // it to the nest. (Leaving at once put every finder at its minimum: the lawn emptied together.)
+            if (groundFind) bird.landTimer = Math.max(stayFor, bird.landTimer * FIND_STAY_SHARE);
+            if (heroSees(bird, distToPlayer)) recordSceneEvent("found_twigs", bird, 30);
+            if (Math.random() < 0.25 && !directedBusy()) tryBark(bird, "found_twigs");
           }
-        } else if (behavior === "collect_shinies") {
+        } else if (findBehavior === "collect_shinies") {
           flockBag.shinies = Math.min(99, flockBag.shinies + 1);
+          // Only its first find shortens the visit (later ones would whittle it down to the minimum).
+          if (groundFind && bird.carrying !== "shinies") bird.landTimer = Math.max(stayFor, bird.landTimer * FIND_STAY_SHARE);
           bird.carrying = "shinies";
-          if (Math.random() < 0.25) tryBark(bird, "found_shinies");
-        } else if (behavior === "share_trade" && bird.carrying) {
+          if (heroSees(bird, distToPlayer)) recordSceneEvent("found_shinies", bird, 30);
+          if (Math.random() < 0.25 && !directedBusy()) tryBark(bird, "found_shinies");
+        } else if (findBehavior === "share_trade" && bird.carrying) {
           bird.carrying = null;
           bird.energy = Math.min(100, bird.energy + 10);
           totalTrades++;
@@ -2387,8 +6650,12 @@ export function createNpcFlock(
       // Under a hero call energy never sags into the forced-roost band.
       if (heroLocked && bird.energy < 30) bird.energy = 30;
 
-      // Moment-to-moment reactions to the hero, for free birds only.
-      if (!heroLocked && !bird.perched && bird.reaction === REACT_NONE && bird.reactionCooldown <= 0 && bird.startleTimer <= 0) {
+      // Moment-to-moment reactions to the hero, for free birds only (not one whose rest is due, or
+      // that is on its way to a site: that rest comes first).
+      if (
+        !heroLocked && bird.landPhase === LAND_NONE && bird.site === null && bird.loafTimer > 0
+        && bird.reaction === REACT_NONE && bird.reactionCooldown <= 0 && bird.startleTimer <= 0 && !bird.sleeping
+      ) {
         const curiousCrow = bird.birdId === "crow" || bird.birdId === "tiya";
         const bold = bird.personality === "cheeky" || bird.personality === "showoff";
         if (playerSpecies === "chil" && bird.birdId === "crow" && flatDistToPlayer < 200 && !resting && mobBudget > 0) {
@@ -2435,52 +6702,118 @@ export function createNpcFlock(
         || bird.reaction === REACT_TAG
         || bird.reaction === REACT_CHASE
         || bird.reaction === REACT_MOB;
+      // A sleeping bird is only flushed by a much closer, lower pass.
+      const flushDist = bird.sleeping ? SLEEP_FLUSH_DIST : 70;
+      const flushAbove = bird.sleeping ? SLEEP_FLUSH_ABOVE : 40;
+      const startleDist = bird.sleeping && bird.perched ? SLEEP_STARTLE_DIST : 48;
       if (bird.perched && !heroLocked && playerFastPass && flushCooldown <= 0
-        && flatDistToPlayer < 70 && playerPos.y < bird.position.y + 40) {
+        && flatDistToPlayer < flushDist && playerPos.y < bird.position.y + flushAbove) {
         flushGroup(bird, count, playerPos);
-      } else if (!startleImmune && distToPlayer < 48 && playerFastPass && bird.startleTimer <= 0 && bird.birdId !== "chil") {
+      } else if (!startleImmune && distToPlayer < startleDist && playerFastPass && bird.startleTimer <= 0 && bird.birdId !== "chil") {
         bird.startleTimer = 4.2;
+        recordSceneEvent("hero_buzzed_birds", bird);
         if (bird.reaction !== REACT_NONE) endReaction(bird);
-        if (bird.perched) {
-          bird.perched = false;
-          bird.perchPoint = null;
-          bird.perchCooldown = 14;
-          bird.position.y += 2.2;
-          bird.verticalSpeed = 8;
+        if (bird.landPhase === LAND_LANDED) {
+          if (bird.takeoffDelay <= 0) jDepCause[i] = JC_STARTLE; // journal:D
+          if (bird.takeoffDelay <= 0) bird.takeoffDelay = 0.02 + Math.random() * 0.25;
+          // A woken sleeper resettles soon (nearby, see seekSite) rather than flying all night.
+          bird.perchCooldown = Math.max(bird.perchCooldown, bird.sleeping ? 6 : 14);
+        } else if (bird.landPhase === LAND_FINAL) {
+          takeOff(bird, 14, playerPos.x, playerPos.z, JC_STARTLE);
+        } else if (bird.landPhase === LAND_APPROACH) {
+          // A held approach is only broken by a disturbance like this one.
+          releaseSlot(bird, JC_STARTLE);
+          bird.perchCooldown = Math.max(bird.perchCooldown, 8);
         } else if (distToPlayer < 30 && (bird.personality === "grumpy" || Math.random() < 0.35)) {
           tryBark(bird, "buzzed", false, bird.personality === "grumpy");
         }
       }
 
-      if (bird.perched && bird.perchPoint) {
-        // Hero-called roosters hold their roof; and a perched hero never shoos its neighbours.
-        const holdRoost = heroMode === HERO_ROOST;
-        const crowded = !resting && distToPlayer < 56;
-        if (!holdRoost && ((behavior !== "roost_perch" && bird.energy > 68) || crowded)) {
-          bird.perched = false;
-          bird.perchPoint = null;
-          bird.perchCooldown = 12;
-          bird.position.y += 2.5;
-          bird.verticalSpeed = 7.5;
-          bird.speed = ecology.speedRange[0];
-        } else {
-          bird.position.set(bird.perchPoint.x, bird.perchPoint.y + spec.perchHeight * 1.28, bird.perchPoint.z);
-          bird.speed = 0;
-          bird.verticalSpeed = 0;
-          const idleTurn = reducedMotion ? 0 : Math.sin(sceneTime * 0.45 + bird.seed * 4) * 0.35;
-          euler.set(0, bird.yaw + idleTurn, 0);
-          bird.group.quaternion.setFromEuler(euler);
-          const camDist = bird.position.distanceTo(cameraPos);
-          bird.group.visible = camDist < 1_100;
-          if (bird.group.visible && bird.mixer && bird.flapAction && bird.glideAction && bird.restAction) {
-            bird.restWeight = THREE.MathUtils.lerp(bird.restWeight, 1, 1 - Math.exp(-5 * dt));
-            bird.flapAction.setEffectiveWeight(0);
-            bird.glideAction.setEffectiveWeight(1 - bird.restWeight);
-            bird.restAction.setEffectiveWeight(bird.restWeight);
-            bird.mixer.update(dt);
+      // ---- Surfaces: land, stand, lift off -------------------------------------------------
+      // A held visit keeps the purpose it was made for (its live purpose is only the queue).
+      const purpose = held && bird.site !== null ? bird.sitePurpose : landingPurpose(bird, behavior);
+      jPurpose[i] = purpose; // journal:B
+      if (bird.site && bird.landPhase !== LAND_LANDED && purpose !== bird.sitePurpose) {
+        // Only an unheld landing (a hero-locked bird) can change plans on the way down.
+        journalPlans(bird.sitePurpose, purpose); // journal:B
+        // Plans changed on the way down: abort (a flap-up if already in the final metres).
+        if (bird.landPhase === LAND_FINAL) takeOff(bird, 3, Number.NaN, Number.NaN, JC_PLANS);
+        else releaseSlot(bird, JC_PLANS);
+      }
+      if (bird.landPhase === LAND_LANDED) {
+        const site = bird.site;
+        if (!site) {
+          takeOff(bird, 4, Number.NaN, Number.NaN, JC_NO_SITE);
+        } else if (bird.takeoffDelay > 0) {
+          bird.takeoffDelay -= dt;
+          if (bird.takeoffDelay <= 0) {
+            // takeOff() starts the next flying bout (a full one after a rest that ran its course).
+            const awayFromHero = bird.startleTimer > 0 || flatDistToPlayer < 90;
+            takeOff(bird, bird.startleTimer > 0 && !bird.sleeping ? 14 : 6, awayFromHero ? playerPos.x : Number.NaN, playerPos.z, jDepCause[i]);
           }
+        } else if (heroMode !== HERO_ROOST) {
+          const onGround = site.kind === SITE_GROUND;
+          if (!resting && onGround && flatDistToPlayer < 32 && playerPos.y < bird.position.y + 20) {
+            // A big bird coming in low over the lawn: the whole party goes up together.
+            if (flushCooldown <= 0) flushGroup(bird, count, playerPos);
+            else departSite(site, 0, 0.45, JC_HERO_LAWN);
+          } else if (!resting && !onGround && distToPlayer < (bird.sleeping ? SLEEP_CLOSE_DIST : 20)) {
+            // Too close for comfort (a perched hero never shoos its neighbours).
+            bird.takeoffDelay = 0.05 + Math.random() * 0.3;
+            jDepCause[i] = JC_HERO_CLOSE; // journal:D
+          } else if (bird.sleeping && onGround) {
+            // Dusk: a feeding party breaks up, each in its own moment, and goes to roost.
+            bird.takeoffDelay = 0.3 + seededUnit(bird.seed * 4.1 + flockTime) * 5;
+            jDepCause[i] = JC_VISIT_DONE; // journal:D
+          } else if (bird.sitePurpose === PURPOSE_ROOST) {
+            // A roost lasts until the bird no longer wants to roost (dawn, the director moved on,
+            // energy back), and at least its minimum; each leaves in its own moment.
+            if (wantedBehavior !== "roost_perch" && bird.landedFor >= bird.dwellMin) {
+              bird.takeoffDelay = 0.3 + seededUnit(bird.seed * 3.3 + flockTime) * 4;
+              jDepCause[i] = JC_VISIT_DONE; // journal:D
+            }
+          } else if (
+            wantedBehavior === "roost_perch" && bird.sitePurpose === PURPOSE_LOAF && !onGround && site.kind !== SITE_NEST
+          ) {
+            // A daytime sit becomes the night's roost: the queued change applied in place.
+            bird.sitePurpose = PURPOSE_ROOST;
+            bird.visitBehavior = "roost_perch";
+            bird.landTimer = 0;
+            bird.dwellMin = Math.max(bird.dwellMin, bird.landedFor + ROOST_MIN_DWELL * 0.5);
+            jc.roostUpgrades++; // journal:S
+          } else if (bird.landTimer > 0) {
+            bird.landTimer -= dt;
+            if (bird.landTimer <= 0) {
+              if (bird.sitePurpose === PURPOSE_NEST && site.nest) {
+                // journal:B
+                jc.twigRim++;
+                journalNest(site.nest, JN_RIM);
+                deliverTwig(site.nest, bird);
+              }
+              // Foraging done: the party moves on together — those that have sat their own minimum.
+              if (bird.sitePurpose === PURPOSE_FORAGE && onGround) departSite(site, 0, 1.2, JC_PARTY, true);
+              if (bird.takeoffDelay <= 0) bird.takeoffDelay = 0.05;
+              jDepCause[i] = JC_VISIT_DONE; // journal:D — its own visit ended; the rest of the party is party_moves_on
+            }
+          }
+        }
+        if (bird.landPhase === LAND_LANDED) {
+          poseStanding(bird, dt, sceneTime, reducedMotion, cameraPos);
           continue;
         }
+      }
+      if (bird.landPhase === LAND_FINAL) {
+        flyFinal(bird, spec, dt, cameraPos);
+        // flyFinal may have touched down, aborted to a take-off, or lost its site.
+        if ((bird.landPhase as number) !== LAND_NONE) continue;
+      }
+      if (bird.landPhase === LAND_TAKEOFF) {
+        flyTakeoff(bird, spec, dt, cameraPos);
+        continue;
+      }
+      // The kind of rest was rolled when the bout ran out (rollRestKind), so no per-search roll here.
+      if (purpose !== PURPOSE_NONE && !bird.site && bird.landPhase === LAND_NONE && bird.searchCooldown <= 0) {
+        seekSite(bird, purpose, playerPos, resting, count);
       }
 
       const layered = heroLocked || bird.reaction !== REACT_NONE;
@@ -2495,7 +6828,7 @@ export function createNpcFlock(
       for (let j = 0; j < count; j++) {
         if (i === j) continue;
         const other = birds[j];
-        if (other.perched) continue;
+        if (other.landPhase === LAND_LANDED || other.landPhase === LAND_FINAL) continue;
         // Formation slots are only ~5 m apart: let the slots, not separation, space the V.
         if (heroMode === HERO_GATHER && other.heroMode === HERO_GATHER) continue;
         const dx = bird.position.x - other.position.x;
@@ -2551,6 +6884,10 @@ export function createNpcFlock(
       let maxSpeed = 200;
       let relaxRoof = false;
       let closePush = true;
+      /** Approaching a slot: keep only a couple of metres over roofs (the destination's included). */
+      let approachFloor = false;
+      /** The approach floor, set in the approach branch (see there). */
+      let approachFloorY = 0;
 
       if (heroLocked && heroMode !== HERO_ROOST) {
         custom = true;
@@ -2785,42 +7122,74 @@ export function createNpcFlock(
           targetAlt = partner.position.y;
           maxTurnRate = 2.4;
         }
-      } else if (effectiveBehavior === "roost_perch" && bird.perchCooldown <= 0) {
-        if (!bird.perchPoint) {
-          if (heroMode === HERO_ROOST) {
-            // Roost near the hero; when the hero is itself perched, the first few settle close by.
-            // ...searching around a point 25 m ahead of it, inside the perched camera's view.
-            const closeBy = resting && bird.heroSlot < 4;
-            bird.perchPoint = closeBy
-              ? findNearbyRoofPerch(grid, perches, bird, count, playerPos.x + fwdX * 25, playerPos.z + fwdZ * 25, 40, playerPos)
-              : findNearbyRoofPerch(grid, perches, bird, count, playerPos.x, playerPos.z, 175, resting ? playerPos : null);
-            if (!bird.perchPoint && closeBy) {
-              bird.perchPoint = findNearbyRoofPerch(grid, perches, bird, count, playerPos.x, playerPos.z, 175, playerPos);
-            }
-          } else {
-            bird.perchPoint = findNearbyRoofPerch(grid, perches, bird, count);
+      } else if (bird.site && bird.landPhase === LAND_APPROACH) {
+        // Flying to a slot on a roof, a lawn, a tree or a nest rim; the last metres are flown in.
+        // Height is lost on the way in along a shallow glide path; a bird still well above it near
+        // the slot circles down round it first (kites from a soar, anyone joining a site below).
+        const site = bird.site;
+        const k = bird.siteSlot;
+        const toX = site.slotX[k] - bird.position.x;
+        const toZ = site.slotZ[k] - bird.position.z;
+        const hd = Math.hypot(toX, toZ);
+        const slotTop = site.slotY[k] + bird.footOffset;
+        const glideAlt = slotTop + Math.max(GLIDE_MIN, hd * GLIDE_SLOPE);
+        const excess = bird.position.y - glideAlt;
+        // The approach floor: what is under it, 28 m ahead along its heading, and along the line to
+        // the slot (up to APPROACH_LINE_SLOT_GAP short of it), each top + APPROACH_ROOF_CLEARANCE.
+        approachFloorY = Math.max(
+          approachClearance(grid, bird.position.x, bird.position.z),
+          approachClearance(grid, bird.position.x - Math.sin(bird.yaw) * 28, bird.position.z - Math.cos(bird.yaw) * 28),
+        );
+        if (hd > 1e-4) {
+          for (const d of APPROACH_LINE_SAMPLES) {
+            if (d > hd - APPROACH_LINE_SLOT_GAP) break;
+            approachFloorY = Math.max(approachFloorY, approachClearance(grid, bird.position.x + (toX / hd) * d, bird.position.z + (toZ / hd) * d));
           }
-          if (!bird.perchPoint) bird.thermalRest = THERMAL_REST_SECONDS;
         }
-        if (bird.perchPoint) {
-          const toX = bird.perchPoint.x - bird.position.x;
-          const toY = bird.perchPoint.y + spec.perchHeight * 1.28 - bird.position.y;
-          const toZ = bird.perchPoint.z - bird.position.z;
-          const perchDist = Math.hypot(toX, toY, toZ);
-          if (perchDist < 6.5) {
-            bird.perched = true;
-            // Hero-called roosters sit the full hold from the moment they land.
-            if (heroMode === HERO_ROOST) bird.heroTimer = ROOST_HERO_SECONDS;
-            bird.speed = 0;
-            bird.verticalSpeed = 0;
-            continue;
-          }
+        // Held up by that floor (a building between it and the slot, a landmark whose perch sits
+        // below its top) and already down near it: circling would not bring it lower, so it hands
+        // over and the final metres fly it over, then down. (Well above the floor, it still circles
+        // down first.) The same value gates the spiral below, so the two never disagree.
+        const floorHeld = approachFloorY > glideAlt + FINAL_EXCESS - 1 && bird.position.y < approachFloorY + 3;
+        bird.phaseTime += dt;
+        approachFloor = true;
+        if (hd > 900 || bird.phaseTime > APPROACH_LIMIT) {
+          releaseSlot(bird, hd > 900 ? JC_APPROACH_FAR : JC_APPROACH_TIMEOUT);
+          bird.searchCooldown = 3;
+        } else if (hd < FINAL_RANGE && (excess < FINAL_EXCESS || floorHeld)) {
+          bird.landPhase = LAND_FINAL;
+          bird.phaseTime = 0;
+          // The final metres get time in proportion to what is left to fly (was a flat 12 s).
+          bird.finalBudget = Math.max(12, 6 + hd * 0.3 + Math.abs(bird.position.y - slotTop) * 0.5);
+          bird.finalClimb = 0;
+          journalFinalStart(bird); // journal:B
+        }
+        if (excess > SPIRAL_EXCESS && hd < SPIRAL_RADIUS * 2.4 && !floorHeld) {
+          // Circle the slot at SPIRAL_RADIUS, aiming a little ahead round the ring, sinking to the
+          // height the glide path has there.
+          const side = bird.wingSide;
+          const a = Math.atan2(-toZ, -toX) + side * 0.65;
+          const gx = site.slotX[k] + Math.cos(a) * SPIRAL_RADIUS;
+          const gz = site.slotZ[k] + Math.sin(a) * SPIRAL_RADIUS;
+          steer.x += (gx - bird.position.x) * 0.7;
+          steer.z += (gz - bird.position.z) * 0.7;
+          targetAlt = slotTop + SPIRAL_RADIUS * GLIDE_SLOPE;
+          targetSpeed = Math.max(14, speedMin);
+          maxTurnRate = 1.8;
+          jc.spiralSec += dt; // journal:S
+        } else {
           steer.x += toX * 0.45;
           steer.z += toZ * 0.45;
-          targetAlt = bird.perchPoint.y + 3;
-          targetSpeed = clamp(perchDist * 0.75, 11, Math.max(speedMin, heroMode === HERO_ROOST ? 30 : 0));
-          if (heroMode === HERO_ROOST) closePush = false;
+          targetAlt = glideAlt;
+          targetSpeed = clamp(hd * 0.6, 14, Math.max(speedMin, heroMode === HERO_ROOST ? 30 : speedMax));
         }
+        if (heroMode === HERO_ROOST) closePush = false;
+      } else if (effectiveBehavior === "roost_perch") {
+        // Waiting on a roost search: drift in slow circles.
+        bird.orbitAngle += dt * 0.3;
+        steer.x += Math.cos(bird.orbitAngle) * 12;
+        steer.z += Math.sin(bird.orbitAngle) * 12;
+        targetSpeed = speedMin;
       } else if (effectiveBehavior === "flock_player" || effectiveBehavior === "share_trade") {
         const rank = bird.formationRank;
         const leadDist = effectiveBehavior === "share_trade" ? 14 : 18 - rank * 5.5;
@@ -2867,6 +7236,16 @@ export function createNpcFlock(
           targetSpeed = speedMax * 1.08;
           steer.x += Math.cos(bird.orbitAngle) * 14;
           steer.z += Math.sin(bird.orbitAngle) * 14;
+        } else if (
+          bird.birdId === "machhranga" && bird.homeSet
+          && Math.hypot(bird.homeX - bird.position.x, bird.homeZ - bird.position.z) < 600
+        ) {
+          // A kingfisher's sortie loops out from its perch by the water and back.
+          const goalX = bird.homeX + Math.cos(bird.orbitAngle) * 70;
+          const goalZ = bird.homeZ + Math.sin(bird.orbitAngle) * 70;
+          steer.x += (goalX - bird.position.x) * 0.3;
+          steer.z += (goalZ - bird.position.z) * 0.3;
+          targetAlt = clamp(baseAlt * 0.6, 18, 60);
         } else {
           const goalX = playerPos.x + fwdX * 140 + Math.cos(bird.orbitAngle) * 150;
           const goalZ = playerPos.z + fwdZ * 140 + Math.sin(bird.orbitAngle) * 150;
@@ -2919,6 +7298,7 @@ export function createNpcFlock(
       const affinity = dir?.playerAffinity ?? 0;
       if (
         !layered
+        && !approachFloor
         && effectiveBehavior !== "flock_player"
         && effectiveBehavior !== "share_trade"
         && effectiveBehavior !== "scatter_evade"
@@ -2948,20 +7328,28 @@ export function createNpcFlock(
       const yawDelta = clamp(yawErr * yawGain, -maxTurnRate, maxTurnRate) * dt;
       bird.yaw = wrapAngle(bird.yaw + yawDelta);
 
+      // journal:C/E — per-frame flight readings for the journal pass (writes only).
+      jSteered[i] = 1;
+      jSpeedClamp[i] = custom && (targetSpeed < minSpeed || targetSpeed > maxSpeed) ? 1 : 0;
+      jTurnSat[i] = Math.abs(yawErr * yawGain) > maxTurnRate ? 1 : 0;
       if (custom) targetSpeed = clamp(targetSpeed, minSpeed, maxSpeed);
       bird.speed = THREE.MathUtils.lerp(bird.speed, targetSpeed, 1 - Math.exp(-speedResponse * dt));
 
       const lookX = bird.position.x - Math.sin(bird.yaw) * 28;
       const lookZ = bird.position.z - Math.cos(bird.yaw) * 28;
-      const minRoofY = Math.max(
-        rooftopClearance(grid, bird.position.x, bird.position.z),
-        rooftopClearance(grid, lookX, lookZ),
-      );
+      // An approach glides in low: only what is actually under it, just ahead or on the way to the
+      // slot keeps it up, by APPROACH_ROOF_CLEARANCE, so it arrives a few metres over the roof plane, not 10–14 m.
+      const minRoofY = approachFloor
+        ? approachFloorY
+        : Math.max(rooftopClearance(grid, bird.position.x, bird.position.z), rooftopClearance(grid, lookX, lookZ));
       // Layered flight follows the hero low over roofs: clearance top+6 instead of top+10.
       const roofFloor = relaxRoof ? minRoofY - 4 : minRoofY;
       const safeAlt = effectiveBehavior === "skim_water" && openWater(bird.position.x, bird.position.z)
         ? Math.max(targetAlt, 8)
         : Math.max(targetAlt, roofFloor);
+      // journal:C — how far the rooftop floor lifted the altitude target (the skim-over-water 8 m floor is not counted).
+      jRoofFloor[i] = roofFloor;
+      jFloorPush[i] = safeAlt > targetAlt && safeAlt === roofFloor ? safeAlt - targetAlt : 0;
       const feed = safeAlt === targetAlt ? vertFeed : Math.max(0, vertFeed);
       const desiredVertical = clamp((safeAlt - bird.position.y) * vertGain + feed, vertMin, vertMax);
       bird.verticalSpeed = THREE.MathUtils.lerp(bird.verticalSpeed, desiredVertical, 1 - Math.exp(-vertResponse * dt));
@@ -2971,7 +7359,9 @@ export function createNpcFlock(
       bird.velocity.set(vx, bird.verticalSpeed, vz);
       bird.position.x += vx * dt;
       bird.position.z += vz * dt;
-      bird.position.y = clamp(bird.position.y + bird.verticalSpeed * dt, 7, 1_140);
+      const nextY = bird.position.y + bird.verticalSpeed * dt;
+      jYClamp[i] = nextY < 7 ? 1 : nextY > 1_140 ? 2 : 0; // journal:C
+      bird.position.y = clamp(nextY, 7, 1_140);
 
       const targetPitch = clamp((bird.verticalSpeed / Math.max(bird.speed, 10)) * 0.72, -0.4, 0.38);
       const targetRoll = clamp((yawDelta / Math.max(dt, 0.001)) * 0.44, -0.68, 0.68);
@@ -3005,6 +7395,7 @@ export function createNpcFlock(
     }
     tagAlongCount = tagsThisFrame;
     mobCount = mobsThisFrame;
+    journalTick(dt, playerPos, count, resting); // journal:A–G
   };
 
   const getSnapshots = (playerPos: THREE.Vector3): NpcBirdSnapshot[] => {
@@ -3162,6 +7553,156 @@ export function createNpcFlock(
     };
   };
 
+  /**
+   * The highest surface at or just under `y` at this x/z, found without asking any slot: collider
+   * tops (AABB), landmark perches, tree crowns, anchored nest rims, else the ground plane.
+   */
+  const surfaceBelow = (x: number, y: number, z: number, countNests: boolean) => {
+    const reach = y + 0.35;
+    let s = inDhakaPark(x, z, 0) ? PARK_GROUND_Y : inDhakaOpenGround(x, z, 0) ? OPEN_GROUND_Y : 0;
+    if (lastGrid) {
+      for (const c of collisionCandidates(lastGrid, x, z)) {
+        if (c.top > s && c.top <= reach && Math.abs(x - c.x) <= c.halfWidth && Math.abs(z - c.z) <= c.halfDepth) s = c.top;
+      }
+    }
+    for (const perch of lastPerches) {
+      const py = perch.position.y;
+      if (py > s && py <= reach && Math.hypot(perch.position.x - x, perch.position.z - z) < 1.6) s = py;
+    }
+    const trees = treePerchGrid();
+    if (trees) {
+      for (const p of trees.get(treeCell(x, z)) ?? EMPTY_PERCHES) {
+        const py = p.position.y;
+        if (py > s && py <= reach && Math.hypot(p.position.x - x, p.position.z - z) < 2.5) s = py;
+      }
+    }
+    if (countNests) {
+      for (const nest of nests) {
+        if (!nest.anchored) continue;
+        const sc = nestScale(nest);
+        const rimTop = nest.position.y + NEST_RIM_TOP * sc;
+        if (rimTop > s && rimTop <= reach && Math.hypot(nest.position.x - x, nest.position.z - z) < (NEST_RIM_RADIUS + 1) * sc) s = rimTop;
+      }
+    }
+    return s;
+  };
+
+  const getSurfaceDebug = (): NpcSurfaceDebug => {
+    const count = activeBirdCount();
+    const round2 = (value: number) => Math.round(value * 100) / 100;
+    const latLon = (x: number, z: number) => {
+      const c = worldToCoordinates(x, z);
+      return { lat: Math.round(c.lat * 1e6) / 1e6, lon: Math.round(c.lon * 1e6) / 1e6 };
+    };
+    let perched = 0;
+    let onGround = 0;
+    let onRoof = 0;
+    let onLandmark = 0;
+    let onTree = 0;
+    let onNest = 0;
+    let landing = 0;
+    let maxGap = 0;
+    let gapSum = 0;
+    const floating: NpcSurfaceDebug["floating"] = [];
+    for (let i = 0; i < count && i < birds.length; i++) {
+      const bird = birds[i];
+      if (bird.landPhase === LAND_FINAL) landing++;
+      if (bird.landPhase !== LAND_LANDED || !bird.site) continue;
+      perched++;
+      const kind = bird.site.kind;
+      if (kind === SITE_GROUND) onGround++;
+      else if (kind === SITE_ROOF) onRoof++;
+      else if (kind === SITE_LANDMARK) onLandmark++;
+      else if (kind === SITE_TREE) onTree++;
+      else if (kind === SITE_NEST) onNest++;
+      const feet = bird.position.y - bird.footOffset;
+      const gap = feet - surfaceBelow(bird.position.x, feet, bird.position.z, true);
+      maxGap = Math.max(maxGap, Math.abs(gap));
+      gapSum += Math.abs(gap);
+      if (gap > 0.6 && floating.length < 5) {
+        floating.push({
+          ref: `b${bird.slot}`,
+          species: bird.birdId,
+          x: round2(bird.position.x),
+          y: round2(feet),
+          z: round2(bird.position.z),
+          gap: round2(gap),
+        });
+      }
+    }
+    let biggest: NpcSurfaceDebug["biggestRoofGroup"] = null;
+    const groundGroups: NpcSurfaceDebug["groundGroups"] = [];
+    for (const site of sites) {
+      if (!site.active) continue;
+      let landed = 0;
+      for (let k = 0; k < site.capacity; k++) if (site.owners[k]?.landPhase === LAND_LANDED) landed++;
+      if (landed === 0) continue;
+      if (site.kind === SITE_GROUND) {
+        groundGroups.push({
+          count: landed,
+          x: round2(site.x),
+          z: round2(site.z),
+          inPark: site.inPark,
+          inOpenGround: site.inOpenGround,
+          ...latLon(site.x, site.z),
+        });
+      } else if (!biggest || landed > biggest.count) {
+        biggest = {
+          count: landed,
+          kind: site.kind === SITE_ROOF ? "roof" : site.kind === SITE_LANDMARK ? "landmark" : "tree",
+          x: round2(site.x),
+          z: round2(site.z),
+          top: round2(site.y),
+          parapet: site.parapet,
+          ...latLon(site.x, site.z),
+        };
+      }
+    }
+    groundGroups.sort((a, b) => b.count - a.count);
+    const nestRows = nests.map((nest) => {
+      const sc = nestScale(nest);
+      const base = nest.position.y - NEST_BASE_DROP * sc;
+      let builders = 0;
+      for (let i = 0; i < count && i < birds.length; i++) {
+        const b = birds[i];
+        if (b.activeBehavior === "gather_twigs" && nearestNest(b.position.x, b.position.z) === nest) builders++;
+      }
+      let landedBuilders = 0;
+      for (let k = 0; k < nest.site.capacity; k++) if (nest.site.owners[k]?.landPhase === LAND_LANDED) landedBuilders++;
+      return {
+        id: nest.nestId,
+        anchored: nest.anchored,
+        kind: (nest.anchored ? (nest.anchorKind === SITE_TREE ? "tree" : "roof") : "none") as "roof" | "tree" | "none",
+        level: nest.level,
+        diameter: round2(NEST_OUTER_RADIUS * 2 * sc),
+        x: round2(nest.position.x),
+        y: round2(nest.position.y),
+        z: round2(nest.position.z),
+        surfaceY: round2(nest.surfaceY),
+        gap: nest.anchored ? round2(base - surfaceBelow(nest.position.x, base, nest.position.z, false)) : 0,
+        builders,
+        landedBuilders,
+        ...latLon(nest.position.x, nest.position.z),
+      };
+    });
+    return {
+      perched,
+      onGround,
+      onRoof,
+      onLandmark,
+      onTree,
+      onNest,
+      landing,
+      activeSites: sites.filter((site) => site.active).length,
+      maxGap: round2(maxGap),
+      meanGap: perched > 0 ? round2(gapSum / perched) : 0,
+      floating,
+      biggestRoofGroup: biggest,
+      groundGroups: groundGroups.slice(0, 4),
+      nests: nestRows,
+    };
+  };
+
   const dispose = () => {
     disposed = true;
     for (const bird of birds) {
@@ -3218,6 +7759,11 @@ export function createNpcFlock(
     showThinking,
     setAmbience,
     getDebugState,
+    getSurfaceDebug,
+    readScene,
+    getDirectorDebug,
+    getJournal,
+    resetJournal,
     drainEvents,
     dispose,
   };

@@ -4,14 +4,32 @@ import {
   generateLocalWildlifeDirective,
   parseWildlifeDirectiveResponse,
 } from "../../flight/npc-brain";
-import type {
-  BirdCallType,
-  FlockEconomySnapshot,
-  NestSiteSnapshot,
-  NpcWorldContext,
-  ResourceBag,
-  WildlifeDirective,
+import {
+  BIRD_BEHAVIORS,
+  BIRD_CALL_TYPES,
+  MAX_BIRD_LINES,
+  MAX_BIRD_LINE_LENGTH,
+  MAX_SCENE_BIRDS,
+  MAX_SCENE_EVENTS,
+  NPC_SCENE_ACTIVITIES,
+  NPC_SCENE_EVENT_KINDS,
+  type BirdBehavior,
+  type BirdCallType,
+  type DirectiveSourceReason,
+  type FlockEconomySnapshot,
+  type NestSiteSnapshot,
+  type NpcDirectorMemory,
+  type NpcScene,
+  type NpcSceneActivity,
+  type NpcSceneBird,
+  type NpcSceneEvent,
+  type NpcSceneEventKind,
+  type NpcWorldContext,
+  type ResourceBag,
+  type WildlifeDirective,
+  NPC_CHAT_ENABLED,
 } from "../../flight/npc-types";
+import { BIRD_NICKNAMES, BIRD_PERSONALITIES } from "../../flight/npc-voices";
 
 const AI_TIMEOUT_MS = 18_000;
 const MAX_HERO_MESSAGE_LENGTH = 420;
@@ -204,6 +222,114 @@ function sanitizeEconomy(raw: unknown): FlockEconomySnapshot | undefined {
   };
 }
 
+const VALID_BEHAVIORS = new Set<string>(BIRD_BEHAVIORS);
+const VALID_CALLS = new Set<string>(BIRD_CALL_TYPES);
+const VALID_PERSONALITIES = new Set<string>(BIRD_PERSONALITIES);
+const VALID_SCENE_ACTIVITIES = new Set<string>(NPC_SCENE_ACTIVITIES);
+const VALID_SCENE_EVENTS = new Set<string>(NPC_SCENE_EVENT_KINDS);
+/** The flyable world is about ±12.3 km by ±14.8 km (FLIGHT_EXTENT in app/world/geo.ts). */
+const MAX_WORLD_METRES = 20_000;
+/** Raw array entries scanned before giving up, so junk-padded arrays cost little. */
+const MAX_SCENE_SCAN = 32;
+const MAX_MEMORY_SECONDS = 3_600;
+
+/**
+ * A scene bird's name must be one of its species' nicknames, in either locale, optionally with the
+ * flock's overflow number ("Kalu 2", "কালু ২"). Free text never reaches the prompt from here.
+ */
+function isKnownNickname(birdId: BirdId, name: string): boolean {
+  const match = name.match(/^(.*?)(?: ([1-9]|[১-৯]))?$/u);
+  const base = match?.[1] ?? name;
+  return BIRD_NICKNAMES[birdId].some(([en, bn]) => en === base || bn === base);
+}
+
+function sanitizeSceneBird(raw: Record<string, unknown>): NpcSceneBird | null {
+  const ref = typeof raw.ref === "string" ? raw.ref : "";
+  if (!/^b\d{1,3}$/.test(ref)) return null;
+  if (typeof raw.birdId !== "string" || !isBirdId(raw.birdId)) return null;
+  const birdId = raw.birdId;
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!name || name.length > 24 || !isKnownNickname(birdId, name)) return null;
+  if (typeof raw.personality !== "string" || !VALID_PERSONALITIES.has(raw.personality)) return null;
+  if (typeof raw.activity !== "string" || !VALID_SCENE_ACTIVITIES.has(raw.activity)) return null;
+  return {
+    ref,
+    name,
+    birdId,
+    personality: raw.personality,
+    activity: raw.activity as NpcSceneActivity,
+    distance: Math.round(finiteIn(raw.distance, 2_000, 0, 2_000)),
+    inView: raw.inView === true,
+  };
+}
+
+function sanitizeScene(raw: unknown): NpcScene | undefined {
+  if (!isRecord(raw)) return undefined;
+  const birds: NpcSceneBird[] = [];
+  const refs = new Set<string>();
+  if (Array.isArray(raw.birds)) {
+    for (const entry of raw.birds.slice(0, MAX_SCENE_SCAN)) {
+      if (birds.length >= MAX_SCENE_BIRDS) break;
+      if (!isRecord(entry)) continue;
+      const bird = sanitizeSceneBird(entry);
+      if (!bird || refs.has(bird.ref)) continue;
+      refs.add(bird.ref);
+      birds.push(bird);
+    }
+  }
+  const events: NpcSceneEvent[] = [];
+  if (Array.isArray(raw.events)) {
+    for (const entry of raw.events.slice(0, MAX_SCENE_SCAN)) {
+      if (events.length >= MAX_SCENE_EVENTS) break;
+      if (!isRecord(entry) || typeof entry.kind !== "string" || !VALID_SCENE_EVENTS.has(entry.kind)) continue;
+      const event: NpcSceneEvent = {
+        kind: entry.kind as NpcSceneEventKind,
+        secondsAgo: Math.round(finiteIn(entry.secondsAgo, 600, 0, 600)),
+      };
+      // An event may only point at a bird we kept; anything else loses the ref, not the event.
+      if (typeof entry.ref === "string" && refs.has(entry.ref)) event.ref = entry.ref;
+      events.push(event);
+    }
+  }
+  return { birds, events };
+}
+
+function sanitizeMemory(raw: unknown): NpcDirectorMemory | undefined {
+  if (!isRecord(raw)) return undefined;
+  const behaviors: NpcDirectorMemory["behaviors"] = {};
+  if (isRecord(raw.behaviors)) {
+    for (const [birdId, behavior] of Object.entries(raw.behaviors)) {
+      if (isBirdId(birdId) && typeof behavior === "string" && VALID_BEHAVIORS.has(behavior)) {
+        behaviors[birdId] = behavior as BirdBehavior;
+      }
+    }
+  }
+  let plan: NpcDirectorMemory["plan"] = null;
+  if (isRecord(raw.plan)) {
+    const { initiator, callType, activity } = raw.plan;
+    if (
+      typeof initiator === "string" && isBirdId(initiator)
+      && typeof callType === "string" && VALID_CALLS.has(callType)
+      && typeof activity === "string" && VALID_BEHAVIORS.has(activity)
+    ) {
+      plan = { initiator, callType: callType as BirdCallType, activity: activity as BirdBehavior };
+    }
+  }
+  const lastLines = Array.isArray(raw.lastLines)
+    ? raw.lastLines
+      .slice(0, MAX_BIRD_LINES)
+      .map((line) => promptText(line, "", MAX_BIRD_LINE_LENGTH))
+      .filter((line) => line.length > 0)
+    : [];
+  return {
+    secondsAgo: Math.round(finiteIn(raw.secondsAgo, 0, 0, MAX_MEMORY_SECONDS)),
+    source: raw.source === "model" ? "model" : "local",
+    behaviors,
+    plan,
+    lastLines,
+  };
+}
+
 function sanitizeWorldContext(rawInput: unknown): NpcWorldContext {
   const raw = isRecord(rawInput) ? rawInput : {};
   const recentCall = raw.recentHeroCall;
@@ -211,8 +337,18 @@ function sanitizeWorldContext(rawInput: unknown): NpcWorldContext {
     recentCall === "gather" || recentCall === "soar" || recentCall === "share" || recentCall === "play" || recentCall === "roost"
       ? recentCall
       : null;
+  const hasHeroPosition = typeof raw.heroX === "number" && Number.isFinite(raw.heroX)
+    && typeof raw.heroZ === "number" && Number.isFinite(raw.heroZ);
 
   return {
+    ...(hasHeroPosition
+      ? {
+          heroX: finiteIn(raw.heroX, 0, -MAX_WORLD_METRES, MAX_WORLD_METRES),
+          heroZ: finiteIn(raw.heroZ, 0, -MAX_WORLD_METRES, MAX_WORLD_METRES),
+        }
+      : {}),
+    scene: sanitizeScene(raw.scene),
+    memory: sanitizeMemory(raw.memory),
     locale: raw.locale === "bn" ? "bn" : "en",
     playerBird: typeof raw.playerBird === "string" && isBirdId(raw.playerBird) ? raw.playerBird : "crow",
     area: promptText(raw.area, "Hatirjheel Lake", 80),
@@ -315,10 +451,14 @@ function localDirectiveResponse(
   worldContext: NpcWorldContext,
   heroMessage: string | undefined,
   targetSpecies: BirdId | "all",
+  sourceReason: DirectiveSourceReason,
 ) {
-  return Response.json(generateLocalWildlifeDirective(worldContext, heroMessage, targetSpecies), {
-    headers: NO_STORE,
-  });
+  const directive: WildlifeDirective = {
+    ...generateLocalWildlifeDirective(worldContext, heroMessage, targetSpecies),
+    source: "local",
+    sourceReason,
+  };
+  return Response.json(directive, { headers: NO_STORE });
 }
 
 async function callOpenAiCompatible({
@@ -437,16 +577,17 @@ export async function POST(request: Request) {
   }
   const body = parsedBody;
 
-  const mode = body.mode === "message" ? "message" : "direct";
+  // With chat off a message request is answered as a plain director tick: its text never reaches the prompt.
+  const mode = NPC_CHAT_ENABLED && body.mode === "message" ? "message" : "direct";
   const worldContext = sanitizeWorldContext(body.worldContext);
   const heroMessage = mode === "message" && typeof body.message === "string"
-    ? body.message.trim().slice(0, MAX_HERO_MESSAGE_LENGTH)
+    ? body.message.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").trim().slice(0, MAX_HERO_MESSAGE_LENGTH)
     : undefined;
   const targetSpecies = sanitizeTargetSpecies(body.targetSpecies);
 
   const serverCreds = readServerCredentials();
   if (!serverCreds) {
-    return localDirectiveResponse(worldContext, heroMessage, targetSpecies);
+    return localDirectiveResponse(worldContext, heroMessage, targetSpecies, "no_key");
   }
 
   const endpoint = normalizeEndpointUrl(serverCreds.baseUrl);
@@ -455,12 +596,12 @@ export async function POST(request: Request) {
       warnedRejectedBaseUrl = true;
       console.warn("[npc] configured AI base URL rejected (needs https on a public host); using local directives");
     }
-    return localDirectiveResponse(worldContext, heroMessage, targetSpecies);
+    return localDirectiveResponse(worldContext, heroMessage, targetSpecies, "bad_base_url");
   }
 
   const clientKey = clientKeyFor(request);
   if (!takeUpstreamSlot(clientKey)) {
-    return localDirectiveResponse(worldContext, heroMessage, targetSpecies);
+    return localDirectiveResponse(worldContext, heroMessage, targetSpecies, "rate_limited");
   }
 
   const messages: Array<{ role: "system" | "user"; content: string }> = [
@@ -468,17 +609,21 @@ export async function POST(request: Request) {
     {
       role: "user",
       content: heroMessage
-        ? `The Hero bird says: "${heroMessage}". Decide freely how the Dhaka flocks react, communicate, trade, or fly together.`
-        : "Choose an emergent, peaceful flock plan & economic activity for Dhaka's birds right now.",
+        ? "The hero has spoken (see THE HERO JUST SPOKE). Decide how the birds near it react, as JSON only."
+        : "Decide what the wild birds near the hero do next, given the situation above, as JSON only.",
     },
   ];
 
+  // A cut-off answer is unparseable. At the prompt's caps a full answer carries ~850 characters
+  // of free text plus ~1,300 of JSON (~350 tokens): ~570 tokens in English, but Bengali can cost
+  // close to a token per character on some tokenizers, so the Bengali budget gets headroom.
+  const maxTokens = worldContext.locale === "bn" ? 1_400 : 1_024;
   let aiCall = await callOpenAiCompatible({
     endpoint,
     apiKey: serverCreds.apiKey,
     model: serverCreds.model,
     messages,
-    maxTokens: 1_024,
+    maxTokens,
     useJsonFormat: true,
   });
 
@@ -493,7 +638,7 @@ export async function POST(request: Request) {
       apiKey: serverCreds.apiKey,
       model: serverCreds.model,
       messages,
-      maxTokens: 1_024,
+      maxTokens,
       useJsonFormat: false,
     });
   }
@@ -506,7 +651,7 @@ export async function POST(request: Request) {
       error: aiCall.error.replaceAll(serverCreds.apiKey, "[redacted]"),
       model: serverCreds.model,
     });
-    return localDirectiveResponse(worldContext, heroMessage, targetSpecies);
+    return localDirectiveResponse(worldContext, heroMessage, targetSpecies, "upstream_error");
   }
 
   const result: WildlifeDirective = parseWildlifeDirectiveResponse(

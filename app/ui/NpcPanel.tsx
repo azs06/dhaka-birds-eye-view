@@ -11,6 +11,7 @@ import {
   type NpcBirdSnapshot,
   type NpcFlockSettings,
   type WildlifeDirective,
+  NPC_CHAT_ENABLED,
 } from "../flight/npc-types";
 import { type Locale, type Strings, fill, localDigits, placeName } from "../i18n";
 import { BirdGlyph, HudIcon } from "./HudIcon";
@@ -98,6 +99,18 @@ export function NpcPanel({
   const sortedNests: NestSiteSnapshot[] = [...economy.nests].sort((a, b) => a.distance - b.distance);
   const nearestNest = sortedNests[0];
   const observation = locale === "bn" ? directive.observationBn : directive.observationEn;
+  // Who is steering the birds: the AI director, or the built-in rules (and why).
+  const fromModel = directive.source === "model";
+  const sourceTitle = fromModel ? t.npcSourceModelTitle : (() => {
+    switch (directive.sourceReason) {
+      case "no_key": return t.npcSourceNoKey;
+      case "bad_base_url": return t.npcSourceBadUrl;
+      case "rate_limited": return t.npcSourceRateLimited;
+      case "upstream_error": return t.npcSourceUpstream;
+      case "parse_failed": return t.npcSourceParseFailed;
+      default: return t.npcSourceLocalTitle;
+    }
+  })();
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -229,7 +242,8 @@ export function NpcPanel({
               ))}
             </div>
 
-            {/* Hero Text Communication */}
+            {/* Hero Text Communication (off while NPC_CHAT_ENABLED is false) */}
+            {NPC_CHAT_ENABLED && (
             <div className="npc-surface">
               <div className="npc-row-head">
                 <span className="npc-subhead">{t.npcHeroMessageTitle}</span>
@@ -271,19 +285,25 @@ export function NpcPanel({
                 ))}
               </div>
             </div>
+            )}
 
             {/* Flock Activity Stream */}
             <div className="npc-surface">
               <div className="npc-row-head">
                 <span className="npc-subhead">{t.npcLiveFeedTitle}</span>
-                <button
-                  type="button"
-                  className="npc-ghost-btn"
-                  disabled={directing}
-                  onClick={() => void refreshDirective(true)}
-                >
-                  {directing ? t.npcUpdating : t.npcRefresh}
-                </button>
+                <span className="npc-row-tools">
+                  <span className={`npc-source-tag${fromModel ? " model" : ""}`} title={sourceTitle}>
+                    {fromModel ? t.npcSourceModel : t.npcSourceLocal}
+                  </span>
+                  <button
+                    type="button"
+                    className="npc-ghost-btn"
+                    disabled={directing}
+                    onClick={() => void refreshDirective(true)}
+                  >
+                    {directing ? t.npcUpdating : t.npcRefresh}
+                  </button>
+                </span>
               </div>
               <p className="npc-observation">{observation}</p>
               {feed.length > 0 && (

@@ -643,10 +643,18 @@ export function useFlightScene({
             count: snaps.length,
             nearbyCount: snaps.filter((snap) => snap.distance <= 350).length,
             behaviors,
+            director: npcFlock.getDirectorDebug(),
+            surfaces: npcFlock.getSurfaceDebug(),
             ...npcFlock.getDebugState(crow.position),
           };
         })(),
       };
+    };
+
+    // The wild flock's journal is too heavy for every diagnostics call, so it has its own handle.
+    (window as BirdFlightWindow).__birdNpcJournal = {
+      read: () => npcFlock.getJournal(),
+      reset: () => npcFlock.resetJournal(),
     };
 
     const keys = new Set<string>();
@@ -961,6 +969,8 @@ export function useFlightScene({
         yaw,
       }),
       readFlightSnapshot: () => ({
+        x: crow.position.x,
+        z: crow.position.z,
         altitude: crow.position.y,
         speed,
         verticalSpeed,
@@ -969,6 +979,7 @@ export function useFlightScene({
         wooded,
       }),
       readNpcSnapshots: () => npcFlock.getSnapshots(crow.position),
+      readNpcScene: () => npcFlock.readScene(crow.position, camera.position, yaw),
       readNpcEconomy: () => npcFlock.getEconomy(crow.position),
       drainNpcEvents: () => npcFlock.drainEvents(),
       applyNpcDirective: (directive, heroReply) => npcFlock.applyDirective(directive, crow.position, localeRef.current, heroReply),
@@ -2375,6 +2386,7 @@ export function useFlightScene({
       activeProceduralTiles?.dispose();
       activeProceduralTiles = null;
       delete (window as BirdFlightWindow).__birdFlightDiagnostics;
+      delete (window as BirdFlightWindow).__birdNpcJournal;
       const devWindow = window as BirdFlightWindow & { __scene?: unknown; __renderer?: unknown; __THREE?: unknown };
       delete devWindow.__scene;
       delete devWindow.__renderer;

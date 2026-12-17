@@ -928,6 +928,12 @@ html:not([data-js="1"]) .sky-bird.initial { animation: sky-bird-initial 2.7s cub
 }
 .npc-ghost-btn:hover:not(:disabled) { background: rgba(246,240,225,.16); color: var(--paper); }
 .npc-ghost-btn:disabled { opacity: .5; cursor: default; }
+.npc-row-tools { display: flex; align-items: center; gap: 6px; }
+.npc-source-tag {
+  padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; white-space: nowrap;
+  color: var(--soft); box-shadow: inset 0 0 0 1px rgba(246,240,225,.14); cursor: default;
+}
+.npc-source-tag.model { color: #a9d3cb; box-shadow: inset 0 0 0 1px rgba(169,211,203,.4); }
 
 /* Compact hairline-divided resource strip */
 .npc-res-strip { display: grid; grid-template-columns: 1fr 1px 1fr 1px 1fr; align-items: center; gap: 6px; }

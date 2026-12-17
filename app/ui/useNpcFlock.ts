@@ -4,13 +4,17 @@ import type { BirdId } from "../flight/birds";
 import { generateLocalWildlifeDirective } from "../flight/npc-brain";
 import {
   DEFAULT_NPC_FLOCK_SETTINGS,
+  MAX_BIRD_LINES,
+  type BirdBehavior,
   type BirdCallType,
   type FlockEconomySnapshot,
   type FlockFeedEvent,
   type NpcBirdSnapshot,
+  type NpcDirectorMemory,
   type NpcFlockSettings,
   type NpcWorldContext,
   type WildlifeDirective,
+  NPC_CHAT_ENABLED,
 } from "../flight/npc-types";
 import type { FlightActions } from "../flight/types";
 import type { Locale } from "../i18n";
@@ -22,6 +26,28 @@ const DEFAULT_AREA = "Hatirjheel Lake";
 // One key for "has the director's world changed?", shared by the poller and the request itself.
 function directorContextKey(playerBird: BirdId, areaLabel: string, weatherMode: string, isDay: boolean) {
   return `${playerBird}|${areaLabel || DEFAULT_AREA}|${weatherMode}|${isDay}`;
+}
+
+// What the director decided last time, as enums and its own last lines, so it can follow on
+// from itself instead of starting fresh every 28 s.
+function directorMemory(directive: WildlifeDirective, appliedAt: number): NpcDirectorMemory {
+  const behaviors: Partial<Record<BirdId, BirdBehavior>> = {};
+  for (const [id, entry] of Object.entries(directive.directives ?? {})) {
+    if (entry?.behavior) behaviors[id as BirdId] = entry.behavior;
+  }
+  const plan = directive.groupPlan;
+  const lastLines: string[] = [];
+  for (const line of Array.isArray(directive.lines) ? directive.lines : []) {
+    if (lastLines.length >= MAX_BIRD_LINES) break;
+    if (typeof line?.text === "string" && line.text.trim()) lastLines.push(line.text.trim());
+  }
+  return {
+    secondsAgo: Math.max(0, Math.round((Date.now() - appliedAt) / 1000)),
+    source: directive.source ?? "local",
+    behaviors,
+    plan: plan ? { initiator: plan.initiator, callType: plan.callType, activity: plan.activity } : null,
+    lastLines,
+  };
 }
 
 const EMPTY_ECONOMY: FlockEconomySnapshot = {
@@ -93,6 +119,8 @@ export function useNpcFlock({
   const lastDirectorAtRef = useRef(0);
   const lastContextKeyRef = useRef("");
   const recentHeroCallRef = useRef<BirdCallType | null>(null);
+  // The directive last handed to the flock (any path), for the next request's memory.
+  const lastAppliedRef = useRef<{ directive: WildlifeDirective; at: number } | null>(null);
   const feedSeqRef = useRef(0);
 
   useEffect(() => {
@@ -133,7 +161,8 @@ export function useNpcFlock({
   }, [flightActionsRef]);
 
   const buildWorldContext = useCallback((): NpcWorldContext => {
-    const flight = flightActionsRef.current?.readFlightSnapshot() ?? {
+    const live = flightActionsRef.current?.readFlightSnapshot() ?? null;
+    const flight = live ?? {
       altitude: 130,
       speed: 44,
       verticalSpeed: 0,
@@ -142,7 +171,15 @@ export function useNpcFlock({
       wooded: false,
     };
     const econ = flightActionsRef.current?.readNpcEconomy();
+    // The real birds around the hero right now, and what the director said last time
+    // (undefined fields are simply left out of the JSON body).
+    const scene = flightActionsRef.current?.readNpcScene();
+    const last = lastAppliedRef.current;
     return {
+      heroX: live ? Math.round(live.x) : undefined,
+      heroZ: live ? Math.round(live.z) : undefined,
+      scene,
+      memory: last ? directorMemory(last.directive, last.at) : undefined,
       locale,
       playerBird: birdId,
       area: areaLabel || DEFAULT_AREA,
@@ -192,6 +229,7 @@ export function useNpcFlock({
       const next = await response.json() as WildlifeDirective;
       // A newer request (e.g. a hero message) has taken over; drop this stale reply.
       if (seq !== requestSeqRef.current) return;
+      lastAppliedRef.current = { directive: next, at: Date.now() };
       flightActionsRef.current?.applyNpcDirective(next);
       setDirective(next);
       if (recordFeed) {
@@ -209,6 +247,7 @@ export function useNpcFlock({
     } catch {
       if (seq !== requestSeqRef.current) return;
       const fallback = generateLocalWildlifeDirective(worldContext);
+      lastAppliedRef.current = { directive: fallback, at: Date.now() };
       flightActionsRef.current?.applyNpcDirective(fallback);
       setDirective(fallback);
     } finally {
@@ -240,7 +279,7 @@ export function useNpcFlock({
 
   const sendHeroText = useCallback(async (rawText: string, targetSpecies: BirdId | "all" = "all") => {
     const text = rawText.trim();
-    if (!text || sendingTextRef.current || !settingsRef.current.npcsVisible) return;
+    if (!NPC_CHAT_ENABLED || !text || sendingTextRef.current || !settingsRef.current.npcsVisible) return;
     sendingTextRef.current = true;
     setSendingText(true);
 
@@ -282,6 +321,7 @@ export function useNpcFlock({
       lastDirectorAtRef.current = Date.now();
       // A named bird speaks the reply (bubble + feed line); only fall back to a "Flock" line
       // when no bird could (flock hidden, no scene yet).
+      lastAppliedRef.current = { directive: next, at: Date.now() };
       const speaker = flightActionsRef.current?.applyNpcDirective(next, true) ?? null;
       setDirective(next);
       const nextEcon = flightActionsRef.current?.readNpcEconomy();
@@ -304,6 +344,7 @@ export function useNpcFlock({
       if (seq !== requestSeqRef.current) return;
       lastDirectorAtRef.current = Date.now();
       const fallback = generateLocalWildlifeDirective(worldContext, text, targetSpecies);
+      lastAppliedRef.current = { directive: fallback, at: Date.now() };
       const speaker = flightActionsRef.current?.applyNpcDirective(fallback, true) ?? null;
       setDirective(fallback);
       if (!speaker) {
