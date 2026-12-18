@@ -9,7 +9,20 @@ import { addRoadNetworkMeshes, proceduralFallbackRoads, waterLineWidth } from ".
 import { createMetroCorridor } from "../transit-corridors";
 import type { MapPoint, OsmMapData } from "../types";
 
-type AvoidanceSegment = { x1: number; z1: number; x2: number; z2: number; radius: number; asphaltHalf?: number };
+/**
+ * `shoulderHalf`: half a road's drawn asphalt-plus-shoulder width (roads only). `drawnHalf`: half the
+ * drawn width of a khal/canal ribbon (water lines only; a water area's edges have none).
+ */
+type AvoidanceSegment = {
+  x1: number; z1: number; x2: number; z2: number; radius: number; asphaltHalf?: number; shoulderHalf?: number; drawnHalf?: number;
+};
+
+/**
+ * Whether wild birds may stand on the ground at (x, z): false within `pad` metres of a road and its
+ * shoulder (the traffic, CNGs and rickshaws only ever drive these lines), mapped water or a drawn khal
+ * (where the boats are), or a metro or flyover viaduct overhead. Published on `scene.userData.groundFeedOpen`.
+ */
+export type GroundFeedOpen = (x: number, z: number, pad: number) => boolean;
 type TileRoadSegment = { x1: number; z1: number; x2: number; z2: number; length: number; asphaltHalf: number; major: boolean };
 type TileShoreSegment = { x1: number; z1: number; x2: number; z2: number; length: number };
 
@@ -60,16 +73,20 @@ export async function buildSpatialIndex(
       }
     }
   };
+  const localRoads = new Set(["tertiary", "residential", "unclassified", "service"]);
   for (const road of roads) {
     const isMajor = majorRoads.has(road.kind);
     const radius = isMajor ? 13 : road.kind === "service" ? 5 : 7.5;
     const asphaltHalf = isMajor
       ? (road.kind === "motorway" || road.kind === "trunk" ? 8.5 : 7.0)
       : road.kind === "service" ? 2.1 : 3.75;
+    // Half the drawn asphalt plus shoulder, as roads.ts draws them (17 / 14 / 7.5 / 4.2 m, shoulders 5.5 / 2.4 m).
+    const surfaceWidth = isMajor ? (road.kind === "motorway" || road.kind === "trunk" ? 17 : 14) : localRoads.has(road.kind) ? 7.5 : 4.2;
+    const shoulderHalf = (surfaceWidth + (isMajor ? 5.5 : 2.4)) / 2;
     for (let index = 1; index < road.points.length; index++) {
       const [x1, z1] = road.points[index - 1];
       const [x2, z2] = road.points[index];
-      const segment = { x1, z1, x2, z2, radius, asphaltHalf };
+      const segment = { x1, z1, x2, z2, radius, asphaltHalf, shoulderHalf };
       addToGrid(roadGrid, segment, Math.min(x1, x2) - 42, Math.max(x1, x2) + 42, Math.min(z1, z2) - 42, Math.max(z1, z2) + 42);
       const length = Math.hypot(x2 - x1, z2 - z1);
       if (length >= 18) {
@@ -100,7 +117,7 @@ export async function buildSpatialIndex(
     for (let index = 0; index < edgeCount; index++) {
       const [x1, z1] = feature.points[index];
       const [x2, z2] = feature.points[(index + 1) % feature.points.length];
-      const segment = { x1, z1, x2, z2, radius: lineWidth === 3 ? 6 : 10 };
+      const segment = { x1, z1, x2, z2, radius: lineWidth === 3 ? 6 : 10, drawnHalf: isArea ? undefined : lineWidth / 2 };
       addToGrid(waterGrid, segment, Math.min(x1, x2) - 46, Math.max(x1, x2) + 46, Math.min(z1, z2) - 46, Math.max(z1, z2) + 46);
       if (isMajorWaterBody) {
         const length = Math.hypot(x2 - x1, z2 - z1);
@@ -191,6 +208,22 @@ export async function buildSpatialIndex(
     }
     return nearest ? -Math.atan2(nearest.z2 - nearest.z1, nearest.x2 - nearest.x1) : 0;
   };
+
+  const groundFeedOpen: GroundFeedOpen = (x, z, pad) => {
+    if (metroCorridor.blocksCircle(x, z, pad)) return false;
+    const key = spatialKey(Math.floor(x / spatialCellSize), Math.floor(z / spatialCellSize));
+    for (const segment of roadGrid.get(key) ?? []) {
+      const reach = (segment.shoulderHalf ?? segment.radius) + pad;
+      if (distanceToSegmentSquared(x, z, segment.x1, segment.z1, segment.x2, segment.z2) < reach ** 2) return false;
+    }
+    for (const segment of waterGrid.get(key) ?? []) {
+      // Area edges hold only `pad` (the polygon test below does the rest); drawn khals their ribbon too.
+      const reach = (segment.drawnHalf ?? 0) + pad;
+      if (distanceToSegmentSquared(x, z, segment.x1, segment.z1, segment.x2, segment.z2) < reach ** 2) return false;
+    }
+    return !pointInWaterArea(x, z);
+  };
+  scene.userData.groundFeedOpen = groundFeedOpen;
   return {
     tileRoadSegments, tileShoreSegments, yieldIfNeeded, spatialKey, districtCenters, blockedByMap,
     pointInWaterArea, treeBlockedByMap, roadHeadingAt,

@@ -41,13 +41,17 @@ import {
   pickBarkLine,
 } from "./npc-voices";
 import { STRINGS, type Locale, placeName } from "../i18n";
-import { clamp } from "../lib/math";
+import { clamp, distanceToSegmentSquared, pointInPolygon } from "../lib/math";
 import { type BuildingCollider, COLLISION_CELL_SIZE, type Perch, collisionCandidates } from "../world/colliders";
 import { FOLIAGE_WIND_TARGET } from "../world/foliage";
 import { coordinatesToWorld, worldToCoordinates } from "../world/geo";
 import { DHAKA_OPEN_GROUNDS, DHAKA_PARKS, inDhakaOpenGround, inDhakaPark } from "../world/green-space";
+import { inAirportClearance } from "../world/airfields";
+import { TEJGAON_AIRPORT } from "../world/ground-infrastructure";
+import type { GroundFeedOpen } from "../world/procedural-districts/spatial-index";
 import type { ProceduralDistrictTile } from "../world/procedural-districts/tile-detail";
 import { DHAKA_LANDMARKS } from "../world/landmark-data";
+import type { MapPoint } from "../world/types";
 
 type ColliderGrid = Map<string, BuildingCollider[]>;
 
@@ -117,8 +121,8 @@ type LandingSite = {
   owners: Array<WildBird | null>;
   /** Seconds with nobody holding a slot; the site is recycled after a few. */
   idle: number;
-  inPark: boolean;
-  inOpenGround: boolean;
+  /** Ground sites: what kind of place the party feeds on (PLACE_*). */
+  place: number;
   /** Roof slots came from the real (procedural) footprint and its parapet, not the AABB. */
   parapet: boolean;
 };
@@ -557,6 +561,143 @@ const PURPOSE_NEST = 4;
 /** Park lawns are drawn at 0.22 m (world/city/parks.ts), open grounds at 0.19 m, the city plane at 0. */
 const PARK_GROUND_Y = 0.22;
 const OPEN_GROUND_Y = 0.19;
+/**
+ * Where a feeding party stands (LandingSite.place; journal `groundPlaces`, debug `groundGroups[].place`),
+ * lawns first. Outside the parks: a lake or river bank, airfield grass, bare city ground between
+ * buildings, and — last, where a block is solid buildings — a low flat roof used as a feeding floor.
+ */
+const PLACE_PARK = 0;
+const PLACE_OPEN_GROUND = 1;
+const PLACE_BANK = 2;
+const PLACE_AIRFIELD = 3;
+const PLACE_CITY_GROUND = 4;
+const PLACE_ROOF = 5;
+const GROUND_PLACE_NAMES = ["park", "open_ground", "bank", "airfield_grass", "city_ground", "low_roof"];
+/** Banks and bare city ground stand on the city plane (world/city/ground.ts, y 0): water (0.48+) and roads (0.7+) are kept off. */
+const CITY_GROUND_Y = 0;
+/** Shahjalal's grass infield: a 0.1 m box at local y −0.57 in a group at 0.9 (builders/airport.ts), so its top is 0.38. */
+const SHAHJALAL_GRASS_Y = 0.38;
+/** Tejgaon's mown grass fills its fence at local y 0.36 in a group at 0.9, GROUND −0.9 (builders/tejgaon-airport.ts). */
+const TEJGAON_GRASS_Y = 0.36;
+/** Feeding ground outside the parks is looked for within this (metres; lawns keep CREATE_RANGE_FORAGE). */
+const CITY_FORAGE_RANGE = 380;
+/** Searching order (metres added to the distance): banks and airfield grass, then bare ground, then a low roof. */
+const PLACE_SCORE_PENALTY = [0, 0, 0, 0, 45, 130];
+/** A joining forager counts a party outside the lawns this much further away (and skips it with a lawn in reach). */
+const CITY_JOIN_PENALTY = 90;
+/** A party outside the lawns needs room for the smallest feeding party, or the site is not made. */
+const CITY_MIN_SLOTS = 5;
+/** Banks: rays marched out from the bird (this many, this step in metres) to the first shoreline of open water. */
+const BANK_RAYS = 6;
+const BANK_RAY_STEP = 22;
+/** A bank party's centre stands this far inland of the shoreline the ray found (metres). */
+const BANK_SETBACK = 6.5;
+/** Every slot outside the lawns keeps this clear of a road's shoulder, water's edge, khal or viaduct (metres). */
+const CITY_SLOT_PAD = 1.6;
+/** A candidate centre outside the lawns needs this much clear ground round it (metres; a party scatters ~3.5 m). */
+const CITY_CENTRE_PAD = 4;
+/** Random probes for bare city ground per search (bounded: the shared search tokens pay for these). */
+const CITY_GROUND_PROBES = 10;
+/** Tree roots (trunks, bananas, bushes) are kept this far from a slot (metres; lawns use 2.4 for crowns). */
+const CITY_TRUNK_CLEAR = 2.4;
+/** Low roofs only: 1–3 storeys, under the chhad-bagan gardens and water tanks (≥ 10.92 m, build-tile.ts). */
+const ROOF_FEED_MIN_TOP = 4;
+const ROOF_FEED_MAX_TOP = 10.9;
+/** Roof feeders stand this far inside the roof edge and potter at most ROOF_FEED_WALK from their slot (metres). */
+const ROOF_FEED_INSET = 2;
+const ROOF_FEED_WALK = 0.6;
+const ROOF_FEED_SPACING = 2;
+/** Nearest candidate roofs a roof-feeding search tries. */
+const ROOF_FEED_TRIES = 3;
+/** Procedural district tiles are 460 m (procedural-districts/context.ts): a point belongs to one within half that. */
+const DISTRICT_TILE_HALF = 230;
+
+/**
+ * Airfield grass, in each field's own frame (as world/airfields.ts: origin at its landmark, local +Z down
+ * the runway). Shahjalal: bands of the grass infield box (x −460…540, z −1465…1915) clear by 25 m of
+ * the runway and its shoulders (|x − 2.5| ≤ 32), both parallel taxiways (x 541…564, −442…−419), the link
+ * taxiways (22 m rows), the west apron (x ≤ −380) and the airliner on the east taxiway. Tejgaon: inside
+ * its fence, off the runway and shoulders (|x| ≤ 30.5), the taxiway strips (23 m), aprons and windsock.
+ */
+const SHAHJALAL_GRASS_BANDS = [
+  { minX: 60, maxX: 500, minZ: -1275, maxZ: -425 },
+  { minX: 60, maxX: 500, minZ: -375, maxZ: 204 },
+  { minX: 60, maxX: 500, minZ: 254, maxZ: 875 },
+  { minX: 60, maxX: 500, minZ: 925, maxZ: 1720 },
+  { minX: -355, maxX: -60, minZ: -275, maxZ: 1075 },
+  { minX: -355, maxX: -60, minZ: 1125, maxZ: 1735 },
+];
+const AIRFIELD_FRAMES = (() => {
+  const frame = (lat: number, lon: number, heading: number) => {
+    const w = coordinatesToWorld(lat, lon);
+    return { x: w.x, z: w.y, cos: Math.cos(heading), sin: Math.sin(heading) };
+  };
+  const shahjalal = DHAKA_LANDMARKS.find((l) => l.kind === "airport");
+  const world = (points: Array<[number, number]>): MapPoint[] => points.map(([lat, lon]) => {
+    const w = coordinatesToWorld(lat, lon);
+    return [w.x, w.y];
+  });
+  const sock = coordinatesToWorld(TEJGAON_AIRPORT.windsock[0], TEJGAON_AIRPORT.windsock[1]);
+  return {
+    shahjalal: shahjalal ? frame(shahjalal.lat, shahjalal.lon, shahjalal.heading ?? 0) : null,
+    tejgaon: {
+      ...frame(TEJGAON_AIRPORT.centre[0], TEJGAON_AIRPORT.centre[1], TEJGAON_AIRPORT.heading),
+      fence: world(TEJGAON_AIRPORT.boundary),
+      aprons: TEJGAON_AIRPORT.aprons.map(world),
+      taxiways: TEJGAON_AIRPORT.taxiways.map(world),
+      runwayHalfX: (TEJGAON_AIRPORT.runway.width + 15) / 2,
+      runwayHalfZ: (TEJGAON_AIRPORT.runway.length + 60) / 2,
+      sockX: sock.x,
+      sockZ: sock.y,
+    },
+  };
+})();
+/** Tejgaon's taxiway strips are 23 m wide (builders/tejgaon-airport.ts). */
+const TEJGAON_TAXIWAY_HALF = 11.5;
+
+/** Height of the airfield grass at (x, z) with `pad` metres of grass all round it, else −1 (not grass). */
+const airfieldGrassY = (x: number, z: number, pad: number): number => {
+  const s = AIRFIELD_FRAMES.shahjalal;
+  if (s && Math.abs(x - s.x) < 2_000 && Math.abs(z - s.z) < 2_000) {
+    const dx = x - s.x;
+    const dz = z - s.z;
+    const lx = dx * s.cos - dz * s.sin;
+    const lz = dx * s.sin + dz * s.cos;
+    for (const b of SHAHJALAL_GRASS_BANDS) {
+      if (lx > b.minX + pad && lx < b.maxX - pad && lz > b.minZ + pad && lz < b.maxZ - pad) return SHAHJALAL_GRASS_Y;
+    }
+    return -1;
+  }
+  const t = AIRFIELD_FRAMES.tejgaon;
+  if (Math.abs(x - t.x) > 1_600 || Math.abs(z - t.z) > 1_600) return -1;
+  const dx = x - t.x;
+  const dz = z - t.z;
+  const lx = dx * t.cos - dz * t.sin;
+  const lz = dx * t.sin + dz * t.cos;
+  if (Math.abs(lx) < t.runwayHalfX + pad && Math.abs(lz) < t.runwayHalfZ + pad) return -1;
+  if (Math.hypot(x - t.sockX, z - t.sockZ) < 4 + pad) return -1;
+  for (let k = 0; k < 5; k++) {
+    const px = x + (k === 1 ? pad : k === 2 ? -pad : 0);
+    const pz = z + (k === 3 ? pad : k === 4 ? -pad : 0);
+    if (!pointInPolygon(px, pz, t.fence)) return -1;
+    for (const apron of t.aprons) if (pointInPolygon(px, pz, apron)) return -1;
+  }
+  const reach = (TEJGAON_TAXIWAY_HALF + pad) ** 2;
+  for (const way of t.taxiways) {
+    for (let i = 1; i < way.length; i++) {
+      if (distanceToSegmentSquared(x, z, way[i - 1][0], way[i - 1][1], way[i][0], way[i][1]) < reach) return -1;
+    }
+  }
+  return TEJGAON_GRASS_Y;
+};
+
+/** The drawn height of open ground at (x, z): park lawn, open ground, airfield grass, else the city plane. */
+const groundYAt = (x: number, z: number): number => {
+  if (inDhakaPark(x, z, 0)) return PARK_GROUND_Y;
+  if (inDhakaOpenGround(x, z, 0)) return OPEN_GROUND_Y;
+  const grass = airfieldGrassY(x, z, 0);
+  return grass >= 0 ? grass : CITY_GROUND_Y;
+};
 /** Shared landing sites: settled birds hold sites for minutes now, and night roosts spread over many roofs. */
 const MAX_SITES = 32;
 const MAX_SITE_SLOTS = 24;
@@ -972,8 +1113,7 @@ export function createNpcFlock(
     slotYaw: new Float32Array(MAX_SITE_SLOTS),
     owners: new Array<WildBird | null>(MAX_SITE_SLOTS).fill(null),
     idle: 0,
-    inPark: false,
-    inOpenGround: false,
+    place: PLACE_PARK,
     parapet: false,
   });
   const sites: LandingSite[] = Array.from({ length: MAX_SITES }, (_, i) => makeSite(i));
@@ -1469,7 +1609,7 @@ export function createNpcFlock(
     "none",
     "no_search_token",
     "site_pool_full",
-    "no_park_or_open_ground_in_range",
+    "no_lawn_bank_airfield_grass_bare_ground_or_low_roof_in_range",
     "ground_spots_rejected",
     "ground_site_no_slots",
     "no_tree_crown_in_range",
@@ -1486,6 +1626,7 @@ export function createNpcFlock(
     "gate_land_cooldown_after_visit",
     "gate_perch_cooldown",
     "searching",
+    "feeding_ground_tiles_not_loaded",
   ];
   const J_NR = J_REASONS.length;
   const JR_TOKEN = 1;
@@ -1505,6 +1646,7 @@ export function createNpcFlock(
   const JR_GATE_NIGHT = 16;
   const JR_GATE_PERCH_COOLDOWN = 18;
   const JR_SEARCHING = 19;
+  const JR_GROUND_TILES = 20;
   const J_CAUSES = [
     "unattributed",
     "plans_changed",
@@ -1558,11 +1700,18 @@ export function createNpcFlock(
   const JV_SEATED = 4;
   const J_INTERRUPTED = ["nothing", "standing_on_ground", "standing_elsewhere", "landing", "carrying"];
   const J_NINT = J_INTERRUPTED.length;
-  const J_GROUND_REJECT = ["outside_park_or_ground_inset", "open_water", "building", "tree_trunk"];
+  const J_GROUND_REJECT = [
+    "outside_park_or_ground_inset", "open_water", "building", "tree_trunk",
+    "road_water_or_viaduct", "district_tile_not_loaded", "airfield_paving_or_lawn_airfield_edge", "low_roof_unsuitable",
+  ];
   const JG_OUTSIDE = 0;
   const JG_WATER = 1;
   const JG_BUILDING = 2;
   const JG_TREE = 3;
+  const JG_ROAD = 4;
+  const JG_TILE = 5;
+  const JG_PAVING = 6;
+  const JG_ROOF = 7;
   const J_ROOF_TALLY = [
     "landmark_column_collider",
     "elevated_road_deck",
@@ -1772,6 +1921,9 @@ export function createNpcFlock(
   const jSeated = jf(J_NSP * 3);
   /** Arrivals on ground sites by how the bird came there (J_GROUND_VIA). */
   const jGroundVia = jf(J_GROUND_VIA.length);
+  /** journal:B/F — ground sites made, and bird-seconds standing on them, by GROUND_PLACE_NAMES. */
+  const jPlaceSites = jf(GROUND_PLACE_NAMES.length);
+  const jPlaceSec = jf(GROUND_PLACE_NAMES.length);
   // Scalars (G and a few singletons); reset zeroes every field.
   const jc = {
     t0: 0, sim: 0, birdSec: 0, heroDist: 0, teleports: 0, heroPark: 0, heroOpen: 0, heroWater: 0, heroDense: 0,
@@ -1853,7 +2005,9 @@ export function createNpcFlock(
   let jHeroSampleT = 0;
   let jSocialT = 0;
   // Search scratch: what the last createSite() call found, so a failure can name its reason.
-  const js = { sp: 0, pool: 0, groundInRange: 0, groundNoSlots: 0, treeResult: 0, treeInRange: 0, roofInRange: 0, landmarkInRange: 0 };
+  const js = {
+    sp: 0, pool: 0, groundInRange: 0, groundNoSlots: 0, groundTileMissing: 0, treeResult: 0, treeInRange: 0, roofInRange: 0, landmarkInRange: 0,
+  };
   /** 0: groundSpotClear() is judging a forage spot; 1: a slot inside a ground site. */
   let jGroundCtx = 0;
   let jNestRoofAny = 0;
@@ -1946,6 +2100,7 @@ export function createNpcFlock(
     js.pool = 0;
     js.groundInRange = 0;
     js.groundNoSlots = 0;
+    js.groundTileMissing = 0;
     js.treeResult = 0;
     js.treeInRange = 0;
     js.roofInRange = 0;
@@ -1956,7 +2111,7 @@ export function createNpcFlock(
     if (js.pool) return JR_POOL;
     if (purpose === PURPOSE_FORAGE) {
       if (bird.birdId === "machhranga") return js.treeResult || JR_NO_TREE;
-      if (js.groundInRange === 0) return JR_NO_GROUND;
+      if (js.groundInRange === 0) return js.groundTileMissing ? JR_GROUND_TILES : JR_NO_GROUND;
       return js.groundNoSlots ? JR_GROUND_NO_SLOTS : JR_GROUND_REJECTED;
     }
     return js.roofInRange + js.landmarkInRange + js.treeInRange === 0 ? JR_NO_SURFACE : JR_ROOST_REJECTED;
@@ -1982,6 +2137,7 @@ export function createNpcFlock(
     const cap = site.capacity;
     const bucket = cap <= 1 ? 0 : cap <= 3 ? 1 : cap <= 7 ? 2 : cap <= 15 ? 3 : 4;
     jSitesCap[site.kind * J_CAP_BUCKETS.length + bucket]++;
+    if (site.kind === SITE_GROUND) jPlaceSites[site.place]++; // journal:B — by place
     if (site.kind === SITE_ROOF) {
       if (site.parapet) jc.parapet++;
       else jc.disc++;
@@ -2106,7 +2262,7 @@ export function createNpcFlock(
   const jSurfaceGone = (bird: WildBird): boolean => {
     const site = bird.site;
     if (!site) return true;
-    if (site.kind === SITE_ROOF) {
+    if (site.kind === SITE_ROOF || (site.kind === SITE_GROUND && site.place === PLACE_ROOF)) {
       const c = site.collider;
       if (!c || !lastGrid) return true;
       for (const other of collisionCandidates(lastGrid, c.x, c.z)) if (other === c) return false;
@@ -2260,6 +2416,7 @@ export function createNpcFlock(
       let landed = 0;
       for (let k = 0; k < site.capacity; k++) if (site.owners[k]?.landPhase === LAND_LANDED) landed++;
       if (site.kind === SITE_GROUND) {
+        jPlaceSec[site.place] += landed * J_SOCIAL_SAMPLE; // journal:F — bird-seconds standing, by place
         if (landed > jc.groundGroup) {
           jc.groundGroup = landed;
           jc.groundGroupX = site.x;
@@ -2610,9 +2767,10 @@ export function createNpcFlock(
         intentSources: "Who set the intention: hero_call, reaction_to_hero (tag/chase/mob/vignettes), low_energy (<24 forces roost_perch), override (group calls, recruitment, director lines/plans), director (the species directive), director_roost_ineligible_default (director said roost but this bird is one of the wakeful one or two per flock that stay up; the rest obey), species_default, night_roost (the bird's own bedtime: at night every bird roosts, each turning in after its own 3–43 s delay, and rising likewise at dawn; director/override behaviours wait for dawn). While a visit is held (approaching or standing) the source that set the visit's intention is kept.",
         wantSeconds: "Seconds the bird wanted a surface: roost (roost_perch intention: director, night, low energy, override), forage and loaf (the bird's own rest rhythm: its flying bout ran out and it rolled a feeding visit or a sit; any intention can rest, flight-heavy ones less often), nest (gather_twigs carrying twigs). loaf is also kept after a failed loaf search until a sit starts.",
         secondsByReason: "Of the want seconds, those spent airborne (not standing, not flying to a slot), by the first reason that applies: gate_busy_* (hero call/reaction/startle), no_anchored_nest_within_650m (nest want), gate_night_no_ground_forage, else the last failed search's reason (kept until it succeeds or the want ends), else gate_perch_cooldown, else searching (no failure yet: waiting on the 0.4–0.8 s search timer). gate_land_cooldown_after_visit is no longer produced (the cooldown only biases the next rest towards a sit).",
-        failures: `Failed or deferred searches by purpose and reason. no_search_token: the flock-wide budget (~4 site creations/s) was empty, retried in 0.4–0.8 s. species_roll_declined is no longer produced (the kind of rest is rolled once per bout; a failed forage search falls back to a sit). site_pool_full: all ${MAX_SITES} shared landing sites were in use. no_roof_landmark_or_tree_in_range: nothing with height within range at all. all_roost_candidates_rejected: there were buildings/perches/crowns but every one was filtered (see candidateRejections). slot_blocked_by_perched_hero: a site was made but its only free slots were within 2.6 m of the perched hero.`,
-        candidateRejections: "Per species (the searching bird's), tallies of individual candidates skipped while searching. groundSpot: forage spot probes; groundSlot: slot positions inside a new ground site (pad 1.6 m). roof: colliders within range on the first of makeRoofSite's passes, by first failing filter (plus passed_filters_in_range, and roofs whose slot layout came out empty). landmark: perches within range. tree: crowns within range and each buildTreeSite() result.",
+        failures: `Failed or deferred searches by purpose and reason. no_search_token: the flock-wide budget (~4 site creations/s) was empty, retried in 0.4–0.8 s. species_roll_declined is no longer produced (the kind of rest is rolled once per bout; a failed forage search falls back to a sit). site_pool_full: all ${MAX_SITES} shared landing sites were in use. no_lawn_bank_airfield_grass_bare_ground_or_low_roof_in_range (forage): no park lawn or open ground within ${CREATE_RANGE_FORAGE} m, and within ${CITY_FORAGE_RANGE} m no lake/river bank (${BANK_RAYS} rays to the first shoreline), no airfield grass, no bare city ground (${CITY_GROUND_PROBES} probes) and no low flat roof (${ROOF_FEED_MIN_TOP}–${ROOF_FEED_MAX_TOP} m) was even a candidate. ground_spots_rejected / ground_site_no_slots: candidates were found but every one failed its checks (see candidateRejections) or held fewer than ${CITY_MIN_SLOTS} slots outside the lawns. feeding_ground_tiles_not_loaded: nothing else in range, and some candidates lay where the district tile is not built at full detail yet (never trusted). no_roof_landmark_or_tree_in_range: nothing with height within range at all. all_roost_candidates_rejected: there were buildings/perches/crowns but every one was filtered (see candidateRejections). slot_blocked_by_perched_hero: a site was made but its only free slots were within 2.6 m of the perched hero.`,
+        candidateRejections: "Per species (the searching bird's), tallies of individual candidates skipped while searching. groundSpot: forage spot probes; groundSlot: slot positions inside a new ground site (pad 1.6 m). Ground reasons: outside_park_or_ground_inset (lawns), open_water (lawns), building (any collider box incl. decks and landmark clearings, or a taller neighbour over a roof slot), tree_trunk (lawn crowns; outside the lawns any tree root of the district tiles, bananas included, or crown perch), road_water_or_viaduct (outside lawns: within the slot pad of a road and its shoulder, mapped water, a drawn khal or a metro/flyover viaduct), district_tile_not_loaded (the tile under it, or under a neighbouring slot, is not at full detail), airfield_paving_or_lawn_airfield_edge (on the airfields: runway, taxiway, apron; elsewhere: within the pad of a lawn or an airfield), low_roof_unsuitable (no procedural footprint, a nest on it, or the edge/roof-furniture inset). roof: colliders within range on the first of makeRoofSite's passes, by first failing filter (plus passed_filters_in_range, and roofs whose slot layout came out empty). landmark: perches within range. tree: crowns within range and each buildTreeSite() result.",
         sitesCreated: "Landing sites created, by kind, with how many slots each had (capacity buckets). roofSiteLayout: parapetRows = real procedural footprint with rows along the parapets; fallbackDisc = OSM/fallback box where only a central disc of radius 0.3×min half-extent − 0.35 m is used (a 7 m wide roof gets 1 slot).",
+        groundPlaces: `Ground sites by place: park, open_ground (the lawns, preferred: a forager only looks elsewhere when no lawn spot works, and with a lawn within ${CREATE_RANGE_FORAGE} m it never joins a party elsewhere), bank (bare ground ${BANK_SETBACK} m inland of a lake/river shoreline), airfield_grass (Shahjalal and Tejgaon grass clear of runway, taxiways and aprons), city_ground (bare ground between buildings with no collider, road, water, viaduct or tree within its pads), low_roof (a flat procedural roof ${ROOF_FEED_MIN_TOP}–${ROOF_FEED_MAX_TOP} m, slots ${ROOF_FEED_INSET} m inside its edge, feeders pottering within ${ROOF_FEED_WALK} m). sitesCreated: sites made; standingBirdSeconds: bird-seconds standing on them (sampled every 0.5 s). Outside the lawns a site needs ${CITY_MIN_SLOTS} slots and is only searched within ${CITY_FORAGE_RANGE} m, and joining counts it ${CITY_JOIN_PENALTY} m further away.`,
         sitesFullWhenJoining: "Each time a search found an existing site in reach that would serve the purpose but had no free slot (counted once per site per search). When joining fails the bird then spends a search token creating a NEW site, which may sit right next to the full one (a second party on the same lawn) or fail.",
         skimWater: "Seconds wanting skim_water while flying, binned by the nearest open water found by a coarse probe (12 directions on rings 25–1000 m, every 2 s per bird). The simulation never steers a skimmer toward water: it orbits ahead of the hero unless already over water.",
         carryingSeconds: "Seconds holding food, twigs or shinies. Twigs go to a nest (rim or the remote timer path); food and shinies are only ever handed on by share_trade (or replaced by the next find), so long food/shinies seconds mean the bird has nowhere to take them.",
@@ -2691,6 +2849,9 @@ export function createNpcFlock(
           tree: bySpecies((sp) => named(J_TREE_TALLY, jTreeTally, sp * J_TREE_TALLY.length)),
         },
         sitesCreated,
+        groundPlaces: Object.fromEntries(GROUND_PLACE_NAMES.map((name, k) => [
+          name, { sitesCreated: jPlaceSites[k], standingBirdSeconds: r2(jPlaceSec[k]) },
+        ])),
         roofSiteLayout: { parapetRows: jc.parapet, fallbackDisc: jc.disc },
         sitePoolFull: jc.poolFull,
         sitesFullWhenJoining: jc.joinFull,
@@ -3125,8 +3286,7 @@ export function createNpcFlock(
     site.perch = null;
     site.capacity = 0;
     site.idle = 0;
-    site.inPark = false;
-    site.inOpenGround = false;
+    site.place = PLACE_PARK;
     site.parapet = false;
     site.owners.fill(null);
   };
@@ -3237,9 +3397,8 @@ export function createNpcFlock(
     resetSite(site, SITE_GROUND);
     site.x = cx;
     site.z = cz;
-    site.inPark = inDhakaPark(cx, cz, 0);
-    site.inOpenGround = inDhakaOpenGround(cx, cz, 0);
-    site.y = site.inPark ? PARK_GROUND_Y : OPEN_GROUND_Y;
+    site.place = inDhakaPark(cx, cz, 0) ? PLACE_PARK : PLACE_OPEN_GROUND;
+    site.y = site.place === PLACE_PARK ? PARK_GROUND_Y : OPEN_GROUND_Y;
     // A loose sunflower scatter (no grid), every bird facing its own way.
     const step = GROUND_SLOT_SPACING / 1.75;
     let n = 0;
@@ -3305,6 +3464,359 @@ export function createNpcFlock(
       }
     }
     return bestD < Infinity;
+  };
+
+  // ---- Feeding ground outside the parks ------------------------------------------------------
+  // Lake and river banks, airfield grass, bare city ground between buildings and, last, low flat
+  // roofs. Every candidate is checked when its site is made against what is in the world then: boxes
+  // of every kind, roads, water, khals and viaducts (the spatial index's groundFeedOpen), tree and bush
+  // roots, and — off the airfields — district tiles built at full detail under every slot.
+  const feedOpen = () => scene.userData.groundFeedOpen as GroundFeedOpen | undefined;
+  const districtTiles = () => scene.userData.proceduralDistrictTiles as ProceduralDistrictTile[] | undefined;
+  let readyTile: ProceduralDistrictTile | null = null;
+
+  /** A district tile at full detail (its buildings, trees and their boxes all in) covers (x, z). */
+  const tileReadyAt = (x: number, z: number): boolean => {
+    const t = readyTile;
+    if (t && t.detail === 2 && Math.abs(t.centerX - x) <= DISTRICT_TILE_HALF && Math.abs(t.centerZ - z) <= DISTRICT_TILE_HALF) return true;
+    for (const tile of districtTiles() ?? []) {
+      if (tile.detail !== 2 || Math.abs(tile.centerX - x) > DISTRICT_TILE_HALF || Math.abs(tile.centerZ - z) > DISTRICT_TILE_HALF) continue;
+      readyTile = tile;
+      return true;
+    }
+    return false;
+  };
+  /** Every tile under the square of half-size `r` round (x, z) is ready (a slot by a tile border needs both). */
+  const tilesReady = (x: number, z: number, r: number) => (
+    tileReadyAt(x - r, z - r) && tileReadyAt(x + r, z - r) && tileReadyAt(x - r, z + r) && tileReadyAt(x + r, z + r)
+  );
+
+  /** A tree, banana or bush rooted on the ground within `r` of (x, z), from the tiles' own instance roots (bananas have no perch). */
+  const tileRootNear = (x: number, z: number, r: number): boolean => {
+    const r2 = r * r;
+    for (const tile of districtTiles() ?? []) {
+      if (Math.abs(tile.centerX - x) > DISTRICT_TILE_HALF + r || Math.abs(tile.centerZ - z) > DISTRICT_TILE_HALF + r) continue;
+      for (const child of tile.group.children) {
+        // Trunks, palm fronds and banana stems carry every tree's root; the crowns (with leafCards) repeat them,
+        // and the only ground bushes are park ones (kept off by the lawn pad).
+        if (!(child instanceof THREE.InstancedMesh) || "leafCards" in child.userData) continue;
+        const roots = child.geometry.getAttribute("bevTreeRoot");
+        if (!roots) continue;
+        const a = roots.array;
+        for (let o = 0; o + 3 < a.length; o += 4) {
+          // Rooftop garden shrubs are rooted on their roof.
+          if (a[o + 1] > 2) continue;
+          const dx = a[o] - x;
+          const dz = a[o + 2] - z;
+          if (dx * dx + dz * dz < r2) return true;
+        }
+      }
+    }
+    const trees = treePerchGrid();
+    if (trees) {
+      for (const p of trees.get(treeCell(x, z)) ?? EMPTY_PERCHES) {
+        if (Math.hypot(p.position.x - x, p.position.z - z) < r) return true;
+      }
+    }
+    return false;
+  };
+
+  /** Any box (building, deck, landmark clearing or plaza: their ground height is not known) within `pad` of (x, z). */
+  const boxNear = (x: number, z: number, pad: number): boolean => {
+    if (!lastGrid) return true;
+    let prev: BuildingCollider[] | null = null;
+    // Every grid cell the pad reaches into, not just the point's own.
+    for (let k = 0; k < 4; k++) {
+      const list = collisionCandidates(lastGrid, x + (k & 1 ? pad : -pad), z + (k & 2 ? pad : -pad));
+      if (list === prev) continue;
+      prev = list;
+      for (const c of list) {
+        if (Math.abs(x - c.x) < c.halfWidth + pad && Math.abs(z - c.z) < c.halfDepth + pad) return true;
+      }
+    }
+    return false;
+  };
+
+  /**
+   * Ground outside the lawns with `pad` metres clear all round: airfield grass (PLACE_AIRFIELD) or bare
+   * city ground (not a lawn's or an airfield's edge), nothing driving, sailing or standing over it, no box
+   * of any kind, no tree or bush root within CITY_TRUNK_CLEAR, and (off the airfields) its tiles built.
+   */
+  const cityGroundClear = (x: number, z: number, pad: number, place: number): boolean => {
+    // journal:B — each `return false` first tallies its reason.
+    const open = feedOpen();
+    if (!open) {
+      journalGroundReject(JG_TILE);
+      return false;
+    }
+    if (place === PLACE_AIRFIELD
+      ? airfieldGrassY(x, z, pad) < 0
+      : inDhakaPark(x, z, pad) || inDhakaOpenGround(x, z, pad) || inAirportClearance(x, z, pad)) {
+      journalGroundReject(JG_PAVING);
+      return false;
+    }
+    if (!open(x, z, pad)) {
+      journalGroundReject(JG_ROAD);
+      return false;
+    }
+    if (boxNear(x, z, pad)) {
+      journalGroundReject(JG_BUILDING);
+      return false;
+    }
+    if (place !== PLACE_AIRFIELD && !tilesReady(x, z, pad + CITY_TRUNK_CLEAR)) {
+      journalGroundReject(JG_TILE);
+      return false;
+    }
+    if (tileRootNear(x, z, CITY_TRUNK_CLEAR)) {
+      journalGroundReject(JG_TREE);
+      return false;
+    }
+    return true;
+  };
+
+  /** A party on a bank, airfield grass or bare city ground: the lawn scatter, each slot checked as above. */
+  const buildCityGroundSite = (site: LandingSite, cx: number, cz: number, place: number): boolean => {
+    resetSite(site, SITE_GROUND);
+    site.x = cx;
+    site.z = cz;
+    site.place = place;
+    site.y = groundYAt(cx, cz);
+    const step = GROUND_SLOT_SPACING / 1.75;
+    let n = 0;
+    jGroundCtx = 1; // journal:B
+    for (let k = 0; k < MAX_GROUND_SLOTS * 2 && n < MAX_GROUND_SLOTS; k++) {
+      const r = step * Math.sqrt(k) + (k > 0 ? (seededUnit(cx * 0.1 + k * 1.37) - 0.5) * 0.8 : 0);
+      const a = k * 2.39996 + (seededUnit(cz * 0.1 + k * 2.11) - 0.5) * 0.5;
+      const x = cx + Math.cos(a) * r;
+      const z = cz + Math.sin(a) * r;
+      if (slotCrowded(site, n, x, z, GROUND_SLOT_SPACING * 0.75)) continue;
+      if (!cityGroundClear(x, z, CITY_SLOT_PAD, place)) continue;
+      setSlot(site, n++, x, groundYAt(x, z), z, seededUnit(k * 7.3 + cx) * Math.PI * 2);
+    }
+    jGroundCtx = 0;
+    js.groundNoSlots = n < CITY_MIN_SLOTS ? 1 : 0;
+    site.capacity = n;
+    return n >= CITY_MIN_SLOTS;
+  };
+
+  /** An anchored nest sits on this roof. */
+  const nestOnRoof = (c: BuildingCollider) => nests.some((nest) => (
+    nest.anchored && Math.abs(nest.position.x - c.x) <= c.halfWidth && Math.abs(nest.position.z - c.z) <= c.halfDepth
+    && nest.position.y > c.top - 3
+  ));
+
+  /** A feeding party already holds this roof (no nest is built there, no loafers line its edge). */
+  const feedingRoofFor = (c: BuildingCollider) => {
+    for (const site of sites) if (site.active && site.kind === SITE_GROUND && site.collider === c) return true;
+    return false;
+  };
+
+  /**
+   * A low flat procedural roof as a feeding floor (crows and mynas feed on Dhaka's roofs): a loose grid
+   * ROOF_FEED_INSET inside the real footprint's edge, clear of roof furniture by as much and of any taller
+   * neighbour's box. Never an OSM roof (unknown footprint, and city-life hangs laundry on them).
+   */
+  const buildRoofFeedSite = (site: LandingSite, c: BuildingCollider): boolean => {
+    resetSite(site, SITE_GROUND);
+    site.place = PLACE_ROOF;
+    site.collider = c;
+    site.x = c.x;
+    site.z = c.z;
+    site.y = c.top;
+    let n = 0;
+    jGroundCtx = 1; // journal:B
+    if (!probeRoof(c) || nestOnRoof(c)) {
+      journalGroundReject(JG_ROOF);
+    } else {
+      site.y = probe.top;
+      const cols = Math.floor(((probe.hw - ROOF_FEED_INSET) * 2) / ROOF_FEED_SPACING) + 1;
+      const rows = Math.floor(((probe.hd - ROOF_FEED_INSET) * 2) / ROOF_FEED_SPACING) + 1;
+      for (let i = 0; i < cols && n < MAX_GROUND_SLOTS; i++) {
+        for (let j = 0; j < rows && n < MAX_GROUND_SLOTS; j++) {
+          const lx = (i - (cols - 1) / 2) * ROOF_FEED_SPACING + (seededUnit(c.x * 0.31 + i * 3.7 + j) - 0.5) * 0.4;
+          const lz = (j - (rows - 1) / 2) * ROOF_FEED_SPACING + (seededUnit(c.z * 0.29 + j * 5.3 + i) - 0.5) * 0.4;
+          if (!probeClear(lx, lz, ROOF_FEED_INSET)) {
+            journalGroundReject(JG_ROOF);
+            continue;
+          }
+          const wx = c.x + lx * probe.cos + lz * probe.sin;
+          const wz = c.z - lx * probe.sin + lz * probe.cos;
+          if (slotBlocked(wx, probe.top, wz, true)) {
+            journalGroundReject(JG_BUILDING);
+            continue;
+          }
+          setSlot(site, n++, wx, probe.top, wz, seededUnit(wx * 0.7 + wz * 0.3) * Math.PI * 2);
+        }
+      }
+    }
+    jGroundCtx = 0;
+    js.groundNoSlots = n < CITY_MIN_SLOTS ? 1 : 0;
+    site.capacity = n;
+    return n >= CITY_MIN_SLOTS;
+  };
+
+  /** The last resort where a block is solid buildings: the nearest low flat roofs in reach, a few tried. */
+  const makeRoofFeedSite = (site: LandingSite, cx: number, cz: number, range: number): boolean => {
+    gatherColliders(cx, cz);
+    let lastD = -1;
+    for (let attempt = 0; attempt < ROOF_FEED_TRIES; attempt++) {
+      let best: BuildingCollider | null = null;
+      let bestD = range;
+      for (const c of nearColliders) {
+        if (!isRoof(c) || c.top < ROOF_FEED_MIN_TOP || c.top > ROOF_FEED_MAX_TOP) continue;
+        if (Math.min(c.halfWidth, c.halfDepth) < ROOF_FEED_INSET + 1.5) continue;
+        const d = Math.hypot(c.x - cx, c.z - cz);
+        if (d <= lastD || d >= bestD || roofSiteFor(c)) continue;
+        bestD = d;
+        best = c;
+      }
+      if (!best) return false;
+      lastD = bestD;
+      // journal:B
+      if (!tilesReady(best.x, best.z, 0)) {
+        js.groundTileMissing++;
+        continue;
+      }
+      js.groundInRange++;
+      if (buildRoofFeedSite(site, best)) return true;
+    }
+    return false;
+  };
+
+  // Candidates for a feeding site outside the lawns, best (score) first.
+  const CITY_CAND_MAX = 8;
+  const cityCandX = new Float64Array(CITY_CAND_MAX);
+  const cityCandZ = new Float64Array(CITY_CAND_MAX);
+  const cityCandPlace = new Uint8Array(CITY_CAND_MAX);
+  const cityCandScore = new Float64Array(CITY_CAND_MAX);
+  let cityCandN = 0;
+
+  /** Check a candidate centre (journal:B counts it) and keep it, in score order, if its ground is clear. */
+  const offerCityCandidate = (x: number, z: number, place: number, d: number, range: number) => {
+    if (d > range) return;
+    if (place !== PLACE_AIRFIELD && !tilesReady(x, z, 0)) {
+      js.groundTileMissing++; // journal:B
+      return;
+    }
+    js.groundInRange++; // journal:B
+    const score = d + PLACE_SCORE_PENALTY[place];
+    if (cityCandN === CITY_CAND_MAX && score >= cityCandScore[CITY_CAND_MAX - 1]) return;
+    if (!cityGroundClear(x, z, CITY_CENTRE_PAD, place)) return;
+    let k = Math.min(cityCandN, CITY_CAND_MAX - 1);
+    while (k > 0 && cityCandScore[k - 1] > score) {
+      cityCandX[k] = cityCandX[k - 1];
+      cityCandZ[k] = cityCandZ[k - 1];
+      cityCandPlace[k] = cityCandPlace[k - 1];
+      cityCandScore[k] = cityCandScore[k - 1];
+      k--;
+    }
+    cityCandX[k] = x;
+    cityCandZ[k] = z;
+    cityCandPlace[k] = place;
+    cityCandScore[k] = score;
+    cityCandN = Math.min(cityCandN + 1, CITY_CAND_MAX);
+  };
+
+  /** Banks: BANK_RAYS rays marched out from the bird to the first shoreline of open water; its land side, BANK_SETBACK inland. */
+  const offerBankCandidates = (cx: number, cz: number, range: number) => {
+    const startWet = lastOpenWater(cx, cz);
+    const a0 = Math.random() * Math.PI * 2;
+    for (let ray = 0; ray < BANK_RAYS; ray++) {
+      const a = a0 + (ray * Math.PI * 2) / BANK_RAYS;
+      const dx = Math.cos(a);
+      const dz = Math.sin(a);
+      let lo = 0;
+      let hi = -1;
+      for (let t = BANK_RAY_STEP; t <= range; t += BANK_RAY_STEP) {
+        if (lastOpenWater(cx + dx * t, cz + dz * t) !== startWet) {
+          hi = t;
+          break;
+        }
+        lo = t;
+      }
+      if (hi < 0) continue;
+      // The shoreline to within ~0.7 m: lo stays on the bird's side of it, hi on the other.
+      for (let b = 0; b < 5; b++) {
+        const mid = (lo + hi) / 2;
+        if (lastOpenWater(cx + dx * mid, cz + dz * mid) === startWet) lo = mid;
+        else hi = mid;
+      }
+      const t = startWet ? hi + BANK_SETBACK : lo - BANK_SETBACK;
+      const x = cx + dx * t;
+      const z = cz + dz * t;
+      offerCityCandidate(x, z, PLACE_BANK, Math.hypot(x - cx, z - cz), range);
+    }
+  };
+
+  /** Airfield grass: the point of each Shahjalal band nearest the bird, and a few spots beside Tejgaon's runway. */
+  const offerAirfieldCandidates = (cx: number, cz: number, range: number) => {
+    const s = AIRFIELD_FRAMES.shahjalal;
+    if (s && Math.hypot(cx - s.x, cz - s.z) < range + 2_000) {
+      const dx = cx - s.x;
+      const dz = cz - s.z;
+      const lx = dx * s.cos - dz * s.sin;
+      const lz = dx * s.sin + dz * s.cos;
+      const pad = CITY_CENTRE_PAD + 4;
+      for (const b of SHAHJALAL_GRASS_BANDS) {
+        const px = clamp(lx + (Math.random() - 0.5) * 40, b.minX + pad, b.maxX - pad);
+        const pz = clamp(lz + (Math.random() - 0.5) * 40, b.minZ + pad, b.maxZ - pad);
+        const x = s.x + px * s.cos + pz * s.sin;
+        const z = s.z - px * s.sin + pz * s.cos;
+        offerCityCandidate(x, z, PLACE_AIRFIELD, Math.hypot(x - cx, z - cz), range);
+      }
+    }
+    const t = AIRFIELD_FRAMES.tejgaon;
+    if (Math.hypot(cx - t.x, cz - t.z) < range + 1_500) {
+      const dx = cx - t.x;
+      const dz = cz - t.z;
+      const lz = clamp(dx * t.sin + dz * t.cos, -t.runwayHalfZ + 60, t.runwayHalfZ - 60);
+      for (const across of [-1.8, 1.8, -3.6, 3.6]) {
+        const px = across * t.runwayHalfX;
+        const pz = lz + (Math.random() - 0.5) * 80;
+        const x = t.x + px * t.cos + pz * t.sin;
+        const z = t.z - px * t.sin + pz * t.cos;
+        offerCityCandidate(x, z, PLACE_AIRFIELD, Math.hypot(x - cx, z - cz), range);
+      }
+    }
+  };
+
+  /** Bare city ground: CITY_GROUND_PROBES random spots in reach (most land in a building; that is the city). */
+  const offerCityGroundCandidates = (cx: number, cz: number, range: number) => {
+    for (let k = 0; k < CITY_GROUND_PROBES; k++) {
+      const r = range * Math.sqrt(Math.random());
+      const a = Math.random() * Math.PI * 2;
+      offerCityCandidate(cx + Math.cos(a) * r, cz + Math.sin(a) * r, PLACE_CITY_GROUND, r, range);
+    }
+  };
+
+  /**
+   * A feeding site outside the lawns, for when no lawn spot works: the best of the bank, airfield-grass
+   * and bare-ground candidates that holds a party, else (last) a low flat roof.
+   */
+  const makeCityGroundSite = (site: LandingSite, cx: number, cz: number, range: number): boolean => {
+    if (!feedOpen() || !lastGrid) {
+      js.groundTileMissing++; // journal:B — the real map (and its road/water index) is not in yet
+      return false;
+    }
+    cityCandN = 0;
+    offerBankCandidates(cx, cz, range);
+    offerAirfieldCandidates(cx, cz, range);
+    offerCityGroundCandidates(cx, cz, range);
+    for (let k = 0; k < cityCandN && k < 3; k++) {
+      if (buildCityGroundSite(site, cityCandX[k], cityCandZ[k], cityCandPlace[k])) return true;
+    }
+    return makeRoofFeedSite(site, cx, cz, range);
+  };
+
+  /** A park lawn or open ground within `range` of (x, z) (its nearest edge). */
+  const lawnInReach = (x: number, z: number, range: number) => {
+    for (const park of DHAKA_PARKS) {
+      if (Math.hypot(x - park.x, z - park.z) - Math.max(park.rx, park.rz) <= range) return true;
+    }
+    for (const g of DHAKA_OPEN_GROUNDS) {
+      if (Math.hypot(Math.max(g.minX - x, 0, x - g.maxX), Math.max(g.minZ - z, 0, z - g.maxZ)) <= range) return true;
+    }
+    return false;
   };
 
   const treePerchTaken = (perch: Perch) => {
@@ -3688,6 +4200,10 @@ export function createNpcFlock(
       if (species === "machhranga") return buildTreeSite(site, cx, cz, Math.min(range, 240), true) ? activateSite(site) : null;
       if (species === "tiya" && Math.random() < 0.6 && buildTreeSite(site, cx, cz, Math.min(range, 240), false)) return activateSite(site);
       if (findGroundSpot(cx, cz, range) && buildGroundSite(site, spot.x, spot.z)) return activateSite(site);
+      // No lawn spot works: a bank, airfield grass, bare city ground or a low roof (never kites or kingfishers).
+      if (GROUND_FORAGE_CHANCE[species] > 0 && makeCityGroundSite(site, cx, cz, Math.min(range, CITY_FORAGE_RANGE))) {
+        return activateSite(site);
+      }
       return null;
     }
     if (species === "chil") {
@@ -3732,8 +4248,12 @@ export function createNpcFlock(
     const isKite = bird.birdId === "chil";
     // Robins and kingfishers roost alone or as a pair; the social species crowd in.
     const solitaryRoost = purpose === PURPOSE_ROOST && SPECIES_ECOLOGY[bird.birdId].flockSize <= 2;
+    // Lawns first: with one in reach, a forager makes (or joins) a lawn party rather than join one elsewhere.
+    const lawnNear = purpose === PURPOSE_FORAGE && lawnInReach(cx, cz, CREATE_RANGE_FORAGE);
     for (const site of sites) {
       if (!site.active || !siteServes(site, bird, purpose)) continue;
+      const elsewhere = site.kind === SITE_GROUND && site.place > PLACE_OPEN_GROUND;
+      if (elsewhere && lawnNear) continue;
       const d = Math.hypot(site.x - cx, site.z - cz);
       if (d > range) continue;
       let same = 0;
@@ -3755,7 +4275,7 @@ export function createNpcFlock(
         jc.joinFull++; // journal:B — a site that would serve, in reach, with no free slot
         continue;
       }
-      const score = d - 70 * same - 30 * other;
+      const score = d - 70 * same - 30 * other + (elsewhere ? CITY_JOIN_PENALTY : 0);
       if (score < bestScore) {
         bestScore = score;
         best = site;
@@ -3997,7 +4517,7 @@ export function createNpcFlock(
       let best: BuildingCollider | null = null;
       let bestD = NEST_SEARCH_RADIUS;
       for (const c of nearColliders) {
-        if (!isRoof(c) || c.top < 10 || c.top > 90 || Math.min(c.halfWidth, c.halfDepth) < 4) continue;
+        if (!isRoof(c) || c.top < 10 || c.top > 90 || Math.min(c.halfWidth, c.halfDepth) < 4 || feedingRoofFor(c)) continue;
         const d = Math.hypot(c.x - nest.homeX, c.z - nest.homeZ);
         if (d <= lastD || d >= bestD) continue;
         bestD = d;
@@ -4164,7 +4684,7 @@ export function createNpcFlock(
   const onGridSwap = () => {
     rejectedRoofs.clear();
     for (const site of sites) {
-      if (!site.active || site.kind !== SITE_ROOF) continue;
+      if (!site.active || (site.kind !== SITE_ROOF && site.collider === null)) continue;
       for (let k = 0; k < site.capacity; k++) {
         const o = site.owners[k];
         if (o) takeOff(o, 4, Number.NaN, Number.NaN, JC_GRID_SWAP);
@@ -4725,10 +5245,12 @@ export function createNpcFlock(
           const d = 0.35 + Math.random() * 0.7;
           let tx = bird.walkX + Math.cos(a) * d;
           let tz = bird.walkZ + Math.sin(a) * d;
+          // On a roof, well inside its edge.
+          const reach = site.place === PLACE_ROOF ? ROOF_FEED_WALK : 1.1;
           const r = Math.hypot(tx, tz);
-          if (r > 1.1) {
-            tx *= 1.1 / r;
-            tz *= 1.1 / r;
+          if (r > reach) {
+            tx *= reach / r;
+            tz *= reach / r;
           }
           bird.hopFromX = bird.walkX;
           bird.hopFromZ = bird.walkZ;
@@ -7983,7 +8505,7 @@ export function createNpcFlock(
    */
   const surfaceBelow = (x: number, y: number, z: number, countNests: boolean) => {
     const reach = y + 0.35;
-    let s = inDhakaPark(x, z, 0) ? PARK_GROUND_Y : inDhakaOpenGround(x, z, 0) ? OPEN_GROUND_Y : 0;
+    let s = groundYAt(x, z);
     if (lastGrid) {
       for (const c of collisionCandidates(lastGrid, x, z)) {
         if (c.top > s && c.top <= reach && Math.abs(x - c.x) <= c.halfWidth && Math.abs(z - c.z) <= c.halfDepth) s = c.top;
@@ -8066,8 +8588,9 @@ export function createNpcFlock(
           count: landed,
           x: round2(site.x),
           z: round2(site.z),
-          inPark: site.inPark,
-          inOpenGround: site.inOpenGround,
+          inPark: site.place === PLACE_PARK,
+          inOpenGround: site.place === PLACE_OPEN_GROUND,
+          place: GROUND_PLACE_NAMES[site.place],
           ...latLon(site.x, site.z),
         });
       } else if (!biggest || landed > biggest.count) {

@@ -90,7 +90,8 @@ export type NpcSurfaceDebug = {
   /** Standing birds whose feet are more than 0.6 m above anything (max 5). */
   floating: Array<{ ref: string; species: BirdId; x: number; y: number; z: number; gap: number }>;
   biggestRoofGroup: { count: number; kind: "roof" | "landmark" | "tree"; x: number; z: number; top: number; parapet: boolean; lat: number; lon: number } | null;
-  groundGroups: Array<{ count: number; x: number; z: number; inPark: boolean; inOpenGround: boolean; lat: number; lon: number }>;
+  /** `place`: park, open_ground, bank, airfield_grass, city_ground or low_roof (see the journal's groundPlaces). */
+  groundGroups: Array<{ count: number; x: number; z: number; inPark: boolean; inOpenGround: boolean; place: string; lat: number; lon: number }>;
   nests: Array<{
     id: string;
     anchored: boolean;
@@ -184,6 +185,8 @@ export type NpcJournal = {
       tree: JournalBySpecies<JournalCounts>;
     };
     sitesCreated: Record<string, { count: number; capacity: JournalCounts }>;
+    /** Ground sites by place (park, open_ground, bank, airfield_grass, city_ground, low_roof): made, and bird-seconds standing. */
+    groundPlaces: Record<string, { sitesCreated: number; standingBirdSeconds: number }>;
     roofSiteLayout: { parapetRows: number; fallbackDisc: number };
     sitePoolFull: number;
     /** Existing sites in reach that would have served but had no free slot (once per site per search). */
