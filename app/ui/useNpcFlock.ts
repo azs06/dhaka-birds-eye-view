@@ -5,6 +5,7 @@ import { generateLocalWildlifeDirective } from "../flight/npc-brain";
 import {
   DEFAULT_NPC_FLOCK_SETTINGS,
   MAX_BIRD_LINES,
+  MAX_DIRECTOR_NESTS,
   type BirdBehavior,
   type BirdCallType,
   type FlockEconomySnapshot,
@@ -196,7 +197,10 @@ export function useNpcFlock({
       windSpeed: weather.windSpeed,
       skyPreset: skyPresetId,
       isDay: skyIsDay,
-      economy: econ,
+      // Only the nearest nests, nearest first: the server keeps the first MAX_DIRECTOR_NESTS it gets.
+      economy: econ
+        ? { ...econ, nests: [...econ.nests].sort((a, b) => a.distance - b.distance).slice(0, MAX_DIRECTOR_NESTS) }
+        : undefined,
       recentHeroCall: recentHeroCallRef.current,
     };
   }, [areaLabel, birdId, flightActionsRef, locale, nearestLandmark, skyIsDay, skyPresetId, weather]);

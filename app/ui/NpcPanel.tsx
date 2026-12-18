@@ -18,6 +18,8 @@ import { BirdGlyph, HudIcon } from "./HudIcon";
 import type { HudOpen } from "./panel-types";
 
 const DENSITY_OPTIONS: FlockDensity[] = ["calm", "lively", "rich"];
+/** Nests listed in the nests tab, nearest first. */
+const NEST_LIST_LIMIT = 5;
 
 type NpcPanelProps = {
   locale: Locale;
@@ -96,7 +98,10 @@ export function NpcPanel({
     countsBySpecies.set(snap.birdId, entry);
   }
 
-  const sortedNests: NestSiteSnapshot[] = [...economy.nests].sort((a, b) => a.distance - b.distance);
+  // The city has a couple of dozen nests: the panel lists only the nearest few.
+  const sortedNests: NestSiteSnapshot[] = [...economy.nests]
+    .sort((a, b) => a.distance - b.distance)
+    .slice(0, NEST_LIST_LIMIT);
   const nearestNest = sortedNests[0];
   const observation = locale === "bn" ? directive.observationBn : directive.observationEn;
   // Who is steering the birds: the AI director, or the built-in rules (and why).

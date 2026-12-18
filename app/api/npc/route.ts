@@ -9,6 +9,7 @@ import {
   BIRD_CALL_TYPES,
   MAX_BIRD_LINES,
   MAX_BIRD_LINE_LENGTH,
+  MAX_DIRECTOR_NESTS,
   MAX_SCENE_BIRDS,
   MAX_SCENE_EVENTS,
   NPC_SCENE_ACTIVITIES,
@@ -34,7 +35,7 @@ import { BIRD_NICKNAMES, BIRD_PERSONALITIES } from "../../flight/npc-voices";
 const AI_TIMEOUT_MS = 18_000;
 const MAX_HERO_MESSAGE_LENGTH = 420;
 const MAX_BODY_BYTES = 16 * 1024;
-const MAX_NESTS = 8;
+const MAX_NESTS = MAX_DIRECTOR_NESTS;
 const NO_STORE = { "Cache-Control": "no-store" };
 
 // Best-effort upstream limiter. The Map lives in module scope, so it is per

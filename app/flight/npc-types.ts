@@ -300,6 +300,8 @@ export type NpcSceneEvent = {
 
 export const MAX_SCENE_BIRDS = 8;
 export const MAX_SCENE_EVENTS = 6;
+/** Nests a director request carries (the nearest first); the server keeps no more than this. */
+export const MAX_DIRECTOR_NESTS = 8;
 
 export type NpcScene = {
   birds: NpcSceneBird[];

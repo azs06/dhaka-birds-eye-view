@@ -74,6 +74,8 @@ type NestSite = {
   homeZ: number;
   /** Parks and lakes nest in trees first; the city on roofs first. */
   prefersTree: boolean;
+  /** How far from home it looks for a roof or crown (NEST_SEARCH_RADIUS unless its config says). */
+  searchRadius: number;
   /** Hidden and inert until it sits on a real roof or tree crown. */
   anchored: boolean;
   anchorKind: number;
@@ -90,10 +92,17 @@ type NestSite = {
   body: THREE.Group;
   glowRing: THREE.Mesh;
   beacon: THREE.Mesh;
-  sprite: THREE.Sprite;
-  spriteCanvas: HTMLCanvasElement;
-  spriteTexture: THREE.CanvasTexture;
+  /** The floating label: made on the nest's first anchor (most nests are never near the hero). */
+  sprite: THREE.Sprite | null;
+  spriteCanvas: HTMLCanvasElement | null;
+  spriteTexture: THREE.CanvasTexture | null;
   lastPaintKey: string;
+  /** flockTime before which the anchoring scheduler leaves this nest alone. */
+  nextAnchorAt: number;
+  /** flockTime the camera guard first held this nest back (-1: not waiting). */
+  guardSince: number;
+  /** 0→1 while it grows in after appearing in view; 1 when fully shown. */
+  fade: number;
 };
 
 /**
@@ -792,6 +801,28 @@ const NEST_RIM_TOP = 0.82;
 const NEST_RIM_RADIUS = 3.8;
 const NEST_OUTER_RADIUS = 4.62;
 const NEST_SEARCH_RADIUS = 150;
+/** A twig carrier only lands on an anchored nest this close (metres). */
+const NEST_CARRY_RANGE = 650;
+/**
+ * Birds are re-placed once 820 m from the hero, so a nest further than this from the hero can't be
+ * reached by any carrier: it isn't searched for a surface (an anchored one is still hidden if its
+ * surface goes away).
+ */
+const NEST_ACTIVE_RANGE = 1_600;
+/** Anchoring runs one surface search per tick at most (nearest unanchored nest first). */
+const NEST_ANCHOR_TICK = 0.4;
+/** Retry times (s): an unanchored nest near the hero, one further off, a settled or held nest, a far one. */
+const NEST_RETRY_NEAR = 1.5;
+const NEST_NEAR_RANGE = 900;
+const NEST_RETRY_FAR = 3.5;
+const NEST_RETRY_SETTLED = 3;
+/** A validly anchored nest that would rather be on the other kind of surface looks again this rarely. */
+const NEST_RETRY_BETTER_KIND = 15;
+/** No nest appears in view within this of the camera... */
+const NEST_CAMERA_GUARD = 160;
+/** ...until it has waited this long (s); then it grows in over NEST_FADE_IN seconds. */
+const NEST_GUARD_WAIT = 10;
+const NEST_FADE_IN = 1.6;
 /** How readily each species drops onto open ground to forage (kites never; kingfishers perch by water). */
 const GROUND_FORAGE_CHANCE: Record<BirdId, number> = {
   crow: 0.85, shalik: 0.95, doel: 0.8, tiya: 0.35, machhranga: 0, chil: 0,
@@ -922,11 +953,44 @@ function speciesForSlot(slot: number): BirdId {
   return SPECIES_SLOTS[slot % SPECIES_SLOTS.length];
 }
 
-const NEST_CONFIGS: Array<{ nestId: string; areaName: string; lat: number; lon: number; alt: number }> = [
+/**
+ * Communal nests, about one per 1–1.2 km over the built-up city (none closer than ~950 m to another),
+ * with one near each launch site and test start. Coordinates come from the district, landmark and
+ * park tables (world/landmark-data.ts, world/green-space.ts); each areaName has a Bengali entry in
+ * i18n PLACE_NAMES_BN. Parks and lakes nest in trees first, the rest on roofs (see prefersTree).
+ * `alt` only places a nest before it is anchored (it is hidden until then).
+ */
+const NEST_CONFIGS: Array<{ nestId: string; areaName: string; lat: number; lon: number; alt: number; searchRadius?: number }> = [
   { nestId: "nest-hatirjheel", areaName: "Hatirjheel Lake", lat: 23.7668, lon: 90.4132, alt: 46 },
   { nestId: "nest-ramna", areaName: "Ramna Park", lat: 23.7358, lon: 90.4012, alt: 32 },
   { nestId: "nest-dhanmondi", areaName: "Dhanmondi", lat: 23.7485, lon: 90.3765, alt: 38 },
   { nestId: "nest-old-dhaka", areaName: "Old Dhaka", lat: 23.7155, lon: 90.3992, alt: 42 },
+  // Old Dhaka, the river and the business district.
+  { nestId: "nest-motijheel", areaName: "Motijheel", lat: 23.72726, lon: 90.4212, alt: 40 },
+  { nestId: "nest-sadarghat", areaName: "Sadarghat", lat: 23.70615, lon: 90.41124, alt: 40 },
+  { nestId: "nest-lalbagh", areaName: "Lalbagh", lat: 23.71825, lon: 90.38809, alt: 40 },
+  { nestId: "nest-wari", areaName: "Wari", lat: 23.7167, lon: 90.4167, alt: 40 },
+  { nestId: "nest-gulistan", areaName: "Gulistan", lat: 23.7240, lon: 90.4110, alt: 40 },
+  { nestId: "nest-hazaribagh", areaName: "Hazaribagh", lat: 23.7320, lon: 90.3684, alt: 40 },
+  // The middle city.
+  { nestId: "nest-malibagh", areaName: "Malibagh", lat: 23.74991, lon: 90.41326, alt: 40 },
+  { nestId: "nest-karwan-bazar", areaName: "Karwan Bazar", lat: 23.75144, lon: 90.39706, alt: 40 },
+  { nestId: "nest-farmgate", areaName: "Farmgate", lat: 23.75904, lon: 90.38711, alt: 40 },
+  { nestId: "nest-tejgaon", areaName: "Tejgaon I/A", lat: 23.76535, lon: 90.40062, alt: 40 },
+  { nestId: "nest-mohammadpur", areaName: "Mohammadpur", lat: 23.76541, lon: 90.35872, alt: 40 },
+  // Parliament: its park (Zia Udyan, ~430 m north of the Sangsad launch site), not the landmark's own box.
+  { nestId: "nest-zia-udyan", areaName: "Zia Udyan", lat: 23.7661, lon: 90.3793, alt: 30 },
+  { nestId: "nest-agargaon", areaName: "Agargaon", lat: 23.77843, lon: 90.38005, alt: 40 },
+  { nestId: "nest-mohakhali", areaName: "Mohakhali", lat: 23.77923, lon: 90.3989, alt: 40 },
+  // Gulshan, Banani and the north.
+  { nestId: "nest-gulshan-1", areaName: "Gulshan 1", lat: 23.77512, lon: 90.41607, alt: 40 },
+  { nestId: "nest-korail", areaName: "Korail", lat: 23.7846, lon: 90.4095, alt: 30 },
+  { nestId: "nest-gulshan-2", areaName: "Gulshan 2", lat: 23.79483, lon: 90.41424, alt: 40 },
+  { nestId: "nest-mirpur-10", areaName: "Mirpur 10", lat: 23.80673, lon: 90.36856, alt: 40 },
+  // The airfield is kept clear of buildings and trees for ~540 m round its landmark point (world/airfields.ts
+  // AIRFIELD_CLEARANCES): this nest looks further out for the nearest roof or crown beside it.
+  { nestId: "nest-airport", areaName: "Hazrat Shahjalal Airport", lat: 23.845004, lon: 90.396455, alt: 40, searchRadius: 800 },
+  { nestId: "nest-uttara", areaName: "Uttara", lat: 23.87532, lon: 90.39679, alt: 40 },
 ];
 
 export function createNpcFlock(
@@ -1015,6 +1079,8 @@ export function createNpcFlock(
   };
 
   const drawNestPill = (nest: NestSite, locale: Locale) => {
+    // No label yet (never anchored): it is painted when it is made.
+    if (!nest.spriteCanvas || !nest.spriteTexture) return;
     const key = `${locale}:${nest.level}:${nest.twigs}`;
     if (nest.lastPaintKey === key) return;
     nest.lastPaintKey = key;
@@ -1139,6 +1205,44 @@ export function createNpcFlock(
     beacon.position.y = 17;
     mesh.add(beacon);
 
+    root.add(mesh);
+    const rim = makeSite(MAX_SITES + nestIndex);
+    rim.kind = SITE_NEST;
+    const site: NestSite = {
+      nestId: cfg.nestId,
+      areaName: cfg.areaName,
+      position: mesh.position,
+      homeX: world.x,
+      homeZ: world.y,
+      prefersTree: inDhakaPark(world.x, world.y, 60),
+      searchRadius: cfg.searchRadius ?? NEST_SEARCH_RADIUS,
+      anchored: false,
+      anchorKind: 0,
+      anchorCollider: null,
+      anchorTree: null,
+      surfaceY: 0,
+      site: rim,
+      twigs: 2,
+      level: 1,
+      mesh,
+      body,
+      glowRing,
+      beacon,
+      sprite: null,
+      spriteCanvas: null,
+      spriteTexture: null,
+      lastPaintKey: "",
+      nextAnchorAt: 0,
+      guardSince: -1,
+      fade: 1,
+    };
+    rim.nest = site;
+    return site;
+  });
+
+  /** The nest's floating label (canvas, texture, sprite), made once on its first anchor. */
+  const ensureNestLabel = (nest: NestSite) => {
+    if (nest.sprite) return;
     const spriteCanvas = document.createElement("canvas");
     spriteCanvas.width = 448;
     spriteCanvas.height = 84;
@@ -1155,39 +1259,13 @@ export function createNpcFlock(
     sprite.position.set(0, 26, 0);
     sprite.scale.set(44, 44 * (84 / 448), 1);
     sprite.visible = false;
-    mesh.add(sprite);
-
-    root.add(mesh);
-    const rim = makeSite(MAX_SITES + nestIndex);
-    rim.kind = SITE_NEST;
-    const site: NestSite = {
-      nestId: cfg.nestId,
-      areaName: cfg.areaName,
-      position: mesh.position,
-      homeX: world.x,
-      homeZ: world.y,
-      prefersTree: inDhakaPark(world.x, world.y, 60),
-      anchored: false,
-      anchorKind: 0,
-      anchorCollider: null,
-      anchorTree: null,
-      surfaceY: 0,
-      site: rim,
-      twigs: 2,
-      level: 1,
-      mesh,
-      body,
-      glowRing,
-      beacon,
-      sprite,
-      spriteCanvas,
-      spriteTexture,
-      lastPaintKey: "",
-    };
-    rim.nest = site;
-    drawNestPill(site, currentLocale);
-    return site;
-  });
+    nest.mesh.add(sprite);
+    nest.sprite = sprite;
+    nest.spriteCanvas = spriteCanvas;
+    nest.spriteTexture = spriteTexture;
+    nest.lastPaintKey = "";
+    drawNestPill(nest, currentLocale);
+  };
 
   // Pool of 10 lightweight 3D acoustic call rings (zero runtime allocation).
   const ringGeom = new THREE.RingGeometry(0.84, 1.0, 28);
@@ -1763,6 +1841,13 @@ export function createNpcFlock(
     "rimDeliveries",
     "remoteDeliveries",
     "rimFull",
+    "anchoredInStartWindow",
+    "anchoredOutOfView",
+    "anchoredInViewFadedIn",
+    "cameraGuardWaitedOut",
+    "skippedBeyondRange",
+    "betterKindSearches",
+    "rimClaimsAfterNearestFull",
   ];
   const J_NNF = J_NEST_FIELDS.length;
   const JN_ANCHORED_SEC = 0;
@@ -1780,6 +1865,13 @@ export function createNpcFlock(
   const JN_RIM = 12;
   const JN_REMOTE = 13;
   const JN_RIM_FULL = 14;
+  const JN_START_WINDOW = 15;
+  const JN_OUT_OF_VIEW = 16;
+  const JN_FADED_IN = 17;
+  const JN_GUARD_WAITED = 18;
+  const JN_BEYOND_RANGE = 19;
+  const JN_BETTER_KIND = 20;
+  const JN_FALL_THROUGH = 21;
   const J_EVENT_KINDS = [
     "inside_building",
     "inside_landmark_collider",
@@ -2774,8 +2866,8 @@ export function createNpcFlock(
         sitesFullWhenJoining: "Each time a search found an existing site in reach that would serve the purpose but had no free slot (counted once per site per search). When joining fails the bird then spends a search token creating a NEW site, which may sit right next to the full one (a second party on the same lawn) or fail.",
         skimWater: "Seconds wanting skim_water while flying, binned by the nearest open water found by a coarse probe (12 directions on rings 25–1000 m, every 2 s per bird). The simulation never steers a skimmer toward water: it orbits ahead of the hero unless already over water.",
         carryingSeconds: "Seconds holding food, twigs or shinies. Twigs go to a nest (rim or the remote timer path); food and shinies are only ever handed on by share_trade (or replaced by the next find), so long food/shinies seconds mean the bird has nowhere to take them.",
-        twigs: "rimDeliveries: twig delivered by landing on an anchored nest's rim. remoteDeliveries: the old timer path (no landing; the twig is credited to the nearest nest, anchored or not). carrierSecondsSteeringToUnanchoredNest: a twig carrier flying toward a hidden, unanchored nest (steering picks the nest nearest the HERO). carrierSecondsSteeringNestDiffersFromLandingNest: steering toward one anchored nest while landing would pick another. carrierSecondsNoAnchoredNestIn650m: no anchored nest within 650 m, so it cannot land to deliver.",
-        nests: "Per nest: seconds anchored, seconds unanchored while some twig carrier's nearest nest was it, anchor searches (every ~3.2 s while not settled), outcomes and failure reasons; heldOnMissingSurface: its roof vanished but the camera was within 450 m or a builder was on it, so it was left in place; cameraGuardSkips: a place was found but within 160 m of the camera.",
+        twigs: "rimDeliveries: twig delivered by landing on an anchored nest's rim. remoteDeliveries: the old timer path (no landing; the twig is credited to the nearest nest, anchored or not). carrierSecondsSteeringToUnanchoredNest: a twig carrier flying toward a hidden, unanchored nest (steering picks the nest nearest the HERO). carrierSecondsSteeringNestDiffersFromLandingNest: steering toward one anchored nest while landing would pick another. carrierSecondsNoAnchoredNestIn650m: no anchored nest within 650 m, so it cannot land to deliver. rimFull: the carrier's nearest anchored nest had no free rim slot (it then takes the next-nearest nest in 650 m with room, if any).",
+        nests: "Per nest: seconds anchored, seconds unanchored while some twig carrier's nearest nest was it, anchor searches (at most one per 0.4 s over all nests, nearest unanchored nest first; an unseated nest within 900 m of the hero is retried every ~1.5 s, a further one every ~3.5 s), outcomes and failure reasons; heldOnMissingSurface: checks (every ~3 s) that found its roof gone while the camera was within 450 m or a builder was on it, so it was left in place; cameraGuardSkips: a place was found in view within 160 m of the camera and it had waited under 10 s; cameraGuardWaitedOut: it then appeared anyway (growing in). Each anchor is also counted by how it was allowed: anchoredInStartWindow (the first seconds after a reseed or map swap), anchoredOutOfView (outside the camera's view), anchoredInViewFadedIn (in view: grown in over ~1.6 s). skippedBeyondRange: an unseated nest over 1,600 m from the hero was not searched (no carrier can reach it). betterKindSearches: a validly seated nest searched for its preferred surface (tree or roof); it then waits 15–20 s. rimClaimsAfterNearestFull: a carrier whose nearest nest's rim was full claimed a slot here instead (rimFull is still counted on the full one).",
         approaches: "started/completed by species and site kind; aborted by cause (approach and final metres). finalHandover: height above the slot when steering hands over to the kinematic final metres (fromBelow: below the slot by >0.5 m, so it climbs toward the roof edge). plansChangedPairs: from→to purpose when a plan change aborted a landing or sent a sitter away. forage→nest is a success (a twig picked up on the ground; it now flies it to a nest). A held visit never changes purpose under itself, so loaf→forage no longer occurs; pairs now only come from visits that were not held (hero-locked birds). final_timeout_12s keeps its key but the budget is now distance-aware: max(12, 6 + 0.3 × metres out + 0.5 × metres of height) at handover. Approaches give up after 70 s (key approach_timeout_45s kept).",
         settling: "dwellBySiteKind: completed sits by surface kind (nest_rim = twig deliveries, kept apart from rests), with how many reached the visit's minimum dwell (the first number of the species' REST_HABIT range; 45 s for a roost). endedBeforeMinimumDwellByCause: sits ended early, by cause — only disturbances (hero flush/startle/close pass/low over lawn, hero call, grid swap, recycling, density) should appear. surfaceShare: fraction of day/night bird-seconds standing. restsDue: whole flying bouts (fresh after a completed rest, or drawn when the bird was placed) that ran out in flight, by the rest kind rolled — the short re-arms after a cut-short sit or a given-up search, and seated placements, are not counted; seatedPlacements: birds seated straight onto a site (after a reseed while the world comes in, or a re-placement ahead), by species and forage/loaf/roost; seatedAtStart: how many of those came from a reseed, or the real map arriving within 45 s of one (the rest are churn.seededSettledAhead); forageFellBackToLoaf: a forage search found no ground and the bird looked for a sit instead; groundArrivals: birds that came onto a ground site, by how — ownRest (its own forage search), recruitedAtLanding (called along when a forager made the site), drawnInFromFlight / drawnInFromPerch (an occupied lawn drew one more every 4–7 s, up to a party of 5–8: a ground feeder late in its flying bout within 400 m, or a loafer past its minimum within 300 m that lifted off to join — its departure is churn cause drawn_to_feeders), seated (placed straight onto the lawn, with its party at a start); restSearchesGivenUp: a sit search failed 3 times (it flies a short bout then tries again). queuedIntentions: a held visit whose live intention differed (count), and how it ended: applied when the visit ended naturally, lapsed when the live intention came back first; waits in seconds. staggered: per-bird delays adopting a species' new director behaviour, and before answering a group plan or a call; repeatedPlansIgnored: a plan identical to the last one within 150 s changed nothing; planParticipantsSkippedBusyVisiting: sitters and approaching birds a non-roost plan left alone. spiralDescentSeconds: approach seconds spent circling down because the bird was too high for the glide path. Night: every bird turns in 3–43 s after dusk (sleepTurns counts both turning in and waking), roosts until dawn and is only lifted by a pass within 22 m (15 m startle, 8 m for a perched hero) or a hero call; sleepersWoken counts sleepers that lifted off; a woken one resettles after ~6 s. Target surfaceShare.night ≥ 0.9.",
         geometry: "Sampled every 0.25 s per bird (seconds are sample-weighted). inside*: bird origin inside a collider's AABB and below its top. Classes: flying (free flight), approaching (steering to a claimed slot), final_metres (flown in from FINAL_RANGE; floor-aware: it climbs before crossing any building between it and the slot), taking_off (climbs clear of boxes just ahead before turning away). Decks: inside_road_deck within 2 m under the deck top, under_road_deck lower. insideBuildingFlyingSecondsByIntention / insideBuildingFlyingMeanSpeed: free-flight building hits by what the bird intended, and its speed there. Steered flight (free and approaching) looks 2.5 s ahead (30–110 m; hero-layered flight 0.8 s): a box it can climb over in time lifts the floor early, a taller one is flown round, and a step into a box it was not already in stops at the wall; so these should be ~0. Inside-collider events carry phase, colliderTop, depthInside (metres in from the box's nearest wall) and, in landing phases, siteKind. rooftopFloor: altitude target raised by the rooftop clearance (collider top + 10 m, +6 for hero-layered flight, under the bird (12 m pad) or 28 m ahead, leaving out walls above the bird it is not over, or climbable boxes on its heading within the look-ahead); floorAboveBandTopSeconds: the floor itself was above the species' preferred band. altitudeBand: seconds in free flight above/below SPECIES_ECOLOGY.preferredAlt.",
@@ -3146,7 +3238,9 @@ export function createNpcFlock(
   let searchTokens = 2;
   let heroSearchUsed = false;
   let nestAnchorTimer = 1.5;
-  let nestAnchorCursor = 0;
+  /** Bumped every anchoring tick: a nest is looked at once per tick at most. */
+  let nestAnchorTick = 0;
+  const nestTriedTick = new Int32Array(nests.length).fill(-1);
   let deckSource: BuildingCollider[] | null = null;
   const deckSet = new Set<BuildingCollider>();
   const gatherSeen = new Set<BuildingCollider>();
@@ -3183,13 +3277,16 @@ export function createNpcFlock(
   /** A plain building roof: not a landmark column (domes, bowls), an open plaza, or a road deck. */
   const isRoof = (c: BuildingCollider) => c.gap === undefined && c.top > 0 && !deckSet.has(c);
 
-  /** Colliders of the 3×3 grid cells round a point (≥180 m each way), deduplicated, into `nearColliders`. */
-  const gatherColliders = (cx: number, cz: number) => {
+  /**
+   * Colliders of the grid cells round a point, deduplicated, into `nearColliders`: 3×3 cells (≥180 m
+   * each way) unless `cells` asks for more rings.
+   */
+  const gatherColliders = (cx: number, cz: number, cells = 1) => {
     nearColliders.length = 0;
     if (!lastGrid) return;
     gatherSeen.clear();
-    for (let ox = -1; ox <= 1; ox++) {
-      for (let oz = -1; oz <= 1; oz++) {
+    for (let ox = -cells; ox <= cells; ox++) {
+      for (let oz = -cells; oz <= cells; oz++) {
         for (const c of collisionCandidates(lastGrid, cx + ox * COLLISION_CELL_SIZE, cz + oz * COLLISION_CELL_SIZE)) {
           if (gatherSeen.has(c)) continue;
           gatherSeen.add(c);
@@ -4321,7 +4418,7 @@ export function createNpcFlock(
 
   const nestForBird = (bird: WildBird): NestSite | null => {
     let best: NestSite | null = null;
-    let bestD = 650;
+    let bestD = NEST_CARRY_RANGE;
     for (const nest of nests) {
       if (!nest.anchored) continue;
       const d = Math.hypot(nest.position.x - bird.position.x, nest.position.z - bird.position.z);
@@ -4342,17 +4439,34 @@ export function createNpcFlock(
         journalSeekFail(bird, purpose, JR_NO_NEST); // journal:B
         return;
       }
-      const k = freeSlotFor(nest.site, bird, 0, 0, 0);
-      // A full rim: circle until a builder leaves.
-      if (k >= 0) {
-        claimSlot(bird, nest.site, k, purpose);
-        journalSeekOk(bird, purpose); // journal:B
-      } else {
-        bird.searchCooldown = 1.5;
-        // journal:B
-        journalSeekFail(bird, purpose, JR_RIM_FULL);
+      let target: NestSite | null = nest;
+      let k = freeSlotFor(nest.site, bird, 0, 0, 0);
+      if (k < 0) {
+        // journal:B — counted on the nearest nest, whether or not another one takes the twig.
         jc.rimFull++;
         journalNest(nest, JN_RIM_FULL);
+        // A full rim: the next-nearest anchored nest in reach with room on its rim.
+        target = null;
+        let bestD = NEST_CARRY_RANGE;
+        for (const other of nests) {
+          if (other === nest || !other.anchored) continue;
+          const d = Math.hypot(other.position.x - bird.position.x, other.position.z - bird.position.z);
+          if (d >= bestD) continue;
+          const slot = freeSlotFor(other.site, bird, 0, 0, 0);
+          if (slot < 0) continue;
+          bestD = d;
+          target = other;
+          k = slot;
+        }
+      }
+      if (target) {
+        claimSlot(bird, target.site, k, purpose);
+        journalSeekOk(bird, purpose); // journal:B
+        if (target !== nest) journalNest(target, JN_FALL_THROUGH); // journal:B
+      } else {
+        // Every rim in reach is full: circle until a builder leaves.
+        bird.searchCooldown = 1.5;
+        journalSeekFail(bird, purpose, JR_RIM_FULL); // journal:B
       }
       return;
     }
@@ -4505,17 +4619,17 @@ export function createNpcFlock(
     }
   };
 
-  /** Best roof for a nest within NEST_SEARCH_RADIUS of home, into `spot`; returns its collider. */
+  /** Best roof for a nest within its search radius of home, into `spot`; returns its collider. */
   const findNestRoof = (nest: NestSite): BuildingCollider | null => {
     // journal:B — whether any roof qualified, and how the qualifying ones failed (1: no clear spot, 2: disc too small).
     jNestRoofAny = 0;
     jNestRoofMask = 0;
-    gatherColliders(nest.homeX, nest.homeZ);
+    gatherColliders(nest.homeX, nest.homeZ, Math.max(1, Math.ceil(nest.searchRadius / COLLISION_CELL_SIZE)));
     // Nearest first: a handful of passes, each taking the nearest not yet tried.
     let lastD = -1;
     for (let pass = 0; pass < 6; pass++) {
       let best: BuildingCollider | null = null;
-      let bestD = NEST_SEARCH_RADIUS;
+      let bestD = nest.searchRadius;
       for (const c of nearColliders) {
         if (!isRoof(c) || c.top < 10 || c.top > 90 || Math.min(c.halfWidth, c.halfDepth) < 4 || feedingRoofFor(c)) continue;
         const d = Math.hypot(c.x - nest.homeX, c.z - nest.homeZ);
@@ -4559,11 +4673,12 @@ export function createNpcFlock(
     const trees = treePerchGrid();
     if (!trees) return null;
     let best: Perch | null = null;
-    let bestD = NEST_SEARCH_RADIUS;
+    let bestD = nest.searchRadius;
     const cellX = Math.floor(nest.homeX / TREE_PERCH_CELL_SIZE);
     const cellZ = Math.floor(nest.homeZ / TREE_PERCH_CELL_SIZE);
-    for (let ox = -1; ox <= 1; ox++) {
-      for (let oz = -1; oz <= 1; oz++) {
+    const cells = Math.max(1, Math.ceil(nest.searchRadius / TREE_PERCH_CELL_SIZE));
+    for (let ox = -cells; ox <= cells; ox++) {
+      for (let oz = -cells; oz <= cells; oz++) {
         for (const p of trees.get(`${cellX + ox}:${cellZ + oz}`) ?? EMPTY_PERCHES) {
           if (p.position.y < 6) continue;
           const d = Math.hypot(p.position.x - nest.homeX, p.position.z - nest.homeZ);
@@ -4585,22 +4700,55 @@ export function createNpcFlock(
     return false;
   };
 
+  /** Its surface went away (the map swapped, a tile streamed out) and nothing replaces it: hide rather than float. */
+  const unseatNest = (nest: NestSite) => {
+    journalNest(nest, JN_UNANCHORED); // journal:B
+    nest.anchored = false;
+    nest.anchorKind = 0;
+    nest.mesh.visible = false;
+    nest.site.active = false;
+  };
+
   /**
    * Seat a nest on a real roof or tree crown near its configured place. It never moves while the
    * camera is close or a builder is on it, so a better surface streaming in never makes it jump.
+   * Sets the nest's next turn; returns whether it spent a surface search (the scheduler's budget).
+   * Without `canSearch`, a nest that needs a search stays due for the next tick.
    */
-  const anchorNest = (nest: NestSite, cameraPos: THREE.Vector3) => {
+  const anchorNest = (nest: NestSite, heroD: number, cameraPos: THREE.Vector3, canSearch: boolean): boolean => {
     // A box streamed in over the nest since it was seated (a taller neighbour) makes it re-anchor too.
     const valid = nest.anchored && (nest.anchorKind === SITE_TREE || anchorColliderPresent(nest))
       && nestSpotClear(nest.position.x, nest.surfaceY, nest.position.z, nest.anchorCollider, nest.anchorKind === SITE_ROOF);
     const camD = Math.hypot(cameraPos.x - nest.position.x, cameraPos.z - nest.position.z);
     if (nest.anchored && (camD < 450 || siteOccupancy(nest.site) > 0)) {
       if (!valid) journalNest(nest, JN_HELD_INVALID); // journal:B
-      return;
+      nest.nextAnchorAt = flockTime + NEST_RETRY_SETTLED;
+      return false;
+    }
+    // Out of every carrier's reach: no search. A seated nest whose surface has gone still hides.
+    if (heroD > NEST_ACTIVE_RANGE) {
+      nest.guardSince = -1;
+      if (nest.anchored && !valid) unseatNest(nest);
+      else if (!nest.anchored) journalNest(nest, JN_BEYOND_RANGE); // journal:B
+      nest.nextAnchorAt = flockTime + NEST_RETRY_FAR;
+      return false;
     }
     const wantTree = nest.prefersTree || lastOpenWater(nest.homeX, nest.homeZ);
-    if (valid && nest.anchorKind === (wantTree ? SITE_TREE : SITE_ROOF)) return;
+    if (valid && nest.anchorKind === (wantTree ? SITE_TREE : SITE_ROOF)) {
+      nest.nextAnchorAt = flockTime + NEST_RETRY_SETTLED;
+      return false;
+    }
+    if (!canSearch) {
+      // Another nest had this tick's search: a seated nest whose surface has gone hides meanwhile.
+      if (nest.anchored && !valid) unseatNest(nest);
+      return false;
+    }
     journalNest(nest, JN_SEARCHES); // journal:B
+    // Validly seated but on its second-choice surface: look again only now and then.
+    if (valid) journalNest(nest, JN_BETTER_KIND); // journal:B
+    nest.nextAnchorAt = flockTime + (valid
+      ? NEST_RETRY_BETTER_KIND + Math.random() * 5
+      : heroD < NEST_NEAR_RANGE ? NEST_RETRY_NEAR : NEST_RETRY_FAR);
     let kind = 0;
     let collider: BuildingCollider | null = null;
     let tree: Perch | null = null;
@@ -4618,30 +4766,41 @@ export function createNpcFlock(
       journalNest(nest, jNestRoofAny === 0 ? JN_FAIL_NO_ROOF : (jNestRoofMask & 1) !== 0 ? JN_FAIL_NO_CLEAR : JN_FAIL_DISC);
       journalNest(nest, JN_FAIL_NO_TREE);
       jEvent(JE_NEST, null, nests.indexOf(nest), nest.homeX, 0, nest.homeZ, jNestRoofAny === 0 ? "no_roof_candidate" : "roof_unusable_and_no_tree", camD);
-      if (nest.anchored && !valid) {
-        journalNest(nest, JN_UNANCHORED); // journal:B
-        // Its roof went away (the map swapped) and nothing replaces it yet: hide rather than float.
-        nest.anchored = false;
-        nest.anchorKind = 0;
-        nest.mesh.visible = false;
-        nest.site.active = false;
-      }
-      return;
+      if (nest.anchored && !valid) unseatNest(nest);
+      // The camera guard's wait starts again the next time a place is found in front of it.
+      nest.guardSince = -1;
+      return true;
     }
     // Nothing better than what it has.
-    if (valid && kind === nest.anchorKind) return;
+    if (valid && kind === nest.anchorKind) return true;
     if (tree) {
       spot.x = tree.position.x;
       spot.z = tree.position.z;
       // Crown perches sit 0.3 m under the crown top; the cup nestles a little into the leaves.
       spot.y = tree.position.y - 0.05;
     }
-    // Don't pop into existence right in front of the camera.
-    if (Math.hypot(cameraPos.x - spot.x, cameraPos.z - spot.z) < 160) {
-      journalNest(nest, JN_CAMERA_GUARD); // journal:B
-      return;
+    // Don't pop into existence in front of the camera. In the first seconds after a reseed or map
+    // swap the scene has only just appeared, and outside the view nobody sees it: it is seated at
+    // once. In view it grows in; close in front, an unseated nest first waits a while for the
+    // camera to turn away (a seated one moving there never does: that would be a visible jump).
+    const startWindow = flockTime < seatPendingUntil;
+    // The nest, or its beacon rising 34 m above it, in frame.
+    const inView = !startWindow
+      && (inCameraView(spot.x, spot.y + 2, spot.z, 1.15) || inCameraView(spot.x, spot.y + 34, spot.z, 1.15));
+    if (inView && Math.hypot(cameraPos.x - spot.x, cameraPos.z - spot.z) < NEST_CAMERA_GUARD) {
+      if (!nest.anchored && nest.guardSince < 0) nest.guardSince = flockTime;
+      if (nest.anchored || flockTime - nest.guardSince < NEST_GUARD_WAIT) {
+        journalNest(nest, JN_CAMERA_GUARD); // journal:B
+        // An unseated nest held back here tries again soon (the camera may have turned by then).
+        if (!nest.anchored) nest.nextAnchorAt = flockTime + NEST_RETRY_NEAR;
+        return true;
+      }
+      journalNest(nest, JN_GUARD_WAITED); // journal:B
     }
-    journalNest(nest, nest.anchored ? JN_REANCHORED : JN_ANCHORED); // journal:B
+    nest.guardSince = -1;
+    // journal:B
+    journalNest(nest, nest.anchored ? JN_REANCHORED : JN_ANCHORED);
+    journalNest(nest, startWindow ? JN_START_WINDOW : inView ? JN_FADED_IN : JN_OUT_OF_VIEW);
     nest.anchored = true;
     nest.anchorKind = kind;
     nest.anchorCollider = collider;
@@ -4649,12 +4808,54 @@ export function createNpcFlock(
     nest.surfaceY = spot.y;
     nest.position.x = spot.x;
     nest.position.z = spot.z;
+    nest.fade = inView ? 0 : 1;
+    nest.mesh.scale.setScalar(inView ? 0.001 : 1);
     nest.mesh.visible = true;
+    nest.nextAnchorAt = flockTime + NEST_RETRY_SETTLED;
+    ensureNestLabel(nest);
     for (let k = 0; k < nest.site.capacity; k++) {
       const o = nest.site.owners[k];
       if (o) releaseSlot(o, JC_NEST_MOVED);
     }
     layoutNest(nest);
+    return true;
+  };
+
+  /**
+   * One anchoring tick: every nest whose retry time has come is looked at, nearest the hero first
+   * (unseated ones before seated ones). Cheap checks (held, settled, out of reach) always run; only
+   * the first nest that needs a surface search gets one, the rest stay due for the next tick.
+   */
+  const scheduleNestAnchors = (playerPos: THREE.Vector3, cameraPos: THREE.Vector3) => {
+    nestAnchorTick++;
+    let canSearch = true;
+    for (let pass = 0; pass < nests.length; pass++) {
+      let best = -1;
+      let bestKey = Infinity;
+      let bestD = 0;
+      for (let n = 0; n < nests.length; n++) {
+        const nest = nests[n];
+        if (nestTriedTick[n] === nestAnchorTick || flockTime < nest.nextAnchorAt) continue;
+        const d = Math.hypot(nest.homeX - playerPos.x, nest.homeZ - playerPos.z);
+        const key = nest.anchored ? d + 1e6 : d;
+        if (key < bestKey) {
+          bestKey = key;
+          best = n;
+          bestD = d;
+        }
+      }
+      if (best < 0) return;
+      nestTriedTick[best] = nestAnchorTick;
+      if (anchorNest(nests[best], bestD, cameraPos, canSearch)) canSearch = false;
+    }
+  };
+
+  /** A reseed or a new map: every nest may be looked at again at once. */
+  const rearmNestAnchors = () => {
+    for (const nest of nests) {
+      nest.nextAnchorAt = 0;
+      nest.guardSince = -1;
+    }
   };
 
   const deliverTwig = (nest: NestSite, bird: WildBird) => {
@@ -6470,6 +6671,8 @@ export function createNpcFlock(
     // Some of them start out sitting, once the world is in (see seatAtStart).
     armStartSeating();
     lastReseedAt = flockTime;
+    // Nests round the new spot are looked at first, at once (see scheduleNestAnchors).
+    rearmNestAnchors();
   };
 
   const applyTrade = (trade: TradeTransfer) => {
@@ -6937,6 +7140,11 @@ export function createNpcFlock(
     if (!initializedAroundPlayer) reseedAround(playerPos, playerYaw);
     lastPlayerYaw = playerYaw;
     lastCameraPos.copy(cameraPos);
+    // The view test (inCameraView) looks along the hero's heading: aim it before anything uses it.
+    hFwdX = -Math.sin(playerYaw);
+    hFwdZ = -Math.cos(playerYaw);
+    hRightX = Math.cos(playerYaw);
+    hRightZ = -Math.sin(playerYaw);
     if (paused || dt <= 0) return;
     flockTime += dt;
     // Hero perching and taking off, for the director (seeded on the first frame: no false edge).
@@ -6962,13 +7170,15 @@ export function createNpcFlock(
     }
 
     // Surfaces: the map's grid (swapped wholesale when the real map reveals), water, perches,
-    // the flock-wide search budget, idle sites, and one nest anchoring check at a time.
+    // the flock-wide search budget, idle sites, and at most one nest surface search per tick.
     if (grid !== lastGrid) {
       if (lastGrid !== null) {
         onGridSwap();
         // The real map arriving soon after a reseed lifts the roof sitters seated at the start:
         // seat the start's share again on the new map (the scene has only just appeared).
         if (flockTime - lastReseedAt < START_SEAT_REARM) armStartSeating();
+        // Every nest looks for a surface on the new map at once.
+        rearmNestAnchors();
       }
       lastGrid = grid;
     }
@@ -6980,23 +7190,30 @@ export function createNpcFlock(
     tickSites(dt);
     nestAnchorTimer -= dt;
     if (nestAnchorTimer <= 0) {
-      nestAnchorTimer = 0.8;
-      anchorNest(nests[nestAnchorCursor], cameraPos);
-      nestAnchorCursor = (nestAnchorCursor + 1) % nests.length;
+      nestAnchorTimer = NEST_ANCHOR_TICK;
+      scheduleNestAnchors(playerPos, cameraPos);
     }
 
     const pulse = reducedMotion ? 1 : 0.9 + Math.sin(sceneTime * 1.9) * 0.14;
     for (const nest of nests) {
+      // An unseated nest is hidden whole (mesh.visible false: ring, cup, glow, beacon and label).
       if (!nest.anchored) continue;
+      // Seated in view: it grows in (the materials are shared, so it scales rather than fades).
+      if (nest.fade < 1) {
+        nest.fade = Math.min(1, nest.fade + dt / NEST_FADE_IN);
+        const f = nest.fade * nest.fade * (3 - 2 * nest.fade);
+        nest.mesh.scale.setScalar(Math.max(0.001, f));
+      }
       const camDist = nest.position.distanceTo(cameraPos);
       nest.glowRing.scale.setScalar(pulse);
       nest.beacon.visible = camDist < 1_750;
+      if (!nest.sprite) continue;
       const alpha = camDist < 22
         ? THREE.MathUtils.smoothstep(camDist, 10, 22)
         : 1 - THREE.MathUtils.smoothstep(camDist, 720, 1_550);
       const spriteMat = nest.sprite.material as THREE.SpriteMaterial;
-      nest.sprite.visible = alpha > 0.03;
-      spriteMat.opacity = alpha * 0.88;
+      nest.sprite.visible = alpha * nest.fade > 0.03;
+      spriteMat.opacity = alpha * nest.fade * 0.88;
       // Gently scale pill with distance so nest markers stay readable from across a district.
       const scaleW = clamp(24 + camDist * 0.055, 24, 92);
       nest.sprite.scale.set(scaleW, scaleW * (84 / 448), 1);
@@ -7024,10 +7241,6 @@ export function createNpcFlock(
     const fwdZ = -Math.cos(playerYaw);
     const rightX = Math.cos(playerYaw);
     const rightZ = -Math.sin(playerYaw);
-    hFwdX = fwdX;
-    hFwdZ = fwdZ;
-    hRightX = rightX;
-    hRightZ = rightZ;
     globalBarkCooldown = Math.max(0, globalBarkCooldown - dt);
     flushCooldown = Math.max(0, flushCooldown - dt);
     vignetteLeft = Math.max(0, vignetteLeft - dt);
@@ -8671,8 +8884,8 @@ export function createNpcFlock(
     nestBeaconGeom.dispose();
     nestBeaconMat.dispose();
     for (const nest of nests) {
-      nest.spriteTexture.dispose();
-      (nest.sprite.material as THREE.SpriteMaterial).dispose();
+      nest.spriteTexture?.dispose();
+      (nest.sprite?.material as THREE.SpriteMaterial | undefined)?.dispose();
     }
     ringGeom.dispose();
     for (const ring of rings) ring.mesh.material.dispose();
