@@ -93,7 +93,10 @@ export const SPECIES_ECOLOGY: Record<BirdId, SpeciesEcology> = {
   crow: {
     birdId: "crow",
     weight: 0.24,
-    preferredAlt: [42, 145],
+    // Absolute metres (the city plane is ~0); free flight keeps 10 m over roofs regardless. Undirected
+    // cruising is held to this band: crows mid, parakeets mid and direct, mynas and robins at rooftop
+    // and crown height, kites high (it was 42–145 / 48–155 / 34–115 / 28–98: small birds cruised high).
+    preferredAlt: [36, 90],
     speedRange: [24, 38],
     flockSize: 5,
     favoriteResource: "shinies",
@@ -102,7 +105,7 @@ export const SPECIES_ECOLOGY: Record<BirdId, SpeciesEcology> = {
   tiya: {
     birdId: "tiya",
     weight: 0.22,
-    preferredAlt: [48, 155],
+    preferredAlt: [30, 70],
     speedRange: [28, 42],
     flockSize: 6,
     favoriteResource: "food",
@@ -120,7 +123,7 @@ export const SPECIES_ECOLOGY: Record<BirdId, SpeciesEcology> = {
   shalik: {
     birdId: "shalik",
     weight: 0.14,
-    preferredAlt: [34, 115],
+    preferredAlt: [16, 38],
     speedRange: [24, 36],
     flockSize: 4,
     favoriteResource: "twigs",
@@ -138,7 +141,7 @@ export const SPECIES_ECOLOGY: Record<BirdId, SpeciesEcology> = {
   doel: {
     birdId: "doel",
     weight: 0.1,
-    preferredAlt: [28, 98],
+    preferredAlt: [14, 32],
     speedRange: [22, 34],
     flockSize: 2,
     favoriteResource: "twigs",

@@ -191,7 +191,19 @@ export type NpcJournal = {
     sitePoolFull: number;
     /** Existing sites in reach that would have served but had no free slot (once per site per search). */
     sitesFullWhenJoining: number;
-    skimWater: JournalBySpecies<{ wantSeconds: number; secondsByNearestWater: JournalCounts }>;
+    skimWater: JournalBySpecies<{
+      wantSeconds: number;
+      secondsByNearestWater: JournalCounts;
+      /** Wanting skim_water in free flight: over open water, flying to a water point, none in reach, no search made yet. */
+      overWaterSeconds: number;
+      flyingToWaterSeconds: number;
+      noWaterInRangeSeconds: number;
+      notSearchedYetSeconds: number;
+      waterSearches: { found: number; noneInRange: number };
+      /** Standing with a skim_water intention: open water within ~50 m of the perch, or not. */
+      perchedBesideWaterSeconds: number;
+      perchedAwayFromWaterSeconds: number;
+    }>;
     carryingSeconds: JournalBySpecies<JournalCounts>;
     twigs: JournalCounts;
     nests: Array<{ id: string; anchoredNow: boolean; kindNow: "roof" | "tree" | "none"; counts: JournalCounts }>;
@@ -204,6 +216,25 @@ export type NpcJournal = {
       finalHandover: { count: number; meanHeightAboveSlot: number; maxHeightAboveSlot: number; fromBelow: number };
       /** "from→to" purpose pairs when a plan changed under a landing or a sit. */
       plansChangedPairs: JournalCounts;
+    };
+    /** Twig runs (pick-up to rim): how they ended, changes held back until delivery and changes that cut a carry, by source. */
+    twigRuns: {
+      started: number;
+      ended: { delivered: number; heroCall: number; startled: number; timedOut: number; droppedAtDusk: number };
+      deferredBySource: JournalCounts;
+      carryCutBySource: JournalCounts;
+    };
+    /** Twig fly-ins (a carrier on a live run flying to its anchored nest, no rim slot yet): how many reached claim range, and why the rest did not. */
+    twigFlyIns: {
+      started: number;
+      reachedClaimRange: number;
+      lostBeforeClaimRange: JournalCounts;
+      stillFlyingIn: number;
+      keptFromRecycling: number;
+      seconds: number;
+      meanStartMetres: number;
+      meanSecondsToClaimRange: number;
+      maxSecondsToClaimRange: number;
     };
   };
   /** C */
@@ -221,6 +252,16 @@ export type NpcJournal = {
     perchGap: JournalBySpecies<{ seconds: number; incidents: number }>;
     perchOrphaned: JournalBySpecies<{ seconds: number; incidents: number }>;
     perchOrphanedBySiteKind: JournalCounts;
+    /** Free flight: height over the surface under the bird (ground, roof, landmark perch, crown); cruising = the undirected cruise band held it. */
+    heightAboveSurface: JournalBySpecies<{
+      cruisingSeconds: number;
+      cruisingMeanMetres: number | null;
+      cruisingSecondsByBand: JournalCounts;
+      freeFlightSeconds: number;
+      freeFlightMeanMetres: number | null;
+    }>;
+    /** Largest standing gap (feet over the highest surface under them) by place, sampled. */
+    standingGapMaxByPlace: JournalCounts;
   };
   /** D */
   churn: {
@@ -280,6 +321,13 @@ export type NpcJournal = {
     perchedTightPairSeconds: number;
     largestGroundGroup: { count: number; x: number; z: number; t: number } | null;
     largestSurfaceGroup: { count: number; kind: string; x: number; z: number; t: number } | null;
+    /** Sampled seconds in the air (the aloneSeconds denominator: free flight, approaches and take-offs), every species. */
+    airSeconds: JournalBySpecies<number>;
+    /** In the air with no same-species FLIER within the alone radius (a perched mate does not count), every species. */
+    aloneFromFliersSeconds: JournalBySpecies<number>;
+    /** In the air, by party size: itself plus same-species fliers within 40 m. */
+    flyingSecondsByPartySize: JournalBySpecies<JournalCounts>;
+    meanKinWithin40m: JournalBySpecies<number | null>;
   };
   /** S: settling — dwell by surface kind, the visit commitment, rest rhythm and staggered changes. */
   settling: {
@@ -316,8 +364,24 @@ export type NpcJournal = {
       planParticipantsSkippedBusyVisiting: number;
     };
     spiralDescentSeconds: number;
+    /** Birds already standing when the window opened (seated by the start, before the reset). */
+    standingAtReset: JournalBySpecies<number>;
+    /** Day seconds standing by how the sit began (own_rest, recruited, drawn_from_flight/perch, seated, standing_at_reset, nest_rim). */
+    surfaceSecondsByArrival: JournalBySpecies<JournalCounts>;
+    /** Seconds a rest was due while a reaction, hero call or startle kept the bird in the air. */
+    restDueWhileBusySeconds: JournalBySpecies<number>;
+    /** Casual reactions (tag-along, chase, mob) not started because the bird's rest was near. */
+    reactionsHeldForRest: JournalBySpecies<number>;
   };
   events: NpcJournalEvent[];
+  /** Soaring a thermal in free flight, by the flap weight the animation asked for. */
+  soaringFlap: JournalBySpecies<{
+    soaringSeconds: number;
+    glidingSeconds: number;
+    lightFlapSeconds: number;
+    flappingSeconds: number;
+    meanFlapWeight: number | null;
+  }>;
 };
 
 export type BirdFlightWindow = Window & {
