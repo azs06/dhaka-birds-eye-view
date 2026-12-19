@@ -1,6 +1,18 @@
 import type { MapPoint } from "./types";
 
 /**
+ * The drawn 8 m canals as straight runs, for kingfishers (an 8 m ribbon is too thin for the point
+ * probes that find lakes). Run r is x1, z1, x2, z2 at seg[4r .. 4r + 3], each at least 1 m long,
+ * in polyline order. Runs are grouped into chains, each a stretch a bird can follow end to end:
+ * chain c is runs chainStart[c] .. chainStart[c + 1] - 1, and chainOf[r] is the chain of run r.
+ */
+export type CanalRuns = {
+  seg: Float64Array;
+  chainOf: Int32Array;
+  chainStart: Int32Array;
+};
+
+/**
  * Drawn width of a non-area OSM waterway (0 = not drawn). The bundled map
  * carries no waterway tags, so total length stands in for them: Old Dhaka's
  * web of short, mostly covered drains is skipped, streams and khals draw

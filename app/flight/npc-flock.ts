@@ -52,6 +52,7 @@ import type { GroundFeedOpen } from "../world/procedural-districts/spatial-index
 import type { ProceduralDistrictTile } from "../world/procedural-districts/tile-detail";
 import { DHAKA_LANDMARKS } from "../world/landmark-data";
 import type { MapPoint } from "../world/types";
+import type { CanalRuns } from "../world/waterways";
 
 type ColliderGrid = Map<string, BuildingCollider[]>;
 
@@ -239,6 +240,15 @@ type WildBird = {
   waterT: number;
   /** The last water search found nothing in reach (cleared by a hit). */
   waterNone: boolean;
+  /**
+   * The water held is a drawn canal (found only when no open water was in reach): the run nearest the
+   * bird when it was last over it (index into CanalRuns, -1 when the water is open water or none is held), and which way along
+   * its chain the patrol goes (+1 / -1; 0 until the first patrol pick).
+   */
+  canalRun: number;
+  canalDir: number;
+  /** The run the water point (waterX / waterZ) lies on while a canal is held, else -1. */
+  canalAim: number;
   /** >0 on a standing bird: it lifts off when this runs out (staggered group departures). */
   takeoffDelay: number;
   /** Seconds before this bird may run another surface search. */
@@ -955,6 +965,15 @@ const WATER_PATROL_EVERY = 3.5;
 const WATER_PATROL_ANGLES = [0, 0.35, -0.35, 0.7, -0.7, 1.1, -1.1, 1.6, -1.6, 2.2, -2.2, Math.PI];
 /** A rest perch is looked for round the water point while it is this near (so it sits beside the water). */
 const WATER_PERCH_REACH = 150;
+/**
+ * Within this of its held canal run's centreline a kingfisher counts as over the canal: the ribbon
+ * is 8 m wide, and a bird at cruise speed weaves a little either side of it.
+ */
+const CANAL_OVER_REACH = 11;
+/** A kingfisher this near (m) its canal's line follows it: it is given points ahead along the canal. */
+const CANAL_FOLLOW_REACH = 45;
+/** Runs either side of the held one checked each frame, so the held run follows the bird along the canal. */
+const CANAL_TRACK_RUNS = 3;
 
 // ---- Small parties ---------------------------------------------------------------------------
 /**
@@ -1698,6 +1717,9 @@ export function createNpcFlock(
       waterSet: false,
       waterT: seededUnit((i + 1) * 5.03) * 2,
       waterNone: false,
+      canalRun: -1,
+      canalDir: 0,
+      canalAim: -1,
       takeoffDelay: 0,
       searchCooldown: seededUnit((i + 1) * 2.41) * 2,
       walkX: 0,
@@ -1936,7 +1958,9 @@ export function createNpcFlock(
   const J_WS_NONE_IN_RANGE = 2;
   const J_WS_TO_WATER = 3;
   const J_WS_OVER = 4;
-  const J_WS_NAMES = ["unread", "not_searched_yet", "none_in_range", "flying_to_water", "over_water"];
+  /** Over the drawn canal it holds (a kingfisher only); counted in overWaterSeconds too. */
+  const J_WS_OVER_CANAL = 5;
+  const J_WS_NAMES = ["unread", "not_searched_yet", "none_in_range", "flying_to_water", "over_water", "over_canal"];
   /** Height above the surface under the bird (metres): band upper edges, and their names. */
   const J_HEIGHT_EDGES = [10, 20, 40, 80, 150];
   const J_HEIGHT_BANDS = ["lt_10m", "lt_20m", "lt_40m", "lt_80m", "lt_150m", "ge_150m"];
@@ -2189,6 +2213,8 @@ export function createNpcFlock(
   /** journal:C — largest standing gap (feet over the highest surface under them) by place. */
   const J_STAND_PLACES = [...GROUND_PLACE_NAMES, "roof", "landmark", "tree", "nest_rim"];
   const jGapMaxPlace = jf(J_STAND_PLACES.length);
+  /** journal:B (appended) — water searches that found a drawn canal (no open water in reach; also counted in jWaterFound). */
+  const jCanalFound = jf(J_NSP);
   // Scalars (G and a few singletons); reset zeroes every field.
   const jc = {
     t0: 0, sim: 0, birdSec: 0, heroDist: 0, teleports: 0, heroPark: 0, heroOpen: 0, heroWater: 0, heroDense: 0,
@@ -3141,7 +3167,7 @@ export function createNpcFlock(
         sitesCreated: "Landing sites created, by kind, with how many slots each had (capacity buckets). roofSiteLayout: parapetRows = real procedural footprint with rows along the parapets; fallbackDisc = OSM/fallback box where only a central disc of radius 0.3×min half-extent − 0.35 m is used (a 7 m wide roof gets 1 slot).",
         groundPlaces: `Ground sites by place: park, open_ground (the lawns, preferred: a forager only looks elsewhere when no lawn spot works, and with a lawn within ${CREATE_RANGE_FORAGE} m it never joins a party elsewhere), bank (bare ground ${BANK_SETBACK} m inland of a lake/river shoreline), airfield_grass (Shahjalal and Tejgaon grass clear of runway, taxiways and aprons), city_ground (bare ground between buildings with no collider, road, water, viaduct or tree within its pads), low_roof (a flat procedural roof ${ROOF_FEED_MIN_TOP}–${ROOF_FEED_MAX_TOP} m, slots ${ROOF_FEED_INSET} m inside its edge, feeders pottering within ${ROOF_FEED_WALK} m). sitesCreated: sites made; standingBirdSeconds: bird-seconds standing on them (sampled every 0.5 s). Outside the lawns a site needs ${CITY_MIN_SLOTS} slots and is only searched within ${CITY_FORAGE_RANGE} m, and joining counts it ${CITY_JOIN_PENALTY} m further away.`,
         sitesFullWhenJoining: "Each time a search found an existing site in reach that would serve the purpose but had no free slot (counted once per site per search). When joining fails the bird then spends a search token creating a NEW site, which may sit right next to the full one (a second party on the same lawn) or fail.",
-        skimWater: "Seconds wanting skim_water while flying, binned by the nearest open water found by a coarse probe (12 directions on rings 25–1000 m, every 2 s per bird). Kingfishers now look for open water (area polygons: lakes, rivers, ponds; drawn khal lines are not open water) on rings 30–800 m round them (16 directions, every 3 s while none is in reach), taking only a point within 650 m of the hero and not more than 300 m behind it, fly to it and patrol along it (a point 75 m, else 45 m, ahead on water every 3.5 s); other skimmers orbit ahead of the hero as before. overWaterSeconds / flyingToWaterSeconds / noWaterInRangeSeconds / notSearchedYetSeconds split the free-flight want seconds by that state (per frame). waterSearches: searches that found a point vs none in reach. perchedBesideWaterSeconds / perchedAwayFromWaterSeconds: standing with a skim_water intention with open water within ~50 m of the perch (the same ring probe, every 2 s) or not; rest perches are looked for round the water point.",
+        skimWater: "Seconds wanting skim_water while flying, binned by the nearest open water found by a coarse probe (12 directions on rings 25–1000 m, every 2 s per bird). Kingfishers now look for open water (area polygons: lakes, rivers, ponds) on rings 30–800 m round them (16 directions, every 3 s while none is in reach), taking only a point within 650 m of the hero and not more than 300 m behind it, fly to it and patrol along it (a point 75 m, else 45 m, ahead on water every 3.5 s). With no open water in reach, a kingfisher takes the nearest point within 800 m (and the same hero leash) on a drawn 8 m canal line instead (runs on bridges and under road clearances left out; stretches under 150 m ignored), flies to it, and patrols along the canal 75 m at a time, turning round at its end or at a gap over 40 m; it counts as over that canal within ~11 m of its line, and keeps the usual rooftop height floor there (buildings stand close to canals). Narrow 3 m khal lines are still not water. Other skimmers orbit ahead of the hero as before. overWaterSeconds / flyingToWaterSeconds / noWaterInRangeSeconds / notSearchedYetSeconds split the free-flight want seconds by that state (per frame); overCanalSeconds is the part of overWaterSeconds over a held canal. waterSearches: searches that found a point (foundCanal: of those, on a canal) vs none in reach. secondsByNearestWater and the perched probes below still see open water (polygons) only. perchedBesideWaterSeconds / perchedAwayFromWaterSeconds: standing with a skim_water intention with open water within ~50 m of the perch (the same ring probe, every 2 s) or not; rest perches are looked for round the water point (a canal point too).",
         carryingSeconds: "Seconds holding food, twigs or shinies. Twigs go to a nest (rim or the remote timer path); food and shinies are only ever handed on by share_trade (or replaced by the next find), so long food/shinies seconds mean the bird has nowhere to take them.",
         twigs: `rimDeliveries: twig delivered by landing on an anchored nest's rim. remoteDeliveries: the old timer path (no landing; the twig is credited to the nearest nest, anchored or not). carrierSecondsSteeringToUnanchoredNest: a twig carrier flying toward a hidden, unanchored nest (steering picks the nest nearest the HERO). carrierSecondsSteeringNestDiffersFromLandingNest: steering toward one anchored nest while landing would pick another. carrierSecondsNoAnchoredNestIn650m: no anchored nest within 650 m, so it cannot land to deliver. Carriers steer to the anchored nest they will land on (else, with none in reach, the nest nearest the hero) and claim a rim slot only within ${NEST_CLAIM_RANGE} m of it. rimFull: carriers that found their nest's rim full, once per wait (was once per search, every 1.5 s, so it counted waiting time); rimFullSearches: every such search (one per 0.5–0.9 s while queueing). A carrier finding the rim full circles the nest (${NEST_HOLD_RADIUS[0]}–${NEST_HOLD_RADIUS[1]} m out) and retries; it takes another anchored nest with room only within ${NEST_CLAIM_RANGE} m. rimWaitSeconds / rimWaitMeanSeconds / rimWaitMaxSeconds: bird-seconds queueing, and per ended wait; rimWaitGaveUp: waits ended by the twig run timing out (${TWIG_RUN_SECONDS} s of flight; the twig then goes by the remote path). rimFullHolders*: at each full-rim wait, what the slot holders were doing (approaching from up to ${NEST_CLAIM_RANGE} m, flying the final metres, standing). rimSlotHeldMeanSeconds: claim to lift-off per rim slot (approach + final metres + delivery). The rim has 6 slots, 7/8/9 at levels 3/4/5 (the extras in the gaps; the first six never move). remoteDeliveries now only happen with no anchored nest in reach or once the run has timed out: remoteNoNestInReach (none in reach; credited to the nearest nest, which may be an anchored one further out), remoteRunOver (the run had ended: timed out, startled or a hero call), remoteRunOverNestInReach (of those, with an anchored nest in reach). A live run with a nest in reach never delivers remotely.`,
         nests: "Per nest: seconds anchored, seconds unanchored while some twig carrier's nearest nest was it, anchor searches (at most one per 0.4 s over all nests, nearest unanchored nest first; an unseated nest within 900 m of the hero is retried every ~1.5 s, a further one every ~3.5 s), outcomes and failure reasons; heldOnMissingSurface: checks (every ~3 s) that found its roof gone while the camera was within 450 m or a builder was on it, so it was left in place; cameraGuardSkips: a place was found in view within 160 m of the camera and it had waited under 10 s; cameraGuardWaitedOut: it then appeared anyway (growing in). Each anchor is also counted by how it was allowed: anchoredInStartWindow (the first seconds after a reseed or map swap), anchoredOutOfView (outside the camera's view), anchoredInViewFadedIn (in view: grown in over ~1.6 s). skippedBeyondRange: an unseated nest over 1,600 m from the hero was not searched (no carrier can reach it). betterKindSearches: a validly seated nest searched for its preferred surface (tree or roof); it then waits 15–20 s. rimClaimsAfterNearestFull: a carrier whose nearest nest's rim was full claimed a slot here instead (rimFull is still counted on the full one). rimFull here counts waits, like twigs.rimFull.",
@@ -3235,11 +3261,12 @@ export function createNpcFlock(
         skimWater: bySpecies((sp) => ({
           wantSeconds: r2(jSkimWant[sp]),
           secondsByNearestWater: named(J_WATER_BUCKETS, jSkimBucketSec, sp * J_WATER_BUCKETS.length),
-          overWaterSeconds: r2(jSkimState[sp * J_WS_NAMES.length + J_WS_OVER]),
+          overWaterSeconds: r2(jSkimState[sp * J_WS_NAMES.length + J_WS_OVER] + jSkimState[sp * J_WS_NAMES.length + J_WS_OVER_CANAL]),
+          overCanalSeconds: r2(jSkimState[sp * J_WS_NAMES.length + J_WS_OVER_CANAL]),
           flyingToWaterSeconds: r2(jSkimState[sp * J_WS_NAMES.length + J_WS_TO_WATER]),
           noWaterInRangeSeconds: r2(jSkimState[sp * J_WS_NAMES.length + J_WS_NONE_IN_RANGE]),
           notSearchedYetSeconds: r2(jSkimState[sp * J_WS_NAMES.length + J_WS_SEARCHING]),
-          waterSearches: { found: jWaterFound[sp], noneInRange: jWaterMissed[sp] },
+          waterSearches: { found: jWaterFound[sp], foundCanal: jCanalFound[sp], noneInRange: jWaterMissed[sp] },
           perchedBesideWaterSeconds: r2(jSkimPerchBeside[sp]),
           perchedAwayFromWaterSeconds: r2(jSkimPerchAway[sp]),
         })),
@@ -3588,6 +3615,8 @@ export function createNpcFlock(
   // flock, plus one per frame for a hero Roost call), so nothing scans the city per bird per frame.
   let lastGrid: ColliderGrid | null = null;
   let lastOpenWater: (x: number, z: number) => boolean = () => false;
+  /** The drawn canals kingfishers may patrol (scene.userData.canalRuns, from the OSM world; none before it loads). */
+  let lastCanals: CanalRuns | null = null;
   let lastPerches: Perch[] = [];
   let searchTokens = 2;
   let heroSearchUsed = false;
@@ -4341,10 +4370,139 @@ export function createNpcFlock(
     return false;
   };
 
+  // ---- Kingfishers on the drawn canals (CanalRuns) ---------------------------------------------
+  // An 8 m ribbon slips between the ring probes and fails pickPatrol's point tests, so a canal is
+  // found, held and patrolled by its runs instead. Only when no open water is in reach.
+
+  /**
+   * The nearest point on any canal run within WATER_SEEK_RINGS' outer ring of (x, z) and inside the
+   * hero leash, into `waterHit` (its run into `canalHitRun`). Brute force over the runs: it runs on
+   * the WATER_SEARCH_EVERY cadence, for a handful of kingfishers.
+   */
+  let canalHitRun = -1;
+  const findCanal = (x: number, z: number, playerPos: THREE.Vector3, fwdX: number, fwdZ: number): boolean => {
+    canalHitRun = -1;
+    const c = lastCanals;
+    if (!c) return false;
+    const s = c.seg;
+    const reach = WATER_SEEK_RINGS[WATER_SEEK_RINGS.length - 1];
+    let bestD2 = reach * reach;
+    for (let r = 0, n = c.chainOf.length; r < n; r++) {
+      const x1 = s[r * 4];
+      const z1 = s[r * 4 + 1];
+      const x2 = s[r * 4 + 2];
+      const z2 = s[r * 4 + 3];
+      if (x < Math.min(x1, x2) - reach || x > Math.max(x1, x2) + reach
+        || z < Math.min(z1, z2) - reach || z > Math.max(z1, z2) + reach) continue;
+      const dx = x2 - x1;
+      const dz = z2 - z1;
+      const t = clamp(((x - x1) * dx + (z - z1) * dz) / (dx * dx + dz * dz), 0, 1);
+      const px = x1 + dx * t;
+      const pz = z1 + dz * t;
+      const d2 = (px - x) ** 2 + (pz - z) ** 2;
+      if (d2 >= bestD2 || !inHeroLeash(px, pz, playerPos, fwdX, fwdZ)) continue;
+      bestD2 = d2;
+      canalHitRun = r;
+      waterHit.x = px;
+      waterHit.z = pz;
+    }
+    return canalHitRun >= 0;
+  };
+
+  /**
+   * Over its held canal: within CANAL_OVER_REACH of a run near the held one or near the run its
+   * target point is on. While over, the held run moves to the nearest of them, so it follows the bird
+   * along the chain; while not, it stays put (tracking from afar could drift off along the canal and
+   * never find the bird over it again). Cheap enough for every frame.
+   */
+  let canalNearRun = -1;
+  let canalNearD2 = Infinity;
+  /** Set by overHeldCanal for the bird it was just asked about: within CANAL_FOLLOW_REACH of its canal. */
+  let canalFollowing = false;
+  const nearestCanalRunAround = (c: CanalRuns, x: number, z: number, around: number) => {
+    const s = c.seg;
+    const chain = c.chainOf[around];
+    const lo = Math.max(c.chainStart[chain], around - CANAL_TRACK_RUNS);
+    const hi = Math.min(c.chainStart[chain + 1] - 1, around + CANAL_TRACK_RUNS);
+    for (let r = lo; r <= hi; r++) {
+      const d2 = distanceToSegmentSquared(x, z, s[r * 4], s[r * 4 + 1], s[r * 4 + 2], s[r * 4 + 3]);
+      if (d2 < canalNearD2) {
+        canalNearD2 = d2;
+        canalNearRun = r;
+      }
+    }
+  };
+  const overHeldCanal = (bird: WildBird): boolean => {
+    const c = lastCanals;
+    if (!c || bird.canalRun < 0) return false;
+    canalNearRun = -1;
+    canalNearD2 = Infinity;
+    nearestCanalRunAround(c, bird.position.x, bird.position.z, bird.canalRun);
+    if (bird.canalAim >= 0) nearestCanalRunAround(c, bird.position.x, bird.position.z, bird.canalAim);
+    // Close enough to follow: the held run moves with the bird and seekWater keeps a point ahead of
+    // it on the line, which draws it onto the ribbon (it turns too wide to hold an 11 m strip unaided).
+    canalFollowing = canalNearD2 <= CANAL_FOLLOW_REACH ** 2;
+    if (canalFollowing) bird.canalRun = canalNearRun;
+    return canalNearD2 <= CANAL_OVER_REACH ** 2;
+  };
+
+  /**
+   * The next patrol point along a kingfisher's canal (into `waterHit`): WATER_PATROL_AHEAD[0] on from
+   * its nearest point on the held run, the way it patrols (first taken from its heading), turning
+   * round at an end of the chain (the canal's end, or a gap wider than a bridge). The direction is
+   * kept, not read from the heading each time, or a bird still flying at the end would turn back to it.
+   */
+  const pickCanalPatrol = (bird: WildBird): boolean => {
+    const c = lastCanals;
+    let r = bird.canalRun;
+    if (!c || r < 0) return false;
+    const s = c.seg;
+    const chain = c.chainOf[r];
+    const first = c.chainStart[chain];
+    const last = c.chainStart[chain + 1] - 1;
+    let x1 = s[r * 4];
+    let z1 = s[r * 4 + 1];
+    let dx = s[r * 4 + 2] - x1;
+    let dz = s[r * 4 + 3] - z1;
+    let len = Math.hypot(dx, dz);
+    let t = clamp(((bird.position.x - x1) * dx + (bird.position.z - z1) * dz) / (len * len), 0, 1);
+    if (bird.canalDir === 0) bird.canalDir = -Math.sin(bird.yaw) * dx - Math.cos(bird.yaw) * dz >= 0 ? 1 : -1;
+    let left = WATER_PATROL_AHEAD[0];
+    let turns = 0;
+    for (;;) {
+      const room = (bird.canalDir > 0 ? 1 - t : t) * len;
+      if (left <= room) {
+        t += (bird.canalDir * left) / len;
+        break;
+      }
+      left -= room;
+      const next = r + bird.canalDir;
+      if (next < first || next > last) {
+        // The end of the chain: turn round (a chain shorter than the step stops at its far end).
+        t = bird.canalDir > 0 ? 1 : 0;
+        bird.canalDir = -bird.canalDir;
+        if (++turns === 2) break;
+        continue;
+      }
+      // On to the next run (a gap at a bridge is crossed, not counted).
+      r = next;
+      x1 = s[r * 4];
+      z1 = s[r * 4 + 1];
+      dx = s[r * 4 + 2] - x1;
+      dz = s[r * 4 + 3] - z1;
+      len = Math.hypot(dx, dz);
+      t = bird.canalDir > 0 ? 0 : 1;
+    }
+    waterHit.x = x1 + dx * t;
+    waterHit.z = z1 + dz * t;
+    bird.canalAim = r;
+    return true;
+  };
+
   /**
    * A kingfisher wanting to skim: with no water held, look for the nearest in reach (every
-   * WATER_SEARCH_EVERY s while none is); with one held, drop it once it falls outside the hero
-   * leash, and over the water keep picking the next patrol point along it.
+   * WATER_SEARCH_EVERY s while none is), open water first, else a drawn canal; with one held, drop
+   * it once it falls outside the hero leash, and over the water keep picking the next patrol point along it.
    */
   const seekWater = (
     bird: WildBird, overLake: boolean, playerPos: THREE.Vector3, fwdX: number, fwdZ: number, dt: number,
@@ -4352,21 +4510,25 @@ export function createNpcFlock(
     bird.waterT -= dt;
     if (bird.waterSet) {
       // Reached the patrol point over the water: pick the next one soon.
-      if (overLake && bird.waterT > 0.5
+      const along = overLake || (bird.canalRun >= 0 && canalFollowing);
+      if (along && bird.waterT > 0.5
         && Math.hypot(bird.waterX - bird.position.x, bird.waterZ - bird.position.z) < 18) bird.waterT = 0;
       if (bird.waterT > 0) return;
       if (!inHeroLeash(bird.waterX, bird.waterZ, playerPos, fwdX, fwdZ)) {
         // The hero has moved on: look again (from wherever it is then) after the usual pause.
         bird.waterSet = false;
+        bird.canalRun = -1;
+        bird.canalDir = 0;
+        bird.canalAim = -1;
         bird.waterT = WATER_SEARCH_EVERY;
         return;
       }
-      if (overLake && pickPatrol(bird)) {
+      if (along && (bird.canalRun >= 0 ? pickCanalPatrol(bird) : pickPatrol(bird))) {
         bird.waterX = waterHit.x;
         bird.waterZ = waterHit.z;
         bird.waterT = WATER_PATROL_EVERY;
       } else {
-        bird.waterT = overLake ? 1 : WATER_LEASH_EVERY;
+        bird.waterT = along ? 1 : WATER_LEASH_EVERY;
       }
       return;
     }
@@ -4379,6 +4541,9 @@ export function createNpcFlock(
       bird.waterSet = true;
       bird.waterNone = false;
       bird.waterT = 0;
+      bird.canalRun = -1;
+      bird.canalDir = 0;
+      bird.canalAim = -1;
       jWaterFound[sp]++; // journal:B
       return;
     }
@@ -4388,7 +4553,22 @@ export function createNpcFlock(
       bird.waterSet = true;
       bird.waterNone = false;
       bird.waterT = WATER_LEASH_EVERY;
+      bird.canalRun = -1;
+      bird.canalDir = 0;
+      bird.canalAim = -1;
       jWaterFound[sp]++; // journal:B
+    } else if (findCanal(bird.position.x, bird.position.z, playerPos, fwdX, fwdZ)) {
+      // No open water in reach, but a canal is: fly to its nearest point, then patrol along it.
+      bird.waterX = waterHit.x;
+      bird.waterZ = waterHit.z;
+      bird.waterSet = true;
+      bird.waterNone = false;
+      bird.waterT = WATER_LEASH_EVERY;
+      bird.canalRun = canalHitRun;
+      bird.canalDir = 0;
+      bird.canalAim = canalHitRun;
+      jWaterFound[sp]++; // journal:B
+      jCanalFound[sp]++; // journal:B
     } else {
       bird.waterNone = true;
       bird.waterT = WATER_SEARCH_EVERY;
@@ -6114,6 +6294,9 @@ export function createNpcFlock(
     bird.waterSet = false;
     bird.waterNone = false;
     bird.waterT = 0;
+    bird.canalRun = -1;
+    bird.canalDir = 0;
+    bird.canalAim = -1;
     bird.speed = ecology.speedRange[0] + r1 * (ecology.speedRange[1] - ecology.speedRange[0]);
     bird.velocity.set(-Math.sin(bird.yaw) * bird.speed, 0, -Math.cos(bird.yaw) * bird.speed);
     bird.verticalSpeed = 0;
@@ -7788,6 +7971,7 @@ export function createNpcFlock(
       lastGrid = grid;
     }
     lastOpenWater = openWater;
+    lastCanals = (scene.userData.canalRuns as CanalRuns | undefined) ?? null;
     lastPerches = (scene.userData.perches as Perch[] | undefined) ?? EMPTY_PERCHES;
     refreshDeckSet();
     searchTokens = Math.min(2, searchTokens + dt * 4);
@@ -9128,12 +9312,16 @@ export function createNpcFlock(
         targetAlt = clamp(Math.max(baseAlt, playerPos.y + 22) + Math.sin(bird.orbitAngle * 0.5) * 22, 75, 420);
         targetSpeed = speedMin * 1.05;
       } else if (effectiveBehavior === "skim_water") {
-        const overLake = openWater(bird.position.x, bird.position.z);
+        // A kingfisher holding a canal is over its water near the canal's line (only a kingfisher holds one).
+        // (The altitude floor below still reads openWater: over a canal it is the rooftop floor, as
+        // buildings stand a few metres from the ribbon.)
+        const onCanal = bird.canalRun >= 0;
+        const overLake = onCanal ? overHeldCanal(bird) : openWater(bird.position.x, bird.position.z);
         bird.orbitAngle += dt * 0.38;
-        // A kingfisher finds the nearest open water in reach and keeps to it (see seekWater).
+        // A kingfisher finds the nearest open water (else canal) in reach and keeps to it (see seekWater).
         if (bird.birdId === "machhranga") seekWater(bird, overLake, playerPos, fwdX, fwdZ, dt);
         // journal:B
-        jWaterState[i] = overLake ? J_WS_OVER
+        jWaterState[i] = overLake ? (onCanal ? J_WS_OVER_CANAL : J_WS_OVER)
           : bird.birdId !== "machhranga" ? J_WS_NONE
           : bird.waterSet ? J_WS_TO_WATER
           : bird.waterNone ? J_WS_NONE_IN_RANGE

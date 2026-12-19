@@ -13,6 +13,14 @@ import { addRoadNetworkMeshes, clipWaterwayOutsideAreas, waterLineWidth } from "
 import { createTrafficSimulation, type TrafficSimulation } from "./traffic";
 import { createMetroCorridor } from "./transit-corridors";
 import type { MapPoint, OsmMapData } from "./types";
+import type { CanalRuns } from "./waterways";
+
+/** Canal runs are sampled this often (m) against road clearances (the narrowest road's is ~7.6 m across). */
+const CANAL_ROAD_STEP = 2.5;
+/** Canal runs further apart than this (m) start a new chain: a patrol turns round there rather than crossing. */
+const CANAL_CHAIN_GAP = 40;
+/** Chains shorter than this (m) are left out: a patrol steps 75 m along, and a stub would turn it round every pick. */
+const CANAL_MIN_CHAIN = 150;
 
 export function polygonShape(points: MapPoint[]) {
   const shape = new THREE.Shape();
@@ -102,6 +110,8 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
 
   const waterAreas: THREE.BufferGeometry[] = [];
   const waterLines: THREE.BufferGeometry[] = [];
+  /** The drawn runs of each 8 m waterway, kept for the kingfishers' canal lookup (built once the road grid is in). */
+  const canalLandRuns: Array<Array<[number, number, number, number]>> = [];
   // Dhaka's water is not one clean teal. City lakes are dull algae green, the
   // Buriganga, Turag and Balu round the edge run grey-brown, and the hundreds
   // of small ponds are pale and murky. Tint each polygon by size and place
@@ -161,6 +171,7 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     waterTint.copy(ribbonWidth >= 8 ? riverTint : lakeTint);
     waterTint.offsetHSL(0, 0, ((Math.abs(feature.id) % 5) - 2) * 0.012);
     const landRuns = clipWaterwayOutsideAreas(feature.points, ribbonWidth, inWaterAreaOsm);
+    if (ribbonWidth >= 8) canalLandRuns.push(landRuns);
     for (let index = 0; index < landRuns.length; index++) {
       const [x1, z1, x2, z2] = landRuns[index];
       const length = Math.hypot(x2 - x1, z2 - z1);
@@ -352,6 +363,73 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     }
     return true;
   };
+
+  // The 8 m canals kingfishers can patrol (openWater stays polygons only: the player's dive is
+  // unchanged). Each drawn run is split where a road's clearance crosses it, as openWater is, so a
+  // spot on a bridge is not over the canal, and cut into chains at wider gaps.
+  const nearRoad = (x: number, z: number) => {
+    const key = clearanceKey(Math.floor(x / clearanceCellSize), Math.floor(z / clearanceCellSize));
+    for (const road of roadClearanceGrid.get(key) ?? []) {
+      if (distanceToSegmentSquared(x, z, road.x1, road.z1, road.x2, road.z2) <= road.radius ** 2) return true;
+    }
+    return false;
+  };
+  const canalSeg: number[] = [];
+  const canalChainStart: number[] = [];
+  const canalChainOf: number[] = [];
+  let chainFrom = 0;
+  let chainLength = 0;
+  let chainEndX = 0;
+  let chainEndZ = 0;
+  const closeCanalChain = () => {
+    const runCount = canalSeg.length / 4;
+    if (runCount > chainFrom && chainLength >= CANAL_MIN_CHAIN) {
+      canalChainStart.push(chainFrom);
+      for (let run = chainFrom; run < runCount; run++) canalChainOf.push(canalChainStart.length - 1);
+    } else {
+      canalSeg.length = chainFrom * 4;
+    }
+    chainFrom = canalSeg.length / 4;
+    chainLength = 0;
+  };
+  const addCanalRun = (x1: number, z1: number, x2: number, z2: number) => {
+    const length = Math.hypot(x2 - x1, z2 - z1);
+    if (length < 1) return;
+    if (canalSeg.length / 4 > chainFrom && Math.hypot(x1 - chainEndX, z1 - chainEndZ) > CANAL_CHAIN_GAP) closeCanalChain();
+    canalSeg.push(x1, z1, x2, z2);
+    chainLength += length;
+    chainEndX = x2;
+    chainEndZ = z2;
+  };
+  for (const landRuns of canalLandRuns) {
+    for (const [x1, z1, x2, z2] of landRuns) {
+      const dx = x2 - x1;
+      const dz = z2 - z1;
+      const steps = Math.max(1, Math.ceil(Math.hypot(dx, dz) / CANAL_ROAD_STEP));
+      // Each stretch of clear samples between road clearances becomes a run.
+      let from = -1;
+      for (let step = 0; step <= steps; step++) {
+        const t = step / steps;
+        const clear = !nearRoad(x1 + dx * t, z1 + dz * t);
+        if (clear && from < 0) from = step;
+        if (from >= 0 && (!clear || step === steps)) {
+          const to = clear ? step : step - 1;
+          if (to > from) addCanalRun(x1 + dx * (from / steps), z1 + dz * (from / steps), x1 + dx * (to / steps), z1 + dz * (to / steps));
+          from = -1;
+        }
+      }
+    }
+    // A chain never runs on into another waterway.
+    closeCanalChain();
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
+  }
+  canalChainStart.push(canalChainOf.length);
+  const canalRuns: CanalRuns = {
+    seg: Float64Array.from(canalSeg),
+    chainOf: Int32Array.from(canalChainOf),
+    chainStart: Int32Array.from(canalChainStart),
+  };
+
   let shoreHorizonCount = 0;
   for (const feature of data.water) {
     if (shoreHorizonCount >= 620) break;
@@ -444,5 +522,5 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     }
     root.visible = true;
   };
-  return { colliders, roofs, openWater, mapRoofs: waterAreaMaterial.mapRoofs, reveal, dispose, hasRoads: data.roads.length > 0 };
+  return { colliders, roofs, openWater, canalRuns, mapRoofs: waterAreaMaterial.mapRoofs, reveal, dispose, hasRoads: data.roads.length > 0 };
 }

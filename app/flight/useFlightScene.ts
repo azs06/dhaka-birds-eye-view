@@ -322,6 +322,9 @@ export function useFlightScene({
         osmWorld.mapRoofs(nextColliders);
         osmWorld.reveal(smoothReveal);
         openWater = osmWorld.openWater;
+        // Drawn canals, for the kingfishers only (openWater, and so the player's dive, stays polygons).
+        // The fallback world before this has none.
+        scene.userData.canalRuns = osmWorld.canalRuns;
         cityLife = addCityLife(scene, osmWorld.roofs, data.water, lowPowerDevice);
         proceduralTiles.reveal(crow.position);
         if (smoothReveal) {

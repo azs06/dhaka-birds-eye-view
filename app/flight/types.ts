@@ -196,10 +196,13 @@ export type NpcJournal = {
       secondsByNearestWater: JournalCounts;
       /** Wanting skim_water in free flight: over open water, flying to a water point, none in reach, no search made yet. */
       overWaterSeconds: number;
+      /** The part of overWaterSeconds a kingfisher spent over the drawn canal it holds (within ~11 m of its line). */
+      overCanalSeconds: number;
       flyingToWaterSeconds: number;
       noWaterInRangeSeconds: number;
       notSearchedYetSeconds: number;
-      waterSearches: { found: number; noneInRange: number };
+      /** foundCanal: searches that found a drawn canal (no open water in reach), included in found. */
+      waterSearches: { found: number; foundCanal: number; noneInRange: number };
       /** Standing with a skim_water intention: open water within ~50 m of the perch, or not. */
       perchedBesideWaterSeconds: number;
       perchedAwayFromWaterSeconds: number;
