@@ -12,13 +12,21 @@ export function useHudKeys({
   setHudOpen: Dispatch<SetStateAction<HudOpen>>;
   setHudHidden: Dispatch<SetStateAction<boolean>>;
 }) {
-  // I, M and ? open the place, map and readout panels; H hides everything.
+  // I, M, N and ? open the place, map, flock and readout panels; H hides everything.
   useEffect(() => {
     if (!flying || paused) return;
     const onHudKey = (event: KeyboardEvent) => {
       if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
       if (focusedControlClaimsKey(focusedControlClaim(event.target), event.code)) return;
-      const panel = event.code === "KeyI" ? "place" : event.code === "KeyM" ? "map" : event.key === "?" ? "readout" : null;
+      const panel = event.code === "KeyI"
+        ? "place"
+        : event.code === "KeyM"
+          ? "map"
+          : event.code === "KeyN"
+            ? "npc"
+            : event.key === "?"
+              ? "readout"
+              : null;
       if (panel) {
         event.preventDefault();
         hudHiddenRef.current = false;

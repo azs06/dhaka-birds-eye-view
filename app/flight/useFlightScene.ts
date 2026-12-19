@@ -21,7 +21,7 @@ import { type FlightAudio, createFlightAudio } from "../audio/flight-audio";
 import { type Locale, STRINGS, fill, localDigits, placeName } from "../i18n";
 import { readJsonWithProgress } from "../lib/fetch-progress";
 import { clamp } from "../lib/math";
-import { readSavedMute, readSavedWindVolume, readSavedSoundVolume, readSkyPresetFromUrl } from "../ui/browser-preferences";
+import { readSavedMute, readSavedNpcSettings, readSavedWindVolume, readSavedSoundVolume, readSkyPresetFromUrl } from "../ui/browser-preferences";
 import { focusedControlClaim, focusedControlClaimsKey } from "../ui/focus-claims";
 import { FLIGHT_MODE_KEYS } from "../ui/label-keys";
 import { addCity } from "../world/city";
@@ -44,6 +44,7 @@ import { CAMERA_MODES, type CameraMode } from "./camera-mode";
 import { ACTIVE_FRAME_MS, BOOST_SPEED, BRAKE_SPEED, CEILING_EASE_DEPTH, CLOUD_EDGE_FADE, CLOUD_FIELD_RADIUS, CLOUD_NEAR_FADE_END, CLOUD_NEAR_FADE_START, CRUISE_SPEED, DEFAULT_FLIGHT_ALTITUDE, FLOOR_EASE_DEPTH, HAZE_REFERENCE_ALTITUDE, ISO_CAMERA_DISTANCE, ISO_CEILING_SPAN, ISO_HAZE_REFERENCE_REACH, ISO_HIGH_FRAMING_START, ISO_PITCH_COS, ISO_PITCH_SIN, LANDING_APPROACH_COS, LANDING_APPROACH_RADIUS, LANDING_APPROACH_SPEED, LANDING_CAPTURE_DISTANCE, LANDING_COMMIT_SPEED, LANDING_FLARE_RADIUS, LANDING_FLARE_SPEED, LANDMARK_LANDING_RADIUS, MAX_FLIGHT_ALTITUDE, MIN_CEILING_CLIMB_SPEED, MIN_FLIGHT_ALTITUDE, MIN_THINNED_HAZE_DENSITY, PAUSED_FRAME_MS, SHADOW_REFRESH_FRAMES, TITLE_FRAME_MS, TREE_LANDING_RADIUS, TREE_PERCH_CELL_SIZE, UNFOCUSED_FRAME_MS, WIND_DRIFT_SCALE } from "./constants";
 import { collectFallbackMaterials, createFallbackWorldDisposal, type WorldRevealTransition } from "./fallback-world";
 import { resolveBuildingCollision } from "./flight-collision.mjs";
+import { createNpcFlock } from "./npc-flock";
 import { addFlightLights, createFlightRenderer, createHazedSky, createIsoAltitudePin, createToonRamp, releaseSceneResources } from "./scene-setup";
 import type { BirdFlightWindow, FlightActions } from "./types";
 
@@ -321,6 +322,9 @@ export function useFlightScene({
         osmWorld.mapRoofs(nextColliders);
         osmWorld.reveal(smoothReveal);
         openWater = osmWorld.openWater;
+        // Drawn canals, for the kingfishers only (openWater, and so the player's dive, stays polygons).
+        // The fallback world before this has none.
+        scene.userData.canalRuns = osmWorld.canalRuns;
         cityLife = addCityLife(scene, osmWorld.roofs, data.water, lowPowerDevice);
         proceduralTiles.reveal(crow.position);
         if (smoothReveal) {
@@ -480,6 +484,22 @@ export function useFlightScene({
     let glideAction: THREE.AnimationAction | null = null;
     let restAction: THREE.AnimationAction | null = null;
     const crowToonRamp = createToonRamp();
+    const savedNpc = readSavedNpcSettings();
+    let npcsEnabled = savedNpc.npcsVisible;
+    const npcFlock = createNpcFlock(
+      scene,
+      crowToonRamp,
+      lowPowerDevice,
+      (species, isOwn, distance01) => flightAudio.birdCall(species, isOwn, distance01),
+      localeRef.current,
+      npcsEnabled,
+      savedNpc.density,
+    );
+    relabelRef.current = (nextLocale) => {
+      (scene.userData.relabel as ((locale: Locale) => void) | undefined)?.(nextLocale);
+      npcFlock.relabel(nextLocale);
+    };
+    relabelRef.current(localeRef.current);
     // The player's bird. Every species shares one skeleton and the same three
     // clips, so swapping is just replacing the model under the `crow` group. The
     // crow, at /models/dhaka-house-crow.glb, is the default.
@@ -617,7 +637,27 @@ export function useFlightScene({
           committed: landingCommit !== null,
           position: { x: crow.position.x, y: crow.position.y, z: crow.position.z },
         },
+        npcs: (() => {
+          const snaps = npcFlock.getSnapshots(crow.position);
+          const behaviors: Record<string, (typeof snaps)[number]["behavior"]> = {};
+          for (const snap of snaps) behaviors[snap.birdId] = snap.behavior;
+          return {
+            enabled: npcsEnabled,
+            count: snaps.length,
+            nearbyCount: snaps.filter((snap) => snap.distance <= 350).length,
+            behaviors,
+            director: npcFlock.getDirectorDebug(),
+            surfaces: npcFlock.getSurfaceDebug(),
+            ...npcFlock.getDebugState(crow.position),
+          };
+        })(),
       };
+    };
+
+    // The wild flock's journal is too heavy for every diagnostics call, so it has its own handle.
+    (window as BirdFlightWindow).__birdNpcJournal = {
+      read: () => npcFlock.getJournal(),
+      reset: () => npcFlock.resetJournal(),
     };
 
     const keys = new Set<string>();
@@ -921,6 +961,7 @@ export function useFlightScene({
         smoothedCameraSlope = 0;
         driftPickWaypointRef.current = true;
         HORIZON_MASS_ANCHOR.value.set(crow.position.x, crow.position.z);
+        npcFlock.reseedAround(crow.position, yaw);
         if (activeProceduralTiles?.refresh(crow.position)) requestShadowUpdate();
         camera.position.copy(crow.position).add(new THREE.Vector3(10, 26, 26));
         cameraTarget.copy(crow.position);
@@ -930,6 +971,29 @@ export function useFlightScene({
         alt: crow.position.y,
         yaw,
       }),
+      readFlightSnapshot: () => ({
+        x: crow.position.x,
+        z: crow.position.z,
+        altitude: crow.position.y,
+        speed,
+        verticalSpeed,
+        resting: restingRef.current,
+        waterNearby,
+        wooded,
+      }),
+      readNpcSnapshots: () => npcFlock.getSnapshots(crow.position),
+      readNpcScene: () => npcFlock.readScene(crow.position, camera.position, yaw),
+      readNpcEconomy: () => npcFlock.getEconomy(crow.position),
+      drainNpcEvents: () => npcFlock.drainEvents(),
+      applyNpcDirective: (directive, heroReply) => npcFlock.applyDirective(directive, crow.position, localeRef.current, heroReply),
+      npcThinking: (target) => npcFlock.showThinking(target, crow.position),
+      setNpcAmbience: (night, wet) => npcFlock.setAmbience(night, wet),
+      emitHeroCall: (callType, quiet) => npcFlock.emitHeroCall(callType, crow.position, birdRef.current, localeRef.current, quiet),
+      setNpcsEnabled: (nextEnabled) => {
+        npcsEnabled = nextEnabled;
+        npcFlock.setEnabled(nextEnabled);
+      },
+      setNpcDensity: (nextDensity) => npcFlock.setDensity(nextDensity),
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1321,7 +1385,13 @@ export function useFlightScene({
         const lift = Math.min(14, (MIN_FLIGHT_ALTITUDE + 1 - crow.position.y) * 2);
         verticalSpeed = THREE.MathUtils.lerp(verticalSpeed, Math.max(lift, targetVerticalSpeed), 1 - Math.exp(-4 * dt));
       } else {
-        verticalSpeed = THREE.MathUtils.lerp(verticalSpeed, targetVerticalSpeed, 1 - Math.exp(-verticalResponse * dt));
+        // Hero-called thermal (npc-flock Soar): one bounded additive lift, at most ~5.5 m/s at the
+        // core, only in normal free flight. `active` already excludes lens, pause and resting; it is
+        // off during a committed landing and eased out toward the ceiling like a held climb.
+        const thermalLift = active && !landingCommit
+          ? Math.min(6, npcFlock.getHeroLift(crow.position)) * ceilingClimbScale
+          : 0;
+        verticalSpeed = THREE.MathUtils.lerp(verticalSpeed, targetVerticalSpeed + thermalLift, 1 - Math.exp(-verticalResponse * dt));
       }
       if (active && lowOverWater && !dive.submerged) {
         const hydro = stepWaterHydrodynamics(crow.position.y, speed, verticalSpeed, true, dt);
@@ -2231,6 +2301,7 @@ export function useFlightScene({
 
       const visibilityAnchor = inspectionTarget ?? crow.position;
       cityLife?.(visibilityAnchor, buildingColliderGrid, sceneTime, flyingRef.current, reducedMotion);
+      npcFlock.update(dt, sceneTime, crow.position, yaw, speed, verticalSpeed, activeCamera.position, buildingColliderGrid, openWater, wooded, flyingRef.current, pausedRef.current, reducedMotion, restingRef.current, birdRef.current);
       NIGHT_WINDOW_FOCUS.value.set(visibilityAnchor.x, visibilityAnchor.z);
       if (lens) sky.position.copy(activeCamera.position);
       else sky.position.copy(camera.position);
@@ -2318,6 +2389,7 @@ export function useFlightScene({
       activeProceduralTiles?.dispose();
       activeProceduralTiles = null;
       delete (window as BirdFlightWindow).__birdFlightDiagnostics;
+      delete (window as BirdFlightWindow).__birdNpcJournal;
       const devWindow = window as BirdFlightWindow & { __scene?: unknown; __renderer?: unknown; __THREE?: unknown };
       delete devWindow.__scene;
       delete devWindow.__renderer;
@@ -2338,6 +2410,7 @@ export function useFlightScene({
       birdLoadToken++;
       pendingPhoto?.(null);
       flightActionsRef.current = null;
+      npcFlock.dispose();
       airflowVfx.dispose();
       weatherVfx.dispose();
       weatherController.abort();

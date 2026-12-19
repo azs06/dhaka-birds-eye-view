@@ -1,15 +1,25 @@
 import { type RefObject, useEffect } from "react";
+import type { BirdCallType } from "../flight/npc-types";
 import { focusedControlClaim, focusedControlClaimsKey } from "./focus-claims";
 
-// R, G and the bracket keys: radio on/off, scenic drift, previous/next station.
+const CALL_KEYS: Record<string, BirdCallType> = {
+  Digit1: "gather",
+  Digit2: "soar",
+  Digit3: "share",
+  Digit4: "play",
+  Digit5: "roost",
+};
+
+// R, G, 1-5 and the bracket keys: radio, scenic drift, Hero bird calls, previous/next station.
 export function useFlightHotkeys({
-  flyingRef, pausedRef, toggleRadio, cycleRadio, toggleDrift,
+  flyingRef, pausedRef, toggleRadio, cycleRadio, toggleDrift, emitHeroCall,
 }: {
   flyingRef: RefObject<boolean>;
   pausedRef: RefObject<boolean>;
   toggleRadio: () => void;
   cycleRadio: (direction: number) => void;
   toggleDrift: () => void;
+  emitHeroCall: (callType: BirdCallType) => void;
 }) {
   useEffect(() => {
     const onRadioKey = (event: KeyboardEvent) => {
@@ -33,8 +43,13 @@ export function useFlightHotkeys({
         event.preventDefault();
         cycleRadio(1);
       }
+      const callType = CALL_KEYS[event.code];
+      if (callType && !event.repeat && flyingRef.current && !pausedRef.current) {
+        event.preventDefault();
+        emitHeroCall(callType);
+      }
     };
     window.addEventListener("keydown", onRadioKey);
     return () => window.removeEventListener("keydown", onRadioKey);
-  }, [cycleRadio, flyingRef, pausedRef, toggleDrift, toggleRadio]);
+  }, [cycleRadio, emitHeroCall, flyingRef, pausedRef, toggleDrift, toggleRadio]);
 }

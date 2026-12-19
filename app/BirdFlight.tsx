@@ -18,6 +18,8 @@ import { FlightTouchControls } from "./ui/FlightTouchControls";
 import { HudIcon, weatherIconName } from "./ui/HudIcon";
 import { SKY_NOTE_KEYS, SKY_PRESET_KEYS } from "./ui/label-keys";
 import { MiniMap } from "./ui/MiniMap";
+import { NpcPanel } from "./ui/NpcPanel";
+import type { HudOpen } from "./ui/panel-types";
 import { PauseOverlay } from "./ui/PauseOverlay";
 import { PlacePanel } from "./ui/PlacePanel";
 import { RadioControls } from "./ui/RadioControls";
@@ -29,6 +31,7 @@ import { useBootSequence } from "./ui/useBootSequence";
 import { useFlightHotkeys } from "./ui/useFlightHotkeys";
 import { useFlightRadio, useRadioPauseSync } from "./ui/useFlightRadio";
 import { useHudKeys, useHudIdle, useSheetHold } from "./ui/useHudChrome";
+import { useNpcFlock } from "./ui/useNpcFlock";
 import { useShareView } from "./ui/useShareView";
 import { useSoundVolume } from "./ui/useSoundVolume";
 import { useTakeOffMenuFocus, useTakeOffMenuKeys } from "./ui/useTakeOffMenu";
@@ -103,7 +106,7 @@ export function BirdFlight() {
   const [titleReturning, setTitleReturning] = useState(false);
   // In flight only five small controls are on screen. Each opens its panel in
   // place, one at a time.
-  const [hudOpen, setHudOpen] = useState<"" | "place" | "more" | "readout" | "map">("");
+  const [hudOpen, setHudOpen] = useState<HudOpen>("");
   const [hudHidden, setHudHidden] = useState(false);
   const [areaLabel, setAreaLabel] = useState("");
   const [nearestLandmark, setNearestLandmark] = useState("");
@@ -230,7 +233,11 @@ export function BirdFlight() {
     }
   }, []);
 
-  useFlightHotkeys({ flyingRef, pausedRef, toggleRadio, cycleRadio, toggleDrift });
+  const npcFlock = useNpcFlock({
+    flightActionsRef, flying, paused, locale, birdId, areaLabel, nearestLandmark, weather, skyPresetId, skyIsDay,
+  });
+
+  useFlightHotkeys({ flyingRef, pausedRef, toggleRadio, cycleRadio, toggleDrift, emitHeroCall: npcFlock.emitHeroCall });
 
   useFlightScene({
     mountRef, speedRef, altitudeRef, verticalSpeedRef, compassRef, flightModeRef, flightEffectRef,
@@ -342,9 +349,9 @@ export function BirdFlight() {
   });
   const hudIdle = useHudIdle(flying);
 
-  // A phone's map and settings sheets cover most of the screen, so they hold
+  // A phone's map, flock and settings sheets cover most of the screen, so they hold
   // the flight still while they are open and let it go when they close.
-  const sheetOpen = touchDevice && flying && !paused && (hudOpen === "map" || hudOpen === "more");
+  const sheetOpen = touchDevice && flying && !paused && (hudOpen === "map" || hudOpen === "more" || hudOpen === "npc");
   useSheetHold({
     sheetHoldRef, pausedRef, audioRef, sheetOpen,
   });
@@ -584,7 +591,21 @@ export function BirdFlight() {
             touchDevice={touchDevice} soundVolume={soundVolume} selectedStationText={selectedStationText}
             toggleRadio={toggleRadio} changeSoundVolume={changeSoundVolume} toggleDrift={toggleDrift}
             toggleSound={toggleSound} togglePause={togglePause} backToStart={backToStart}
-            toggleHud={toggleHud} radioActive={radioActive} panelHead={panelHead} sheetNote={sheetNote}
+            toggleHud={toggleHud} radioActive={radioActive}
+            npcActive={false}
+            npcNearby={npcFlock.nearbyCount > 0 && npcFlock.settings.npcsVisible}
+            panelHead={panelHead} sheetNote={sheetNote}
+          />
+
+          <NpcPanel
+            locale={locale} t={t} hudOpen={hudOpen} touchDevice={touchDevice}
+            panelHead={panelHead} sheetNote={sheetNote}
+            settings={npcFlock.settings} updateSettings={npcFlock.updateSettings}
+            snapshots={npcFlock.snapshots} economy={npcFlock.economy} feed={npcFlock.feed}
+            nearbyCount={npcFlock.nearbyCount} directive={npcFlock.directive}
+            directing={npcFlock.directing} sendingText={npcFlock.sendingText}
+            emitHeroCall={npcFlock.emitHeroCall} sendHeroText={npcFlock.sendHeroText}
+            refreshDirective={npcFlock.refreshDirective}
           />
 
           {/* Flight data stays beside the place name. */}
@@ -600,7 +621,9 @@ export function BirdFlight() {
             mapBirdRef={mapBirdRef} landmarkRangeRef={landmarkRangeRef} focusLandmarkRef={focusLandmarkRef}
             locale={locale} t={t} setInspecting={setInspecting} hudOpen={hudOpen}
             nearestLandmark={nearestLandmark} touchDevice={touchDevice} mapStatus={mapStatus}
-            skyIsDay={skyIsDay} panelHead={panelHead} sheetNote={sheetNote}
+            skyIsDay={skyIsDay} npcSnapshots={npcFlock.snapshots} nestSites={npcFlock.economy.nests}
+            npcsVisible={npcFlock.settings.npcsVisible}
+            panelHead={panelHead} sheetNote={sheetNote}
           />
 
           {inspecting && (

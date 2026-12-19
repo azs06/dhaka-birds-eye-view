@@ -8,7 +8,7 @@ export type HudIconName =
   | "map" | "camera" | "brand" | "sun" | "moon" | "rain" | "cloud" | "storm" | "fog"
   | "sound" | "mute" | "pause" | "play" | "share" | "prev" | "next" | "more"
   | "help" | "check" | "pin" | "up" | "down" | "chev" | "close" | "home" | "lang"
-  | "drift" | "radio" | "turn";
+  | "drift" | "radio" | "turn" | "flock" | "nest" | "send";
 
 const PATHS: Record<HudIconName, { viewBox: string; body: ReactNode }> = {
   map: {
@@ -178,6 +178,32 @@ const PATHS: Record<HudIconName, { viewBox: string; body: ReactNode }> = {
         <path d="M15.4 7.5A6 6 0 1 0 16 11" />
         <path d="M15.8 3.8v3.9h-3.9" />
       </g>
+    ),
+  },
+  flock: {
+    viewBox: "0 0 20 20",
+    body: (
+      <g fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M2.2 11.4c2.6-1.8 5.2-1.8 7.6.8 2.4-2.6 5-2.6 7.8-.8" />
+        <path d="M5.6 6.8c1.6-1.2 3.2-1.2 4.6.5 1.4-1.7 3-1.7 4.6-.5" />
+      </g>
+    ),
+  },
+  nest: {
+    viewBox: "0 0 20 20",
+    body: (
+      <g fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M3.2 10.5c0 3.6 3 6.1 6.8 6.1s6.8-2.5 6.8-6.1H3.2Z" />
+        <path d="M5.6 10.2c1.4-1.5 3.1-2.1 4.4-2.1 1.4 0 3 .6 4.4 2.1" />
+        <circle cx="8" cy="8.2" r="1.1" fill="currentColor" stroke="none" />
+        <circle cx="11.8" cy="8.2" r="1.1" fill="currentColor" stroke="none" />
+      </g>
+    ),
+  },
+  send: {
+    viewBox: "0 0 20 20",
+    body: (
+      <path d="M3.2 9.6 16.8 3.6 12.2 16.8 9.4 11.4Z M9.4 11.4 16.8 3.6" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
     ),
   },
 };

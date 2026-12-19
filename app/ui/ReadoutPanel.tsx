@@ -25,7 +25,7 @@ export function ReadoutPanel({
   touchDevice, toggleHud, selectedBird,
 }: ReadoutPanelProps) {
   const flightKeys: Array<[string[], string]> = [[["W", "S"], t.hintClimbDive], [["A", "D"], t.hintBank], [["Space"], t.hintFlap], [["Ctrl", "Q"], t.hintBrakeKey], [["Shift"], t.hintBoostKey], [["E"], t.hintLand]];
-  const hudKeys: Array<[string[], string]> = [[["G"], t.keyDrift], [["I"], t.keyPlace], [["M"], t.keyMap], [["C"], t.keyCamera], [["L"], t.keyLandmarks], [["R", "[", "]"], t.keyRadio], [["H"], t.keyHide], [["Esc"], t.keyEsc]];
+  const hudKeys: Array<[string[], string]> = [[["G"], t.keyDrift], [["I"], t.keyPlace], [["N"], t.keyNpcs], [["1–5"], t.keyCalls], [["M"], t.keyMap], [["C"], t.keyCamera], [["L"], t.keyLandmarks], [["R", "[", "]"], t.keyRadio], [["H"], t.keyHide], [["Esc"], t.keyEsc]];
   const keyRow = (list: Array<[string[], string]>) => (
     <div className="hud-keys">
       {list.map(([caps, label]) => (
