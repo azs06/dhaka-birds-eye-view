@@ -198,9 +198,16 @@ export type BirdLine = {
  * Bird chat: the player's message box (with its reply, thinking bubble and escort) and the
  * director-written speech lines. Off for now: the director still steers behaviour from the scene
  * and its memory, but is not asked for (or paid for) any speech. Scripted reaction barks are
- * separate and stay on. Flip back to true to resume chat.
+ * separate (see NPC_BUBBLES_ENABLED). Flip back to true to resume chat.
  */
 export const NPC_CHAT_ENABLED: boolean = false;
+
+/**
+ * Speech bubbles over wild birds. Off for now: with chat off the only bubbles left were the scripted
+ * reaction barks shown while no AI model drives the flock, and those (and their feed lines) are off
+ * too, so the birds speak only through what they do. Flip back to true to bring the barks back.
+ */
+export const NPC_BUBBLES_ENABLED: boolean = false;
 
 export const MAX_BIRD_LINES = 4;
 export const MAX_BIRD_LINE_LENGTH = 90;

@@ -28,6 +28,7 @@ import {
   type ResourceKind,
   type TradeTransfer,
   type WildlifeDirective,
+  NPC_BUBBLES_ENABLED,
   NPC_CHAT_ENABLED,
 } from "./npc-types";
 import type { NpcDirectorDebugState, NpcJournal, NpcSurfaceDebug } from "./types";
@@ -6928,9 +6929,10 @@ export function createNpcFlock(
   /**
    * Canned barks are the voice of the flock only while no AI model drives it: once the latest
    * directive came from the model, its behaviour carries the scene and scripted bubbles stay off.
+   * They are off altogether while NPC_BUBBLES_ENABLED is false.
    */
   function scriptedBarksAllowed(): boolean {
-    return !(director.applied && director.source === "model");
+    return NPC_BUBBLES_ENABLED && !(director.applied && director.source === "model");
   }
 
   const dropDirectedLine = (line: DirectedLine) => {
