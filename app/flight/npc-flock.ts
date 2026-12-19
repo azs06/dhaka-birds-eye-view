@@ -994,6 +994,8 @@ const KIN_SPEED_MAX = 4;
 /** A soaring kite strokes its wings now and then: a seeded pulse about this often (rad/s), this rare. */
 const SOAR_STROKE_RATE = 0.33;
 const SOAR_STROKE_GATE = 0.94;
+/** Climb rate (m/s) of a kite lifted by its thermal on set wings. */
+const SOAR_LIFT_CLIMB = 3.2;
 /** Journal flap bands (desired flap weight): gliding below the first, flapping at or above the second. */
 const J_FLAP_GLIDE = 0.15;
 const J_FLAP_FLAP = 0.4;
@@ -3156,7 +3158,7 @@ export function createNpcFlock(
         social: "Sampled every 0.5 s. nearestNeighbourMeanMetres: 3D, flying birds only. overlappingFlightSeconds: nearest flier under 1.5 m. aloneSeconds: flying with no bird of its own species within 150 m (social species only: flockSize ≥ 4). perchedOverlapPairSeconds: pairs of standing birds within 0.6 m (and 0.6 m in height); perchedTightPairSeconds: within 1 m (a folded bird is ~0.7 m wide, 1.4 m long). Approaching birds count as fliers for spacing. airSeconds: sampled seconds in the air (free flight, approaching, taking off) — the denominator for aloneSeconds, every species. aloneFromFliersSeconds: in the air with no same-species flier within 150 m (aloneSeconds also counts a perched or standing mate as company), every species. flyingSecondsByPartySize: in the air, by itself plus same-species fliers within 40 m (3D). meanKinWithin40m: mean count of those mates.",
         approximations: "Geometry, perch gap/orphan, crowding and hero-context seconds are sample-weighted (0.25–0.5 s), not exact. slow/fast use the raw species speed range, ignoring the director's speedScale. Roof tallies count only makeRoofSite's first pass; previously_rejected_cache hides the original reason a roof was rejected on an earlier search. rooftopFloor seconds include birds approaching a slot. overDenseBuildings looks only at the hero's own 180 m collider cell. Water distance is a 12-direction ring probe (can miss narrow water between rays). Inside-collider tests use AABBs (a landmark's box is bigger than its dome or tower) and the bird's origin point.",
         notMeasurable: "No code path exists for: a ground spot rejected for being too close to the hero; an approach aborted because its slot was taken (slots are exclusive) or by an obstacle (approaches steer round obstacles but never give up for one); a free-flying bird below 7 m (its height is clamped). These keys are absent rather than zero.",
-        soaringFlap: "Free flight soaring a thermal (soar_thermal, including the hero's soar call), by the flap weight the animation asked for that frame (computed whether or not the bird is drawn; 0 = set wings, 1 = full flapping): gliding under 0.15, lightFlap 0.15–0.4, flapping 0.4 and over. Soaring kites hold set wings and stroke only in a rare seeded pulse (~2 s in 19 s), or when climbing out of a turn (speed bled below the range) or from well below the thermal ring.",
+        soaringFlap: "Free flight soaring a thermal (soar_thermal, including the hero's soar call), by the flap weight the animation asked for that frame (computed whether or not the bird is drawn; 0 = set wings, 1 = full flapping): gliding under 0.15, lightFlap 0.15–0.4, flapping 0.4 and over. Soaring kites hold set wings and stroke only in a rare seeded pulse (~2 s in 19 s), or when climbing out of a turn (speed bled below the range) or when a roof pushes them up; the thermal lifts them to the ring at about 3 m/s.",
       },
       thresholds: {
         geometrySampleSeconds: J_GEO_SAMPLE,
@@ -9343,7 +9345,11 @@ export function createNpcFlock(
       jRoofFloor[i] = roofFloor;
       jFloorPush[i] = safeAlt > targetAlt && safeAlt === roofFloor ? safeAlt - targetAlt : 0;
       const feed = safeAlt === targetAlt ? vertFeed : Math.max(0, vertFeed);
-      const desiredVertical = clamp((safeAlt - bird.position.y) * vertGain + feed, vertMin, vertMax);
+      // A kite is lifted to its thermal ring by the rising air, gently and on set wings, however
+      // far below it starts (it circles up from a perch). It powers up only when a roof pushes it.
+      const thermalLift = bird.birdId === "chil" && effectiveBehavior === "soar_thermal" && heroMode !== HERO_SOAR
+        && safeAlt === targetAlt;
+      const desiredVertical = clamp((safeAlt - bird.position.y) * vertGain + feed, vertMin, thermalLift ? Math.min(vertMax, SOAR_LIFT_CLIMB) : vertMax);
       bird.verticalSpeed = THREE.MathUtils.lerp(bird.verticalSpeed, desiredVertical, 1 - Math.exp(-vertResponse * dt));
 
       const vx = -Math.sin(bird.yaw) * bird.speed;
@@ -9372,9 +9378,9 @@ export function createNpcFlock(
       const climbDrive = clamp(bird.verticalSpeed / 7.5, 0, 1);
       // A kite riding a thermal holds set wings: the rising air does the climbing, so neither the
       // climb nor the wingbeat cadence flaps it. It strokes in a rare seeded pulse, or when climbing
-      // out of a turn (speed bled below its range) or up from well below the ring.
+      // out of a turn (speed bled below its range) or over a roof.
       const setWings = bird.birdId === "chil" && effectiveBehavior === "soar_thermal";
-      const climbingOut = setWings && (bird.speed < speedMin * 0.92 || bird.position.y < safeAlt - 35);
+      const climbingOut = setWings && (bird.speed < speedMin * 0.92 || (safeAlt > targetAlt && bird.position.y < safeAlt - 12));
       const climbShare = setWings && !climbingOut ? 0.1 : 1;
       const burst = effectiveBehavior === "scatter_evade" || (custom && bird.speed > 45)
         ? 0.55
