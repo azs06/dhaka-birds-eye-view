@@ -1,6 +1,7 @@
 import { DECK_TOP } from "./hatirjheel-deck";
 import * as THREE from "three";
 import type { BuildingCollider } from "./colliders";
+import { SHORE_RANGE, shoreUniforms } from "./shore-field";
 import type { MapPoint } from "./types";
 
 export const WATER_WAKE_SLOTS = 6;
@@ -26,6 +27,97 @@ export const waterSky = {
   uWaterRain: { value: 0 },
 };
 
+// Foam lace (R) and ripple slopes (GB), baked by scripts/create-water-texture.mjs.
+const waterDetail: { value: THREE.Texture | null } = { value: null };
+function loadWaterDetail() {
+  if (waterDetail.value) return;
+  const texture = new THREE.TextureLoader().load("/textures/cozy-water.png");
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.anisotropy = 4;
+  waterDetail.value = texture;
+}
+
+// Surf: separate crests that travel to the bank, slow and crowd as they shoal, break into
+// whitewater, then run up as a thin sheet and drain back. Adapted from Cozywater (MIT, see
+// THIRD_PARTY_NOTICES.md), scaled up so it reads from a bird's height. The ground here is flat,
+// so the run-up plays out over a strip of silt just inside the drawn bank.
+const SURF_GLSL = `
+  uniform sampler2D uWaterDetail, uShoreNear, uShoreFar;
+  uniform vec4 uShoreNearRect, uShoreFarRect;
+  const float SURF_SCALE = 1.7;   // size of the surf against Cozywater's, in metres
+  const float SURF_PERIOD = 4.2;  // seconds between crests
+  const float SURF_CROWD = .625;
+  const float SURF_REACH = 13.;   // crests rise this far from the bank (surf units)
+  const float RUN = 1.15;         // width of the run-up strip (surf units)
+
+  float shoreDistance(vec2 p) {
+    vec2 a = (p - uShoreNearRect.xy) * uShoreNearRect.z;
+    vec2 b = (p - uShoreFarRect.xy) * uShoreFarRect.z;
+    float near = uShoreNearRect.w * (1.-smoothstep(.38,.44,max(abs(a.x),abs(a.y))));
+    float far = uShoreFarRect.w * (1.-smoothstep(.36,.44,max(abs(b.x),abs(b.y))));
+    float d = mix(1., texture2D(uShoreFar, b+.5).r, far);
+    return mix(d, texture2D(uShoreNear, a+.5).r, near) * ${SHORE_RANGE}.;
+  }
+  // x: arrival clock at the bank in cycles, y: phase of the wave sets, z: patch noise.
+  vec3 surfClock(vec2 q) {
+    float patchy = sin(dot(q,vec2(.213,-.161)) + .7*sin(dot(q,vec2(.155,.31))));
+    float setPhase = dot(q,vec2(.29,.19)) + patchy;
+    float cycles = uWaterTime / SURF_PERIOD;
+    return vec3(cycles + .4*(dot(q,vec2(.037,.053)) + .12*patchy) + .2*sin(.74*cycles+setPhase), setPhase, patchy);
+  }
+  float boreEnergy(float n, vec3 clock) {
+    return (.8 + .27*sin(.74*n + clock.y - 1.1) + .08*clock.z) * (.8 + .4*fract(n*.618034));
+  }
+  // x: slope along the seaward direction, y: whitewater, z: height.
+  vec3 surfWave(float sd, vec3 clock) {
+    float shoal = 1.-smoothstep(SURF_REACH*.35, SURF_REACH, sd);
+    if (shoal <= 0.) return vec3(0.);
+    float root = sqrt(sd+1.);
+    float psi = clock.x + SURF_CROWD*(root-1.);
+    float n = floor(psi), g = psi-n;
+    float a = boreEnergy(n,clock), b = boreEnergy(n+1.,clock);
+    float breaking = (1.-smoothstep(1.2,6.5,sd)) * smoothstep(.35,.95,mix(a,b,g));
+    float front = .5-.36*breaking;
+    float height, rise;
+    if (g < 1.-front) {
+      float u = 1.-g/(1.-front);
+      height = a*u*u*(3.-2.*u); rise = -6.*a*u*(1.-u)/(1.-front);
+    } else {
+      float u = (g-1.+front)/front;
+      height = b*u*u*(3.-2.*u); rise = 6.*b*u*(1.-u)/front;
+    }
+    float lip = smoothstep(1.-front*.7,1.,g)*b + (1.-smoothstep(0.,.12,g))*a;
+    float residue = a*exp(-3.*g);
+    return vec3(rise*SURF_CROWD/(2.*root), breaking*min(1.,lip+.5*residue), height) * shoal;
+  }
+  // The last three bores on the strip: x sheet cover, y foam at the running front.
+  // dry is how far inland of the still waterline a point lies, negative on open water.
+  vec2 runUp(float dry, vec3 clock) {
+    if (dry < -.7) return vec2(1.,0.);
+    float n = floor(clock.x), cover = 0., foam = 0.;
+    for (int j=0; j<3; j++) {
+      float age = clock.x-n+float(j);
+      float reach = RUN * min(1.15, boreEnergy(n-float(j),clock));
+      float peak = reach*SURF_CROWD, drain = 1.3*peak;
+      float u = age < peak ? 1.-age/peak : min(1.,(age-peak)/drain);
+      float inside = reach*(1.-u*u) - dry;
+      float sheet = smoothstep(0.,.08,inside);
+      float strength = smoothstep(0.,.2*peak,age) * (1.-.45*min(1.,age/peak)) * (1.-clamp((age-peak)/drain,0.,1.));
+      foam = max(foam*(1.-.5*sheet), sheet * (1.-smoothstep(.1,.55,inside)) * strength);
+      cover = max(cover, sheet);
+    }
+    return vec2(cover, foam);
+  }
+  // Foam covering the share d of the surface: a pierced sheet when dense, joined strands when thin.
+  float foamLace(vec2 q, float d) {
+    float strands = texture2D(uWaterDetail, q/2.6).r;
+    float web = texture2D(uWaterDetail, mat2(.8,.6,-.6,.8)*q/1.13).r;
+    float blur = smoothstep(.03,.4,length(fwidth(q)));
+    float h = (strands*.6+web*.4-.5)*1.3 - .26 + .67*d;
+    return smoothstep(mix(-.05,-.4,blur), mix(.28,.62,blur), h) * smoothstep(0.,.6,d);
+  }
+`;
+
 // Sparse shore lights in a 32 km square. Sample along the reflected sightline
 // so streaks run toward the viewer, including when the camera turns.
 export function createWaterMaterial(options: THREE.MeshPhysicalMaterialParameters, banks: Iterable<MapPoint[]>) {
@@ -50,8 +142,9 @@ export function createWaterMaterial(options: THREE.MeshPhysicalMaterialParameter
   shore.magFilter = shore.minFilter = THREE.LinearFilter;
   shore.needsUpdate = true;
   material.addEventListener("dispose", () => shore.dispose());
+  loadWaterDetail();
   material.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, waterSky, { uWaterBank: { value: shore } });
+    Object.assign(shader.uniforms, waterSky, shoreUniforms, { uWaterBank: { value: shore }, uWaterDetail: waterDetail });
     shader.vertexShader = "varying vec3 vWaterPoint;\n" + shader.vertexShader.replace(
       "#include <project_vertex>",
       `#include <project_vertex>
@@ -68,9 +161,26 @@ export function createWaterMaterial(options: THREE.MeshPhysicalMaterialParameter
       uniform vec4 uWaterSun;
       uniform vec3 uWaterHaze;
       uniform float uWaterTime, uWaterDay, uWaterRain, uWaterSpan, uWaterSpread;
-    ` + shader.fragmentShader.replace("#include <clearcoat_normal_fragment_maps>", `
-      #include <clearcoat_normal_fragment_maps>
+      ${SURF_GLSL}
+    ` + shader.fragmentShader.replace("#include <color_fragment>", `
+      #include <color_fragment>
       vec2 p = vWaterPoint.xz;
+      // Canal ribbons lie below the lakes and rivers (y < .43) and are too thin to carry surf.
+      float shoreDist = vWaterPoint.y > .44 ? shoreDistance(p) : ${SHORE_RANGE}.;
+      vec2 surfPoint = p / SURF_SCALE;
+      float surfDist = shoreDist / SURF_SCALE;
+      float footprint = length(fwidth(p));
+      float surfSharp = 1.-smoothstep(.7,3.2,footprint);
+      vec3 clock = surfClock(surfPoint);
+      vec2 run = runUp(RUN-surfDist, clock);
+      // Silt the last wave left bare. Far off it averages into the shallows.
+      float bare = (1.-smoothstep(RUN*.8,RUN,surfDist)) * (1.-run.x) * surfSharp;
+      float shallows = exp(-shoreDist/3.6), shelf = exp(-shoreDist/15.);
+      vec3 bodyTint = mix(diffuseColor.rgb, vec3(.045,.36,.37), .72*shelf);
+      bodyTint = mix(bodyTint, vec3(.3,.66,.58), .62*shallows);
+      diffuseColor.rgb = mix(bodyTint, vec3(.3,.235,.155), bare);
+    `).replace("#include <clearcoat_normal_fragment_maps>", `
+      #include <clearcoat_normal_fragment_maps>
       vec3 eye = isOrthographic ? vec3(viewMatrix[0].z, viewMatrix[1].z, viewMatrix[2].z)
                                  : normalize(cameraPosition - vWaterPoint);
       float windSpeed = length(uWaterWind);
@@ -90,12 +200,32 @@ export function createWaterMaterial(options: THREE.MeshPhysicalMaterialParameter
       // Continuous capillary waves, faded before their wavelength falls
       // below a pixel. A quantised noise grid shows as tiles at low sun.
       float detail = 1.-smoothstep(.12,1.1,length(fwidth(p)));
-      float riffle = detail * sin(dot(flow,vec2(2.8,-3.7)) + 2.1*fine + 2.4*uWaterTime)
-                            * cos(dot(flow,vec2(1.6,2.1)) + wave - 1.5*uWaterTime);
+      // Two scales of crested wavelets drifting downwind; the mips fade them with distance.
+      vec2 drift = windDir * uWaterTime;
+      mat2 downwind = mat2(windCross.x, windDir.x, windCross.y, windDir.y);
+      vec2 wavelets = (texture2D(uWaterDetail, downwind*(p - drift*.9)/11.).gb
+                     + texture2D(uWaterDetail, downwind*(p - drift*1.5)/4.7 + .37).gb - 1.) * 2.;
+      // Calmer after dark, or they shatter the lamp streaks and the moon's glint.
+      wavelets = wavelets * downwind * (.3 + .7*uWaterDay);
+      float riffle = detail * (wavelets.x + wavelets.y);
       chop += .45*riffle * windAmp;
 
       float foam = 0.;
-      vec2 waveSlope = vec2(.085*wave + .042*riffle, .095*chop) * windAmp;
+      vec2 waveSlope = (vec2(.085*wave, .095*chop) * .6 + .1*wavelets) * windAmp;
+
+      // Crests rolling in. The bank's direction comes from the distance field itself.
+      vec3 surf = surfWave(max(0.,surfDist-RUN), clock) * surfSharp * mix(.75,1.,min(1.,windSpeed/6.));
+      if (surfDist < SURF_REACH + RUN && shoreDist < ${SHORE_RANGE}.) {
+        vec2 seaward = vec2(shoreDistance(p+vec2(1.2,0.)), shoreDistance(p+vec2(0.,1.2))) - shoreDist;
+        seaward /= max(.4, length(seaward));
+        waveSlope += seaward * surf.x * .2;
+        chop += .5*(surf.z-.4) * (1.-bare);
+      }
+      waveSlope *= 1.-.8*bare;
+      float froth = max(surf.y*smoothstep(RUN*.5,RUN*1.2,surfDist), run.y*surfSharp);
+      // Too far off to see single crests, a pale broken line still marks the bank.
+      froth = max(froth, .5*(1.-surfSharp)*(1.-smoothstep(1.,3.5,shoreDist)));
+      foam = foamLace(surfPoint + .05*wavelets, froth);
 
       // Dispersive gravity-capillary splash wave packets with cylindrical
       // spreading attenuation and physical radial normal perturbation.
@@ -167,8 +297,9 @@ export function createWaterMaterial(options: THREE.MeshPhysicalMaterialParameter
       float fresnel = pow(1.-clamp(dot(eye,rippleNormal),0.,1.), 3.);
       vec3 skyTint = mix(uWaterHaze, vec3(.12,.34,.47), .42*uWaterDay);
       vec3 depthTint = vec3(.018,.105,.112) * (.22 + .78*uWaterDay);
-      outgoingLight = mix(outgoingLight, depthTint, .43-.06*swell);
-      outgoingLight = mix(outgoingLight, skyTint, (.12 + .61*fresnel) * (1.+.13*chop));
+      depthTint = mix(depthTint, vec3(.02,.15,.2)*(.12+.88*uWaterDay), .45);
+      outgoingLight = mix(outgoingLight, depthTint, (.43-.06*swell) * (1.-.75*shelf) * (1.-bare));
+      outgoingLight = mix(outgoingLight, skyTint, (.12 + .61*fresnel) * (1.+.13*chop) * (1.-.45*shallows) * (1.-.8*bare));
       outgoingLight += vec3(.008,.023,.041) * (1.+.32*chop) * (1.-uWaterDay);
 
       // Trace the mirrored view toward the opposite bank. The green

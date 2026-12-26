@@ -11,6 +11,7 @@ import { mergeIntoMeshBatches } from "./mesh-batches";
 import { applyNightWindows } from "./night-windows";
 import { addRoadNetworkMeshes, clipWaterwayOutsideAreas, waterLineWidth } from "./roads";
 import { createTrafficSimulation, type TrafficSimulation } from "./traffic";
+import { landwardEdges, type ShoreBanks } from "./shore-field";
 import { createMetroCorridor } from "./transit-corridors";
 import type { MapPoint, OsmMapData } from "./types";
 import type { CanalRuns } from "./waterways";
@@ -185,6 +186,16 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
       applyWaterVertexColor(geometry, waterTint);
       waterLines.push(geometry);
     }
+  }
+  // Banks for the surf, once every polygon is in the grid so shared river seams can be dropped.
+  const shoreBanks: ShoreBanks = [];
+  for (const feature of data.water) {
+    if (!feature.area || feature.points.length < 3) continue;
+    if (yieldIfNeeded.due()) await yieldIfNeeded(isCancelled);
+    landwardEdges(feature.points, (x, z) => {
+      const key = clearanceKey(Math.floor(x / clearanceCellSize), Math.floor(z / clearanceCellSize));
+      return (waterAreaClearanceGrid.get(key) ?? []).some((points) => points !== feature.points && pointInPolygon(x, z, points));
+    }, shoreBanks);
   }
   const waterAreaMaterial = createWaterMaterial({
     color: 0xffffff,
@@ -522,5 +533,5 @@ export async function addOpenStreetMapWorld(scene: THREE.Scene, data: OsmMapData
     }
     root.visible = true;
   };
-  return { colliders, roofs, openWater, canalRuns, mapRoofs: waterAreaMaterial.mapRoofs, reveal, dispose, hasRoads: data.roads.length > 0 };
+  return { colliders, roofs, openWater, canalRuns, shoreBanks, mapRoofs: waterAreaMaterial.mapRoofs, reveal, dispose, hasRoads: data.roads.length > 0 };
 }
