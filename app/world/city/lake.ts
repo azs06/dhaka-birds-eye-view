@@ -1,5 +1,6 @@
 import { pointInPolygon } from "../../lib/math";
 import type { MapPoint } from "../types";
+import { landwardEdges, type ShoreBanks } from "../shore-field";
 import { createWaterMaterial } from "../water";
 import * as THREE from "three";
 import type { WaterRibbon } from "../types";
@@ -21,6 +22,9 @@ export function addHatirjheelLake(city: CityContext) {
   bottom.reverse().forEach((p) => waterShape.lineTo(p.x, p.y));
   waterShape.closePath();
   const bank = [...top, ...bottom].map(({ x, y }): MapPoint => [x, -y]);
+  const shoreBanks: ShoreBanks = [];
+  landwardEdges(bank, () => false, shoreBanks);
+  scene.userData.shoreBanks = shoreBanks;
   scene.userData.openWater = (x: number, z: number) =>
     Math.abs(x + 590) > 22 && Math.abs(x + 70) > 22 && Math.abs(x - 510) > 22 && pointInPolygon(x, z, bank);
   const water = new THREE.Mesh(

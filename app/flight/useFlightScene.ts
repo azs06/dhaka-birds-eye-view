@@ -6,6 +6,7 @@ import { createViewFrustum } from "../world/view-culling";
 import { soundscapeAt } from "../audio/soundscape";
 import { drawPostcard, photoCamera, type Lens } from "./photography";
 import { previewWeather, readConditions } from "../atmosphere/seasons";
+import { createShoreField, type ShoreBanks } from "../world/shore-field";
 import { createDiveSpray, WATER_WAKE_SLOTS, waterSky } from "../world/water";
 import { createCinema } from "../atmosphere/cinema";
 import { journeys, journeyIds, type Journey } from "./journeys";
@@ -231,6 +232,9 @@ export function useFlightScene({
     const requestShadowUpdate = () => { renderer.shadowMap.needsUpdate = true; };
     const buildingColliders = await addCity(scene, checkpoint);
     let openWater = scene.userData.openWater as (x: number, z: number) => boolean;
+    const shoreField = createShoreField(renderer, lowPowerDevice);
+    onCleanup(() => shoreField.dispose());
+    shoreField.setBanks(scene.userData.shoreBanks as ShoreBanks);
     const dive = new WaterDive();
     const spray = createDiveSpray(scene);
     const splashes = waterSky.uWaterSplash.value;
@@ -322,6 +326,7 @@ export function useFlightScene({
         osmWorld.mapRoofs(nextColliders);
         osmWorld.reveal(smoothReveal);
         openWater = osmWorld.openWater;
+        shoreField.setBanks(osmWorld.shoreBanks);
         // Drawn canals, for the kingfishers only (openWater, and so the player's dive, stays polygons).
         // The fallback world before this has none.
         scene.userData.canalRuns = osmWorld.canalRuns;
@@ -2319,6 +2324,7 @@ export function useFlightScene({
       waterSky.uWaterSpan.value = birdTraits.wingspan;
       waterSky.uWaterSpread.value = 1 - divePose;
       waterSky.uWaterHeading.value.set(horizontalForward.x, horizontalForward.z);
+      shoreField.update(visibilityAnchor.x, visibilityAnchor.z);
       const frustum = viewFrustum(activeCamera);
       cullHorizon(frustum);
       const traffic = scene.userData.trafficSimulation as TrafficSimulation | null;
