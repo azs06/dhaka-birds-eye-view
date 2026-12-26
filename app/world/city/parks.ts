@@ -10,7 +10,7 @@ export function addParks(city: CityContext) {
   const parksGroup = new THREE.Group();
   parksGroup.name = "Dhaka urban parks";
   const parkTurfMaterial = new THREE.MeshStandardMaterial({
-    color: 0x576d44,
+    color: 0x688647,
     roughness: 1,
     polygonOffset: true,
     polygonOffsetFactor: 3,
@@ -62,7 +62,7 @@ export function addParks(city: CityContext) {
   understoryGeometries.forEach((geometry) => geometry.dispose());
   if (mergedUnderstory) {
     const understoryMaterial = parkTurfMaterial.clone();
-    understoryMaterial.color.setHex(0x34492f);
+    understoryMaterial.color.setHex(0x43552f);
     const understoryMesh = new THREE.Mesh(mergedUnderstory, understoryMaterial);
     understoryMesh.name = "Dhaka woodland understory";
     understoryMesh.receiveShadow = true;
