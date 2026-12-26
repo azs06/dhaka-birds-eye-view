@@ -188,8 +188,13 @@ export function createWeatherVfx(
   const seasonalLight = new THREE.Color();
   const sunColor = new THREE.Color();
   const moonColor = new THREE.Color(0xa6caee);
-  const highSunColor = new THREE.Color(0xfff0d2);
-  const overcastSunColor = new THREE.Color(0xe6e4dc);
+  const highSunColor = new THREE.Color(0xffe3b4);
+  const overcastSunColor = new THREE.Color(0xf0e2cb);
+  const zenithColor = new THREE.Color();
+  const lowSunZenithColor = new THREE.Color(0x8fa3c6);
+  let nightGlow = 0;
+  let glowingMaterials: THREE.MeshStandardMaterial[] | undefined;
+  let glowingCount = 0;
 
   const clouds = scene.userData.clouds as THREE.Group[] ?? [];
   let cloudTint = 0;
@@ -244,7 +249,7 @@ export function createWeatherVfx(
     waterSky.uWaterWind.value.set(windX, windZ);
     waterSky.uWaterRain.value = rainStrength;
     setCloudShadowDriftSpeed(4 + clamp(weather.windSpeed, 0, 40) * 0.32);
-    NIGHT_WINDOW_TINT.value.setHex(mode === "fog" ? 0xffd2a4 : 0xffc074);
+    NIGHT_WINDOW_TINT.value.setHex(mode === "fog" ? 0xffcd98 : 0xffb863);
     const visibleClouds = mode === "fog"
       ? Math.ceil(clouds.length * 0.45)
       : Math.round(clouds.length * clamp(cloudAmount * 1.12 + (raining ? 0.22 : 0), 0.14, 1));
@@ -258,6 +263,14 @@ export function createWeatherVfx(
       cloud.userData.weatherOpacity = 0.32 + cloudAmount * 0.38;
     });
     updateSky();
+  };
+
+  const applyNightGlow = () => {
+    glowingMaterials = scene.userData.nightGlowMaterials as THREE.MeshStandardMaterial[] | undefined;
+    glowingCount = glowingMaterials?.length ?? 0;
+    for (const material of glowingMaterials ?? []) {
+      material.emissiveIntensity = (material.userData.nightGlowIntensity ?? 0.7) * nightGlow;
+    }
   };
 
   // Day-cycle playback changes the light up to 20 times a second. Keep the
@@ -279,11 +292,12 @@ export function createWeatherVfx(
     const daylightStrength = smoothRange(daylight, 0.04, 0.92);
     const nightStrength = 1 - smoothRange(daylight, 0.025, 0.24);
     const nightHex = mode === "storm" ? 0x101c28 : mode === "rain" ? 0x132332 : 0x16293d;
-    const dayHex = mode === "fog" ? 0xd6cec0
-      : mode === "storm" ? 0x5c6a73
-        : mode === "rain" ? 0x8b99a1
-          : mode === "cloudy" ? 0xc8c7c0
-            : 0xd8e2e6;
+    // Dust and sunlight make Dhaka's dry air cream rather than grey.
+    const dayHex = mode === "fog" ? 0xe0d2b9
+      : mode === "storm" ? 0x646c70
+        : mode === "rain" ? 0x979d9a
+          : mode === "cloudy" ? 0xdad0be
+            : 0xeee4d3;
     nightColor.setHex(nightHex);
     dayColor.setHex(dayHex);
     blendedBackground.copy(nightColor).lerp(twilightColor, twilight * (1 - cloudAmount * 0.42)).lerp(dayColor, daylightStrength);
@@ -337,6 +351,10 @@ export function createWeatherVfx(
     blendedBackground.getRGB(skyUniforms.bevHazeColor.value as THREE.Color, THREE.SRGBColorSpace);
     const highSun = smoothRange(solarElevation, 6, 34);
     const hazeWash = THREE.MathUtils.lerp(0.06, 0.28, highSun) + cloudAmount * 0.22;
+    zenithColor.setHex(mode === "clear" ? 0x6fb1da : mode === "cloudy" ? 0x94bcd2 : mode === "fog" ? 0xb9c4c4 : 0x87959c)
+      .lerp(lowSunZenithColor, 1 - highSun)
+      .getRGB(skyUniforms.bevZenithColor.value as THREE.Color, THREE.SRGBColorSpace);
+    skyUniforms.bevZenithAmount.value = 0.85 * daylightStrength * smoothRange(solarElevation, 2, 16);
     // Fade fully into the background before the daytime dome switches off.
     skyUniforms.bevHazeAmount.value = THREE.MathUtils.lerp(
       1, THREE.MathUtils.lerp(0.08, hazeWash, daylightStrength), smoothRange(solarElevation, -1.2, 2),
@@ -350,11 +368,11 @@ export function createWeatherVfx(
     );
     hemisphere.intensity = THREE.MathUtils.lerp(
       0.86 - cloudAmount * 0.1,
-      1.86 - cloudAmount * 0.65,
+      1.72 - cloudAmount * 0.5,
       daylightStrength,
     );
-    hemisphere.color.set(isNight ? 0x8299b4 : mode === "rain" || mode === "storm" ? 0xcfd6da : 0xf6f1e6);
-    hemisphere.groundColor.set(isNight ? 0x302c29 : 0x8a7d6d);
+    hemisphere.color.set(isNight ? 0x8299b4 : mode === "rain" || mode === "storm" ? 0xd6d6d0 : 0xfff4e4);
+    hemisphere.groundColor.set(isNight ? 0x3a2f28 : 0x9c8262);
     const sunVisibility = smoothRange(solarElevation, -5, 8) * (1 - cloudAmount * 0.64);
     waterSky.uWaterSun.value.set(sunDirection.x, sunDirection.y, sunDirection.z, sunVisibility);
     waterSky.uWaterDay.value = daylightStrength;
@@ -377,13 +395,12 @@ export function createWeatherVfx(
     sun.position.copy(moonDirection).lerp(sunDirection, daylightStrength).normalize().multiplyScalar(3_800);
     sun.target.position.set(0, 0, 0);
     skyFill.intensity = THREE.MathUtils.lerp(0.6, 0.52 + cloudAmount * 0.26, daylightStrength);
-    skyFill.color.set(isNight ? 0x4b637e : twilight > 0.35 ? 0xd8a388 : 0xc0ceda);
+    // Shaded walls lean lavender against the warm sunlight.
+    skyFill.color.set(isNight ? 0x4b637e : twilight > 0.35 ? 0xe0a488 : 0xb9bfe2);
     renderer.domElement.dataset.nightReadability = nightStrength.toFixed(3);
 
-    const nightGlowMaterials = scene.userData.nightGlowMaterials as THREE.MeshStandardMaterial[] | undefined ?? [];
-    for (const material of nightGlowMaterials) {
-      material.emissiveIntensity = THREE.MathUtils.lerp(material.userData.nightGlowIntensity ?? 0.7, 0, daylightStrength);
-    }
+    nightGlow = 1 - daylightStrength;
+    applyNightGlow();
     // Windows come on through dusk and fade out at dawn. Overcast and rain
     // scatter the glow, so the city reads slightly brighter through cloud.
     NIGHT_WINDOW_GLOW.value = (1 - daylightStrength) * (1.15 + cloudAmount * 0.35);
@@ -431,6 +448,10 @@ export function createWeatherVfx(
     },
     update(dt, anchor, paused, isoSpan = 0, altitude = anchor.y) {
       if (!paused && !reducedMotion) waterSky.uWaterTime.value += dt;
+      // The map's roads, boats and traffic register their lights long after the
+      // first sky update; without this they stay dark until the next one.
+      const lights = scene.userData.nightGlowMaterials as THREE.MeshStandardMaterial[] | undefined;
+      if (lights !== glowingMaterials || (lights?.length ?? 0) !== glowingCount) applyNightGlow();
       daylightRefreshClock -= dt;
       if (daylightRefreshClock <= 0) {
         daylightRefreshClock = 30;

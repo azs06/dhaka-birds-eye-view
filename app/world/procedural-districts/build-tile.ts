@@ -680,6 +680,58 @@ export function buildDistrictTile(ctx: DistrictContext, tileX: number, tileZ: nu
     }
   }
 
+  // Pass 6: low shrubs and flowers, thick along the banks and scattered through
+  // open plots. They join the tile's foliage mesh (no extra draw calls), and
+  // draw from their own sequence so every existing tree keeps its place.
+  const shrubRandom = coordinateRandom(tileX - 3_413, tileZ + 9_277);
+  const plantShrub = (x: number, z: number) => {
+    const radius = 0.9 + shrubRandom() ** 2 * 1.7;
+    const shadeRoll = shrubRandom();
+    const turn = shrubRandom() * Math.PI * 2;
+    const squash = 0.6 + shrubRandom() * 0.3;
+    if (Math.round(x / tileSize) !== tileX || Math.round(z / tileSize) !== tileZ) return false;
+    if (treeBlockedByMap(x, z, radius) || nearFootprint(x, z, radius)) return false;
+    quaternion.setFromEuler(new THREE.Euler(0, turn, 0));
+    position.set(x, 0.3 + radius * 0.4, z);
+    scale.set(radius, radius * squash, radius);
+    matrix.compose(position, quaternion, scale).toArray(foliageTransforms, foliageTransforms.length);
+    foliageRoots.push(x, 0.3, z, radius * 1.6);
+    foliageLamps.push(0, 0, 0, 0);
+    leafColor.copy(shadeRoll < 0.07 ? bougainvilleaColor : shadeRoll < 0.14 ? radhachuraColor
+      : bushPalette[Math.floor(shadeRoll * 97) % bushPalette.length])
+      .offsetHSL(0, 0, (shadeRoll * 13 % 1 - 0.5) * 0.06).toArray(foliageColors, foliageColors.length);
+    return true;
+  };
+  let bankShrubs = 0;
+  const bankShrubCap = Math.round(44 * outerTaper);
+  for (const seg of shoreSegments ?? []) {
+    if (bankShrubs >= bankShrubCap) break;
+    const nx = -(seg.z2 - seg.z1) / seg.length;
+    const nz = (seg.x2 - seg.x1) / seg.length;
+    for (let dist = 3 + shrubRandom() * 9; dist < seg.length && bankShrubs < bankShrubCap; dist += 7 + shrubRandom() * 16) {
+      const t = dist / seg.length;
+      // Water blocks planting, so of the two sides only the dry one takes.
+      for (const side of [1, -1]) {
+        const offset = (3.8 + shrubRandom() * 3) * side;
+        const x = seg.x1 + (seg.x2 - seg.x1) * t + nx * offset;
+        const z = seg.z1 + (seg.z2 - seg.z1) * t + nz * offset;
+        // They grow in clumps of up to three, touching.
+        for (let clump = 1 + Math.floor(shrubRandom() * 3); clump > 0; clump--) {
+          if (plantShrub(x + (shrubRandom() - 0.5) * 4, z + (shrubRandom() - 0.5) * 4)) bankShrubs++;
+        }
+      }
+    }
+  }
+  const plotShrubs = Math.round(16 * clamp(greenWeight, 0.5, 1.4) * outerTaper);
+  for (let index = 0; index < plotShrubs; index++) {
+    const lot = Math.floor(shrubRandom() * (vacantLots.length / 2)) * 2;
+    const open = vacantLots.length > 0 && index % 2 === 0;
+    plantShrub(
+      (open ? vacantLots[lot] : centerX) + (shrubRandom() - 0.5) * (open ? 12 : tileSize),
+      (open ? vacantLots[lot + 1] : centerZ) + (shrubRandom() - 0.5) * (open ? 12 : tileSize),
+    );
+  }
+
   const group = new THREE.Group();
   group.name = `Procedural district tile ${tileX},${tileZ}`;
   const buildingCount = buildingMatrices.length / 16;

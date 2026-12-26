@@ -45,18 +45,28 @@ export function createHazedSky() {
   // rest of it part-way, so the sky reads as pale haze over the city.
   skyUniforms.bevHazeColor = { value: new THREE.Color(0xc5ccd2).convertLinearToSRGB() };
   skyUniforms.bevHazeAmount = { value: 0.5 };
+  // A painted overhead blue (display colour) and how much of it replaces the
+  // physical dome, whose noon sky is close to white.
+  skyUniforms.bevZenithColor = { value: new THREE.Color(0x86b8d4).convertLinearToSRGB() };
+  skyUniforms.bevZenithAmount = { value: 0 };
   sky.material.fragmentShader = sky.material.fragmentShader
     .replace(
       "void main() {",
       `uniform vec3 bevHazeColor;
 uniform float bevHazeAmount;
+uniform vec3 bevZenithColor;
+uniform float bevZenithAmount;
 void main() {`,
     )
     .replace(
       "#include <colorspace_fragment>",
       `#include <colorspace_fragment>
-  float bevHorizon = 1.0 - smoothstep( -0.01, 0.34, normalize( vWorldPosition - cameraPosition ).y );
-  gl_FragColor.rgb = mix( gl_FragColor.rgb, bevHazeColor, clamp( bevHazeAmount + ( 1.0 - bevHazeAmount ) * bevHorizon * bevHorizon, 0.0, 1.0 ) );`,
+  float bevUp = normalize( vWorldPosition - cameraPosition ).y;
+  // Where the painted sky shows, the haze keeps to a band along the skyline.
+  float bevHorizon = 1.0 - smoothstep( -0.01, mix( 0.34, 0.2, bevZenithAmount ), bevUp );
+  vec3 bevPainted = mix( bevHazeColor, bevZenithColor, smoothstep( -0.02, 0.36, bevUp ) );
+  gl_FragColor.rgb = mix( gl_FragColor.rgb, bevPainted, bevZenithAmount );
+  gl_FragColor.rgb = mix( gl_FragColor.rgb, bevHazeColor, clamp( bevHazeAmount * ( 1.0 - 0.8 * bevZenithAmount ) + ( 1.0 - bevHazeAmount ) * bevHorizon * bevHorizon, 0.0, 1.0 ) );`,
     );
   return sky;
 }

@@ -1,93 +1,114 @@
 import * as THREE from "three";
-import { smoothRange } from "../../lib/math";
+import { seededRandom, smoothRange } from "../../lib/math";
 import { coordinatesToWorld } from "../geo";
 import { AREA_LANDMARKS } from "../landmark-data";
+import { shoreUniforms } from "../shore-field";
 import { dhakaUrbanFabric } from "../urban-fabric";
 import type { CityContext } from "./context";
 
-export function addGround(city: CityContext) {
-  const { scene, random } = city;
-  const makeGroundTexture = () => {
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = 512;
-    const context = canvas.getContext("2d");
-    if (!context) return null;
-    const size = canvas.width;
-    // What shows between Dhaka's buildings from the air is shadowed lane,
-    // worn asphalt and dust: a dark warm grey with only faint plot marks, so
-    // gaps in the crust read as lanes instead of a tan tiled floor.
-    context.fillStyle = "#5f5d59";
-    context.fillRect(0, 0, size, size);
-
-    // Dense urban city blocks, courtyards, and low-rise concrete/brick lots.
-    const lotPalette = [
-      "#66635e",
-      "#615f5a",
-      "#5c5a56",
-      "#6a6761",
-      "#585652",
-      "#67605a",
-      "#625a54",
-    ];
-    const grid = 8;
-    const cell = size / grid;
-    for (let row = 0; row < grid; row++) {
-      for (let col = 0; col < grid; col++) {
-        const bx = col * cell;
-        const by = row * cell;
-        // Narrow asphalt/concrete lane framing each urban block.
-        context.fillStyle = (row + col) % 3 === 0 ? "#52504d" : "#585653";
-        context.fillRect(bx, by, cell, cell);
-        const pad = 2.5 + random() * 2;
-        context.fillStyle = lotPalette[Math.floor(random() * lotPalette.length)];
-        context.fillRect(bx + pad, by + pad, cell - pad * 2, cell - pad * 2);
-
-        // Subdivide each block into tightly packed Dhaka plots, alleys, and roofs.
-        const subCols = 2 + Math.floor(random() * 2);
-        const subRows = 2 + Math.floor(random() * 2);
-        const innerW = (cell - pad * 2) / subCols;
-        const innerH = (cell - pad * 2) / subRows;
-        for (let sr = 0; sr < subRows; sr++) {
-          for (let sc = 0; sc < subCols; sc++) {
-            const px = bx + pad + sc * innerW + 1.2;
-            const py = by + pad + sr * innerH + 1.2;
-            const pw = Math.max(2, innerW - 2.4);
-            const ph = Math.max(2, innerH - 2.4);
-            context.fillStyle = lotPalette[Math.floor(random() * lotPalette.length)];
-            context.fillRect(px, py, pw, ph);
-            // Subtle shadow edge along tightly packed plots.
-            context.fillStyle = "rgba(42, 38, 34, 0.14)";
-            context.fillRect(px + pw - 1.5, py, 1.5, ph);
-            context.fillRect(px, py + ph - 1.5, pw, 1.5);
-            // Occasional tiny shaded courtyard garden speck inside urban blocks.
-            if (random() < 0.075 && pw > 6 && ph > 6) {
-              context.fillStyle = "rgba(62, 82, 52, 0.24)";
-              context.fillRect(px + 2, py + 2, Math.min(4, pw - 4), Math.min(4, ph - 4));
-            }
-          }
-        }
+/** Bare earth: soft patches of clay, dust and worn brick, with pebbles and leaf litter. Tiles. */
+function makeEarthTexture() {
+  const canvas = document.createElement("canvas");
+  const size = canvas.width = canvas.height = 512;
+  const context = canvas.getContext("2d");
+  if (!context) return null;
+  const random = seededRandom(20_611);
+  context.fillStyle = "#9d8d78";
+  context.fillRect(0, 0, size, size);
+  const blob = (color: string, radius: number, alpha: number) => {
+    const x = random() * size;
+    const y = random() * size;
+    const stretch = 0.55 + random() * 0.45;
+    const angle = random() * Math.PI;
+    // Drawn again across each edge it crosses, so the tile has no seam.
+    for (const dx of [-size, 0, size]) {
+      for (const dy of [-size, 0, size]) {
+        if (x + dx < -radius || x + dx > size + radius || y + dy < -radius || y + dy > size + radius) continue;
+        context.save();
+        context.translate(x + dx, y + dy);
+        context.rotate(angle);
+        context.scale(1, stretch);
+        const fade = context.createRadialGradient(0, 0, 0, 0, 0, radius);
+        fade.addColorStop(0, color);
+        fade.addColorStop(0.55, color);
+        fade.addColorStop(1, `${color}00`);
+        context.globalAlpha = alpha;
+        context.fillStyle = fade;
+        context.fillRect(-radius, -radius, radius * 2, radius * 2);
+        context.restore();
       }
     }
-
-    // Subtle dusty concrete & brick-grit speckle across the urban surface.
-    for (let i = 0; i < 4200; i++) {
-      const shade = 28 + Math.floor(random() * 20);
-      const hue = 24 + random() * 16;
-      context.fillStyle = `hsla(${hue}, 10%, ${shade}%, ${0.06 + random() * 0.08})`;
-      const s = 1 + random() * 3;
-      context.fillRect(random() * size, random() * size, s, s);
-    }
-
-    const texture = new THREE.CanvasTexture(canvas);
-    texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
-    texture.repeat.set(136, 136);
-    texture.colorSpace = THREE.SRGBColorSpace;
-    texture.anisotropy = 4;
-    return texture;
   };
+  const patches = ["#ab9a82", "#8f7e69", "#a58c74", "#9a907f", "#b3a38b", "#967763"];
+  for (let i = 0; i < 150; i++) blob(patches[i % patches.length], 18 + random() * 54, 0.2 + random() * 0.25);
+  for (let i = 0; i < 520; i++) blob(patches[Math.floor(random() * patches.length)], 3 + random() * 9, 0.2 + random() * 0.3);
+  for (let i = 0; i < 2_600; i++) {
+    const roll = random();
+    context.fillStyle = roll < 0.4 ? "rgba(214,192,158,.4)" : roll < 0.8 ? "rgba(104,82,60,.3)" : "rgba(122,116,62,.35)";
+    const grain = 0.8 + random() * 1.5;
+    context.fillRect(random() * size, random() * size, grain, grain);
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.repeat.set(136, 136);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 4;
+  return texture;
+}
 
-  // Beyond the districts the ground is field and wetland, not asphalt: a
-  // coarse vertex tint turns the grey olive where no district claims it.
+// Grass is grown in the shader, in world space, so it never repeats: loose
+// patches among the buildings, a green belt along every bank, meadow at the fringe.
+function growGrass(material: THREE.MeshStandardMaterial) {
+  const random = seededRandom(7_331);
+  const noise = new THREE.DataTexture(Uint8Array.from({ length: 256 * 256 }, () => random() * 256), 256, 256, THREE.RedFormat);
+  noise.wrapS = noise.wrapT = THREE.RepeatWrapping;
+  noise.magFilter = noise.minFilter = THREE.LinearFilter;
+  noise.needsUpdate = true;
+  material.addEventListener("dispose", () => noise.dispose());
+  material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, shoreUniforms, { uGroundNoise: { value: noise } });
+    shader.vertexShader = "varying vec2 vGroundPoint;\n" + shader.vertexShader.replace("#include <project_vertex>", `
+      #include <project_vertex>
+      vGroundPoint = (modelMatrix * vec4(transformed, 1.)).xz;`);
+    shader.fragmentShader = `
+      varying vec2 vGroundPoint;
+      uniform sampler2D uShoreFar;
+      uniform vec4 uShoreFarRect;
+      uniform sampler2D uGroundNoise;
+      // Value noise with one random value per unit of p, eased between them.
+      float groundNoise(vec2 p) {
+        vec2 i = floor(p), f = p - i;
+        return textureLod(uGroundNoise, (i + f*f*(3.-2.*f) + .5) / 256., 0.).r;
+      }
+    ` + shader.fragmentShader.replace("#include <map_fragment>", `
+      #ifdef USE_MAP
+        vec2 g = vGroundPoint;
+        float far = smoothstep(.4, 3., length(fwidth(g)));
+        // The same earth again, turned and larger, hides the repeat of the tile.
+        vec3 earth = mix(texture2D(map, vMapUv).rgb, texture2D(map, mat2(.8,.6,-.6,.8)*vMapUv*.37).rgb, .45);
+        float broad = groundNoise(g/170.), middle = groundNoise(g/38. + 7.), small = groundNoise(g/8.5 + 31.);
+        earth *= .9 + .2*broad;
+        vec2 shoreUv = (g - uShoreFarRect.xy) * uShoreFarRect.z;
+        float bank = uShoreFarRect.w * (1.-smoothstep(.36,.44,max(abs(shoreUv.x),abs(shoreUv.y))))
+                   * (1.-smoothstep(.12,.55,texture2D(uShoreFar, shoreUv+.5).r));
+        // vColor.g carries how far out of town this is.
+        float fringe = clamp((vColor.g-1.)/.26, 0., 1.);
+        float cover = .3*broad + .46*middle + .24*small + .3*bank + .34*fringe + .07;
+        float tufts = mix(groundNoise(g*1.7), .5, far);
+        float grass = smoothstep(.47, .66, cover + .16*(tufts-.5));
+        vec3 blades = mix(vec3(.115,.215,.052), vec3(.235,.335,.09), .55*small + .45*tufts);
+        blades = mix(blades, vec3(.33,.31,.13), .3*smoothstep(.45,.85,groundNoise(g/60.+90.)));
+        diffuseColor.rgb *= mix(earth, blades, grass*.9);
+      #endif
+    `).replace("#include <color_fragment>", "");
+  };
+}
+
+export function addGround(city: CityContext) {
+  const { scene } = city;
+
+  // Beyond the districts the ground is field and wetland: a coarse vertex
+  // tint tells the shader where no district claims it.
   const groundGeometry = new THREE.PlaneGeometry(34_000, 34_000, 112, 112);
   const groundPositions = groundGeometry.getAttribute("position");
   const groundTints = new Float32Array(groundPositions.count * 3);
@@ -106,19 +127,19 @@ export function addGround(city: CityContext) {
     groundTints[index * 3 + 2] = 1 - 0.14 * fringe;
   }
   groundGeometry.setAttribute("color", new THREE.BufferAttribute(groundTints, 3));
-  const ground = new THREE.Mesh(
-    groundGeometry,
-    new THREE.MeshStandardMaterial({
-      color: 0xeae4da,
-      vertexColors: true,
-      map: makeGroundTexture(),
-      roughness: 1,
-      polygonOffset: true,
-      polygonOffsetFactor: 4,
-      polygonOffsetUnits: 4,
-    }),
-  );
+  const material = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    map: makeEarthTexture(),
+    roughness: 1,
+    polygonOffset: true,
+    polygonOffsetFactor: 4,
+    polygonOffsetUnits: 4,
+  });
+  growGrass(material);
+  const ground = new THREE.Mesh(groundGeometry, material);
   ground.rotation.x = -Math.PI / 2;
   ground.receiveShadow = true;
+  // Drawn after the city, so the ground hidden behind it is never shaded.
+  ground.renderOrder = 1;
   scene.add(ground);
 }
